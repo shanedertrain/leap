@@ -28,7 +28,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray, UInt64Array,
+    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, LargeStringArray, StringArray,
+    UInt64Array,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
@@ -283,6 +284,9 @@ fn finalize(batch: RecordBatch) -> Result<ImportOutcome, LeapError> {
 /// Rules, in order: every non-null cell parses as `i64` (Int64); else every
 /// non-null cell parses as `f64` (Float64); else every non-null cell is
 /// `true`/`false` (Boolean); else Utf8.
+///
+/// A column whose cells are all empty/null is therefore Int64 (documented,
+/// stable default: empty columns carry no type signal of their own).
 fn build_column(cells: &[Option<String>]) -> (ArrayRef, DataType) {
     let all_int = cells.iter().all(|c| match c {
         None => true,
@@ -372,8 +376,11 @@ fn cell_string(array: &ArrayRef, row: usize) -> Result<String, LeapError> {
         DataType::Float16 => format!("{}", array.as_any().downcast_ref::<arrow::array::Float16Array>().expect("float16").value(row)),
         DataType::Float32 => format!("{}", array.as_any().downcast_ref::<arrow::array::Float32Array>().expect("float32").value(row)),
         DataType::Float64 => format!("{}", array.as_any().downcast_ref::<Float64Array>().expect("float64").value(row)),
-        DataType::Utf8 | DataType::LargeUtf8 => {
+        DataType::Utf8 => {
             array.as_any().downcast_ref::<StringArray>().expect("utf8").value(row).to_string()
+        }
+        DataType::LargeUtf8 => {
+            array.as_any().downcast_ref::<LargeStringArray>().expect("largeutf8").value(row).to_string()
         }
         other => {
             return Err(LeapError::Schema(format!(
@@ -661,6 +668,55 @@ mod tests {
         assert!(by_name["i"].nullable);
         // row_id is not nullable
         assert!(!by_name[ROW_ID_COLUMN].nullable);
+    }
+
+    #[test]
+    fn export_csv_supports_large_utf8() {
+        let dir = tempdir().unwrap();
+        let fields: Vec<Arc<Field>> = vec![Arc::new(Field::new("s", DataType::LargeUtf8, true))];
+        let values = vec![Some("alpha".to_string()), None, Some("gamma".to_string())];
+        let array = LargeStringArray::from(values.clone());
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(fields)),
+            vec![Arc::new(array) as ArrayRef],
+        )
+        .unwrap();
+
+        let pq = dir.path().join("large.parquet");
+        export_parquet(&batch, &pq).unwrap();
+        let imported = import_parquet(&pq).unwrap();
+        assert_eq!(imported.batch.schema().field(0).data_type(), &DataType::LargeUtf8);
+
+        let csv_path = dir.path().join("large.csv");
+        export_csv(&imported.batch, &csv_path).unwrap();
+        let csv_text = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(csv_text.contains("alpha"), "csv={csv_text}");
+        assert!(csv_text.contains("gamma"), "csv={csv_text}");
+    }
+
+    #[test]
+    fn fully_null_column_infers_int64_documented() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("nulls.csv");
+        write_csv(&path, "a,b\n,x\n,y\n");
+        let out = import_csv(&path).unwrap();
+        // All-null column "a" infers Int64 (stable, documented default).
+        assert_eq!(out.batch.schema().field(0).data_type(), &DataType::Int64);
+        let a = out.batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(a.null_count(), 2);
+    }
+
+    #[test]
+    fn export_csv_rejects_unsupported_type_cleanly() {
+        let dir = tempdir().unwrap();
+        let fields: Vec<Arc<Field>> = vec![Arc::new(Field::new("d", DataType::Date32, true))];
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(fields)),
+            vec![Arc::new(arrow::array::Date32Array::from(vec![Some(1), None, Some(3)])) as ArrayRef],
+        )
+        .unwrap();
+        let err = export_csv(&batch, dir.path().join("x.csv")).unwrap_err();
+        assert!(err.to_string().contains("unsupported column type"), "unexpected: {err}");
     }
 
     #[test]
