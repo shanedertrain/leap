@@ -8,6 +8,10 @@
 //!    modeling types, nullability), selections, saved analyses and exact
 //!    RowId values survive repeated save -> reopen -> sort -> filter -> edit
 //!    -> save cycles.
+//! 3. An unknown/future schema version in the SQLite manifest is rejected
+//!    cleanly with a descriptive error rather than silently misread.
+//! 4. Reopening a missing or an existing-but-empty directory returns a clean
+//!    `Storage` error.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -344,6 +348,95 @@ fn v1_roundtrip_survives_sort_filter_edit_cycles() {
         assert_project_eq(&reopened2, &project);
         assert_eq!(reopened2.version, next_version);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Unknown/future schema version rejected cleanly
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unknown_schema_version_in_manifest_is_rejected_descriptively() {
+    let dir = tempdir().unwrap();
+    let store = ProjectStore::new(dir.path());
+    store.save(&sample_project()).unwrap();
+
+    // Sanity: an unmodified v1 manifest opens fine.
+    store.open().unwrap();
+
+    // Simulate a future writer by pointing the manifest at a newer schema.
+    let conn = rusqlite::Connection::open(dir.path().join("metadata.sqlite")).unwrap();
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', '2')
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let err = store.open().unwrap_err();
+    assert!(
+        matches!(err, ProjectError::Storage(_)),
+        "future schema version must be rejected as a Storage error, got {err:?}"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("schema version") && msg.contains('2'),
+        "rejection must be descriptive (name the version), got: {msg}"
+    );
+
+    // Same for an unrecognised value (not just a numeric future one).
+    let conn = rusqlite::Connection::open(dir.path().join("metadata.sqlite")).unwrap();
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', 'banana')
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let err = store.open().unwrap_err();
+    assert!(matches!(err, ProjectError::Storage(_)));
+    assert!(err.to_string().contains("schema version"));
+
+    // Restoring the known version must succeed again.
+    let conn = rusqlite::Connection::open(dir.path().join("metadata.sqlite")).unwrap();
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', '1')
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let reopened = store.open().unwrap();
+    assert_eq!(reopened.dataset_id, "dataset-migration-1");
+}
+
+// ---------------------------------------------------------------------------
+// 4. Missing or empty directory -> clean Storage error
+// ---------------------------------------------------------------------------
+
+#[test]
+fn missing_directory_returns_storage_error() {
+    let dir = tempdir().unwrap();
+    let missing = dir.path().join("does-not-exist");
+    let store = ProjectStore::new(&missing);
+    let err = store.open().unwrap_err();
+    assert!(
+        matches!(err, ProjectError::Storage(_)),
+        "missing directory must return Storage, got {err:?}"
+    );
+    assert!(err.to_string().contains("does-not-exist"));
+}
+
+#[test]
+fn empty_directory_returns_storage_error() {
+    let dir = tempdir().unwrap();
+    let store = ProjectStore::new(dir.path()); // exists but has no manifest
+    let err = store.open().unwrap_err();
+    assert!(
+        matches!(err, ProjectError::Storage(_)),
+        "empty directory must return Storage, got {err:?}"
+    );
+    assert!(err.to_string().contains("empty"));
 }
 
 // ---------------------------------------------------------------------------
