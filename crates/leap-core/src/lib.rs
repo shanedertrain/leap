@@ -459,14 +459,14 @@ impl BrushRect {
 /// strict invariant: `selected` never implies `excluded`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RowStateFlags {
-    pub selected: bool,
-    pub excluded: bool,
-    pub hidden: bool,
-    pub labeled: bool,
+    selected: bool,
+    excluded: bool,
+    hidden: bool,
+    labeled: bool,
     /// Optional RGB color annotation.
-    pub color: Option<[u8; 3]>,
+    color: Option<[u8; 3]>,
     /// Optional marker glyph index.
-    pub marker: Option<u8>,
+    marker: Option<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -505,6 +505,30 @@ impl RowStateFlags {
         }
         Ok(())
     }
+
+    pub fn is_selected(&self) -> bool {
+        self.selected
+    }
+
+    pub fn is_excluded(&self) -> bool {
+        self.excluded
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
+    pub fn is_labeled(&self) -> bool {
+        self.labeled
+    }
+
+    pub fn color(&self) -> Option<[u8; 3]> {
+        self.color
+    }
+
+    pub fn marker(&self) -> Option<u8> {
+        self.marker
+    }
 }
 
 impl Serialize for RowStateFlags {
@@ -524,16 +548,15 @@ impl Serialize for RowStateFlags {
 impl<'de> Deserialize<'de> for RowStateFlags {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
         let repr = RowStateFlagsRepr::deserialize(de)?;
-        let flags = Self {
-            selected: repr.selected,
-            excluded: repr.excluded,
-            hidden: repr.hidden,
-            labeled: repr.labeled,
-            color: repr.color,
-            marker: repr.marker,
-        };
-        flags.validate().map_err(serde::de::Error::custom)?;
-        Ok(flags)
+        Self::new(
+            repr.selected,
+            repr.excluded,
+            repr.hidden,
+            repr.labeled,
+            repr.color,
+            repr.marker,
+        )
+        .map_err(serde::de::Error::custom)
     }
 }
 
@@ -890,9 +913,9 @@ mod tests {
     fn row_state_flags_invariant_and_serde() {
         // Default is inert.
         let def = RowStateFlags::default();
-        assert!(!def.selected && !def.excluded && !def.hidden && !def.labeled);
-        assert_eq!(def.color, None);
-        assert_eq!(def.marker, None);
+        assert!(!def.is_selected() && !def.is_excluded() && !def.is_hidden() && !def.is_labeled());
+        assert_eq!(def.color(), None);
+        assert_eq!(def.marker(), None);
         roundtrip(&def);
 
         // Valid flags round-trip.
@@ -901,7 +924,7 @@ mod tests {
 
         // Selected implies not excluded.
         assert!(RowStateFlags::new(true, true, false, false, None, None).is_err());
-        assert!(RowStateFlags::default().selected == false);
+        assert!(!RowStateFlags::default().is_selected());
 
         // Invalid JSON must be rejected at deserialize time.
         let bad = r#"{"selected":true,"excluded":true,"hidden":false,"labeled":false}"#;
