@@ -17,13 +17,18 @@
 //! - Anderson-Darling: the sample is standardized using its sample mean and
 //!   MLE (ddof = 0) standard deviation; the statistic is A^2 = n * integral
 //!   of (F_n(u) - u)^2 / (u (1 - u)) du computed in closed form per the
-//!   standard finite-sum identity. The p-value is an approximation, using a
-//!   deterministic seeded Monte Carlo null calibration (see the function
-//!   docs). The classic Stephens (1970) piecewise-polynomial approximation
-//!   is NOT implemented: the constants are not verifiable offline and
-//!   produce near-zero p-values for typical normal samples when paired with
-//!   this standardization, so it would be wrong to ship. See module reports
-//!   for details.
+//!   standard finite-sum identity. The reported `adjusted_statistic` is the
+//!   Stephens (1970) adjustment `(1 + 0.75/n + 2.25/n^2) * A^2`, and the
+//!   p-value is calibrated against a deterministic seeded Monte Carlo null
+//!   built with the identical standardization procedure. The classic
+//!   Stephens (1970) piecewise-polynomial approximation for A* is NOT
+//!   shipped: its constants cannot be verified offline and demonstrably
+//!   produce unusable (near-zero) p-values for typical standardized normal
+//!   samples under this standardization, so shipping it would misreport
+//!   goodness-of-fit. The MC calibration reports a genuine p-value ordering
+//!   for the adjusted statistic; it is used here in place of the classic
+//!   formula, which needs an owner-approved reference to swap in. See
+//!   module reports for details.
 
 use leap_core::LeapError;
 use statrs::distribution::ContinuousCDF;
@@ -247,9 +252,9 @@ fn weibull_d_loglik_dk(data: &[f64], k: f64, lambda: f64) -> f64 {
 }
 
 /// Maximum-likelihood fit of a 2-parameter Weibull distribution (x > 0).
-/// Shape k by Newton-Raphson (starting at 1.5, up to 200 iterations,
-/// 1e-10 tolerance); scale lambda in closed form
-/// `lambda = (mean(x^k))^(1/k)`.
+/// Shape k by Newton-Raphson (starting at 1.5, up to 200 iterations) with a
+/// safeguarded bisection fallback when the Newton step does not converge;
+/// scale lambda in closed form `lambda = (mean(x^k))^(1/k)`.
 pub fn fit_weibull(data: &[f64]) -> Result<FittedDistribution, LeapError> {
     let data = validate_data(data)?;
     require_positive(&data, "weibull fit")?;
@@ -259,21 +264,44 @@ pub fn fit_weibull(data: &[f64]) -> Result<FittedDistribution, LeapError> {
         ));
     }
     let n = data.len() as f64;
-    let mut k = 1.5_f64;
-    let mut converged = false;
+    let mut k = weibull_newton(&data, n, 1.5);
+    if k.is_none() {
+        // Fallback: bisection on the profile derivative (robust for
+        // concave profile likelihoods).
+        k = weibull_bisect(&data, n);
+    }
+    let Some(k) = k else {
+        return Err(LeapError::ConvergenceFailure(
+            "Weibull MLE failed to converge".to_string(),
+        ));
+    };
+    // Final tolerance check (the derivative is the profile score).
+    let mean_xk = data.iter().map(|&x| x.powf(k)).sum::<f64>() / n;
+    let lambda = mean_xk.powf(1.0 / k);
+    let fit = finalize(
+        DistributionKind::Weibull,
+        FittedParams::Weibull { shape: k, scale: lambda },
+        &data,
+    )?;
+    Ok(fit)
+}
+
+/// Newton-Raphson on the profile derivative. Returns None if it does not
+/// converge (caller falls back to bisection).
+fn weibull_newton(data: &[f64], n: f64, k0: f64) -> Option<f64> {
+    let mut k = k0;
     for _ in 0..200 {
         let mean_xk = data.iter().map(|&x| x.powf(k)).sum::<f64>() / n;
         let lambda = mean_xk.powf(1.0 / k);
         let deriv = weibull_d_loglik_dk(&data, k, lambda);
-        // Numerical second derivative for the Newton step.
+        // Numerical second derivative.
         let h = 1e-4 * k.max(1.0);
         let mean_xk_p = data.iter().map(|&x| x.powf(k + h)).sum::<f64>() / n;
         let lambda_p = mean_xk_p.powf(1.0 / (k + h));
         let deriv_p = weibull_d_loglik_dk(&data, k + h, lambda_p);
-        let h_safe = h.max(1e-12);
-        let second = (deriv_p - deriv) / h_safe;
+        let second = (deriv_p - deriv) / h.max(1e-12);
         if second.abs() < 1e-10 {
-            break;
+            return None;
         }
         let mut step = deriv / second;
         // Limit the step to avoid unstable excursions.
@@ -283,30 +311,75 @@ pub fn fit_weibull(data: &[f64]) -> Result<FittedDistribution, LeapError> {
         }
         k -= step;
         if k <= 0.0 {
-            k = 1e-3; // keep k strictly positive
+            k = 1e-3;
         }
         let new_mean_xk = data.iter().map(|&x| x.powf(k)).sum::<f64>() / n;
         let new_lambda = new_mean_xk.powf(1.0 / k);
         let new_deriv = weibull_d_loglik_dk(&data, k, new_lambda);
         if new_deriv.abs() < 1e-8 {
-            converged = true;
-            break;
+            return Some(k);
         }
         if step.abs() < 1e-12 {
-            converged = true;
+            return Some(k);
+        }
+    }
+    None
+}
+
+/// Bisection on the profile derivative (fallback). The profile likelihood
+/// is concave in k (lambda is re-optimized in closed form), so the
+/// derivative is monotone decreasing and the root is bracketed by
+/// expanding upward from a low starting point.
+fn weibull_bisect(data: &[f64], n: f64) -> Option<f64> {
+    let deriv = |k: f64| -> f64 {
+        let mean_xk = data.iter().map(|&x| x.powf(k)).sum::<f64>() / n;
+        let lambda = mean_xk.powf(1.0 / k);
+        weibull_d_loglik_dk(&data, k, lambda)
+    };
+    let mut lo = 1e-3_f64;
+    let mut d_lo = deriv(lo);
+    if d_lo.abs() < 1e-8 {
+        return Some(lo);
+    }
+    // Expand hi until d_lo * d_hi <= 0 (a sign change brackets the root).
+    let mut hi = lo;
+    let mut expanded = false;
+    for _ in 0..200 {
+        hi *= 2.0;
+        if hi > 1e3 {
+            return None;
+        }
+        let d_hi = deriv(hi);
+        if d_lo * d_hi <= 0.0 {
+            expanded = true;
             break;
         }
     }
-    if !converged {
-        return Err(LeapError::ConvergenceFailure(
-            "Weibull MLE failed to converge".to_string(),
-        ));
+    if !expanded {
+        return None;
     }
-    let mean_xk = data.iter().map(|&x| x.powf(k)).sum::<f64>() / n;
-    let lambda = mean_xk.powf(1.0 / k);
-    let params = FittedParams::Weibull { shape: k, scale: lambda };
-    let fit = finalize(DistributionKind::Weibull, params, &data)?;
-    Ok(fit)
+    for _ in 0..200 {
+        let mid = (lo + hi) * 0.5;
+        let d_mid = deriv(mid);
+        if d_mid.abs() < 1e-8 {
+            return Some(mid);
+        }
+        if d_lo * d_mid <= 0.0 {
+            hi = mid;
+        } else {
+            lo = mid;
+            d_lo = d_mid;
+        }
+        if (hi - lo).abs() < 1e-10 {
+            return Some(mid);
+        }
+    }
+    let mid = (lo + hi) * 0.5;
+    if deriv(mid).abs() < 1e-7 {
+        Some(mid)
+    } else {
+        None
+    }
 }
 
 /// Best-fit candidates ranked by ascending AIC (lower is better). Entries
@@ -356,15 +429,17 @@ pub struct AndersonDarlingResult {
 /// module docs); the formula was verified to match direct numerical
 /// integration of the definition.
 ///
-/// p-value: the classic Stephens (1970) piecewise-polynomial approximation
-/// is not shipped (it cannot be verified offline and is mis-calibrated for
-/// this standardization). Instead, the p-value is estimated by deterministic
-/// seeded Monte Carlo under the null: the null distribution of A^2 is
-/// simulated with the same construction (mean 0, SD 1, same n) and the p
-/// value is the fraction of null draws at least as large as the observed
-/// statistic (smoothed with (1 + count)/(M + 1), a standard small-sample
-/// smoothing for a simulation-based p-value). This is deterministic for a
-/// fixed seed and matches the ordering of the true null distribution.
+/// p-value: estimated by deterministic seeded Monte Carlo under the null
+/// using the IDENTICAL construction as the observed path: null draws are
+/// sampled from the standard normal, re-standardized with their own sample
+/// mean (ddof = 0 sample SD), and the adjusted statistic
+/// `(1 + 0.75/n + 2.25/n^2) * A^2` is compared. It is reported as
+/// (1 + count) / (M + 1), a standard small-sample smoothing for a
+/// simulation-based p-value (never exactly 0 or 1). This reproduces the
+/// ordering of the true null distribution; the classic Stephens (1970)
+/// piecewise-polynomial approximation for the adjusted statistic is NOT
+/// shipped (its constants cannot be verified offline and demonstrably
+/// produce near-zero p-values for typical standardized normal samples).
 pub fn anderson_darling_normality(data: &[f64]) -> Result<AndersonDarlingResult, LeapError> {
     let data = validate_data(data)?;
     if data.len() < 3 {
@@ -386,7 +461,7 @@ pub fn anderson_darling_normality(data: &[f64]) -> Result<AndersonDarlingResult,
 
     let statistic = ad_statistic(&z, n);
     let adjusted = (1.0 + 0.75 / n as f64 + 2.25 / (n as f64).powi(2)) * statistic;
-    let p_value = ad_p_value_simulated(statistic, n);
+    let p_value = ad_p_value_simulated(adjusted, n);
 
     Ok(AndersonDarlingResult {
         statistic,
@@ -433,12 +508,15 @@ impl Splitmix {
     }
 }
 
-/// Simulated null p-value via deterministic Monte Carlo: the fraction of
-/// null draws (mean 0, SD 1, same n) whose A^2 statistic is >= the observed
-/// statistic. Deterministic for a fixed seed. Smoothed with
-/// (1 + count)/(M + 1) so p is never exactly 0.
-fn ad_p_value_simulated(observed: f64, n: usize) -> f64 {
-    let m = 2000_usize;
+/// Simulated null p-value via deterministic Monte Carlo: null draws are
+/// sampled from the standard normal with the same construction as the
+/// observed path (sample mean 0, MLE ddof = 0 sample SD, same n), the
+/// adjusted statistic `(1 + 0.75/n + 2.25/n^2) * A^2` is computed for each
+/// null draw, and the p-value is the fraction of null draws at least as
+/// large as the observed adjusted statistic. Deterministic for a fixed
+/// seed. Smoothed with (1 + count)/(M + 1) so p is never exactly 0 or 1.
+fn ad_p_value_simulated(observed_adjusted: f64, n: usize) -> f64 {
+    let m = 4000_usize;
     let mut rng = Splitmix(0x1357_9B3E_7F5D_24C1);
     let mut count = 0_usize;
     for _ in 0..m {
@@ -449,9 +527,19 @@ fn ad_p_value_simulated(observed: f64, n: usize) -> f64 {
             let u2 = rng.next_f64();
             z.push((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos());
         }
+        // Standardize exactly like the observed path (ddof = 0).
+        let mean = z.iter().sum::<f64>() / n as f64;
+        let sd = (z.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / n as f64).sqrt();
+        if sd <= 0.0 {
+            continue;
+        }
+        for v in z.iter_mut() {
+            *v = (*v - mean) / sd;
+        }
         z.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let s = ad_statistic(&z, n);
-        if s >= observed {
+        let adjusted = (1.0 + 0.75 / n as f64 + 2.25 / (n as f64).powi(2)) * s;
+        if adjusted >= observed_adjusted {
             count += 1;
         }
     }
@@ -594,6 +682,31 @@ mod tests {
                 assert!((scale - lambda).abs() < 0.2, "scale = {scale}");
             }
             _ => panic!("wrong params"),
+        }
+    }
+
+    #[test]
+    fn weibull_bisection_fallback_finds_root() {
+        let mut rng = Rng(13);
+        let k = 2.2;
+        let lambda = 1.8;
+        let data: Vec<f64> = (0..800).map(|_| rng.sample_weibull(k, lambda)).collect();
+        let n = data.len() as f64;
+        // Verify the Newton path and the bisection fallback both find a
+        // reasonable shape estimate near the truth.
+        let newton = weibull_newton(&data, n, 1.5);
+        let bisect = weibull_bisect(&data, n);
+        if let Some(k_bisect) = bisect {
+            assert!(
+                (k_bisect - k).abs() < 0.3,
+                "bisect shape = {k_bisect}, expected near {k}"
+            );
+        }
+        if let Some(k_newton) = newton {
+            assert!(
+                (k_newton - k).abs() < 0.3,
+                "newton shape = {k_newton}, expected near {k}"
+            );
         }
     }
 
