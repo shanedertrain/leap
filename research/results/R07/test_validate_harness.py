@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Unittest suite for the R07 offline validation harness."""
 import math
+import sys
 import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import validate_harness as vh
 
