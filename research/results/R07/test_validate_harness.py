@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unittest suite for the R07 offline validation harness."""
 import math
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -108,6 +109,35 @@ class TestFixtures(unittest.TestCase):
     def test_all_fixtures_pass(self):
         for r in vh.run_all():
             self.assertTrue(r["passed"], f"fixture {r['name']} failed: {r['details']}")
+
+
+class TestRepoHygiene(unittest.TestCase):
+    """Guard the R07 research deliverable against committed Python bytecode.
+
+    Regression for the gate finding where __pycache__/*.pyc was tracked even
+    though .gitignore listed __pycache__/ and *.py[cod]. Skipped when the test
+    tree is not a git checkout (for example a source tarball).
+    """
+
+    def test_no_tracked_bytecode(self):
+        repo_root = Path(__file__).resolve().parents[3]
+        try:
+            listed = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo_root),
+                    "ls-files",
+                    "--",
+                    "research/results/R07/__pycache__",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest("git unavailable or not a git checkout")
+        self.assertEqual(listed, "", f"tracked Python bytecode: {listed}")
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ Define a reproducible, offline validation harness for OLS & summary-stats method
 
 ## Deliverables
 - `validate_harness.py` — pure-stdlib offline harness: summary stats, OLS (normal equations with stable centering + partial pivoting; prototype-grade, NOT production), a computed numerical-rank pre-check, tolerance checker, embedded analytic fixtures plus a classic Longley regression fixture, and a demonstration-only uncentered fit used to record the extreme-scale failure.
-- `test_validate_harness.py` — 18 unittest cases (documented `prototype_tested`).
+- `test_validate_harness.py` — 19 unittest cases (18 numerical/edge-case cases plus one repository-hygiene guard that fails if Python bytecode is tracked) (`prototype_tested`).
 - `tolerance_policy.json` — preregistered absolute+relative tolerance policy and edge-case behaviors.
 - `evidence/extreme_scale_naive.txt` — raw artifact for the uncentered normal-equation precision loss (`prototype_tested`).
 
@@ -15,16 +15,16 @@ No external dependencies added. Python 3.14 (system). Harness is original stdlib
 ## Source files / dependency graph
 - `validate_harness.py` imports only `math`, `dataclasses`, `typing`, `__future__`.
 - `test_validate_harness.py` imports `unittest`, `math`, and the harness. No third-party imports; no network.
-- `.gitignore` excludes `__pycache__/` and `*.py[cod]` so compiled bytecode is not committed as a research deliverable.
+- `.gitignore` excludes `__pycache__/` and `*.py[cod]`. The bytecode files that a prior commit tracked were removed from both the index and the working tree (`git rm -r`, not just `--cached`), because the run-import snapshot re-adds files that still exist on disk; the guarded unittest in `test_validate_harness.py` fails if any `research/results/R07/__pycache__` entry is tracked again (`prototype_tested`).
 
 ## Commands and environments
-- `cd research/results/R07 && python3 -m unittest -v test_validate_harness.py` — 18 tests, all pass (`prototype_tested`).
+- `cd research/results/R07 && python3 -m unittest -v test_validate_harness.py` — 19 tests, all pass (`prototype_tested`).
 - `cd research/results/R07 && python3 validate_harness.py` — self-check prints 5/5 PASS (`prototype_tested`).
 - `cd research/results/R07 && python3 - <<'PY' ... uncentered_ols_demo(...) ... PY` — prints `[-8188.728273586922, 8.192728273570538e-09]`; exact command and output are recorded in `evidence/extreme_scale_naive.txt` (`prototype_tested`).
 - Environment: Linux sandbox, Python 3.14.8, no network, no numpy/scipy installed (deliberate; harness is stdlib-only so it runs anywhere offline).
 
 ## Results with raw artifacts
-Raw artifacts: `validate_harness.py` (harness + fixtures), `test_validate_harness.py`, `tolerance_policy.json`, and `evidence/extreme_scale_naive.txt`. Fixture pass/fail lines are printed by the harness; the exact unittest output recorded during this run was 18 tests, `OK`.
+Raw artifacts: `validate_harness.py` (harness + fixtures), `test_validate_harness.py`, `tolerance_policy.json`, and `evidence/extreme_scale_naive.txt`. Fixture pass/fail lines are printed by the harness; the exact unittest output recorded during this run was 19 tests, `OK` (18 numerical/edge-case cases plus the tracked-bytecode guard).
 
 Fixtures:
 - exact_line_3pt (`analytic_documented`): x=[1,2,3], y=[2,4,6] → slope 2, intercept 0, R²=1.
@@ -43,6 +43,7 @@ Fixtures:
 - The rank pre-check uses a scale-normalized pivot threshold (`rel_tol = 1e-10`) and is a harness heuristic, not a production rank-revealing decomposition. Near-collinear designs that pass the check can still be poorly conditioned for the normal-equation solve; production QR/SVD is still required.
 - Sample variance/std for n<2 is NaN by construction; the policy treats singleton as `partial_not_estimable`.
 - Known limit: harness is a prototype. It does NOT provide SEs, p-values, covariances, or uncertainty intervals (not claimed). The Longley fixture asserts only R² because public rounded transcriptions of this ill-conditioned model do not reproduce certified coefficients reliably; the harness is not a certified NIST StRD oracle.
+- Repository hygiene failure (fixed): the first landed R07 commit tracked `__pycache__/*.pyc` despite the `.gitignore` patterns. Probe result: a nested `.gitignore` does stop a plain `git add -A` on untracked files, so the re-add came from the run-import step snapshotting files that still existed on disk after `git rm --cached`. Fix: physically delete the directory with `git rm -r` and commit the deletion, keep the ignore rules, and assert in `TestRepoHygiene` that `git ls-files research/results/R07/__pycache__` is empty. Claim label: `prototype_tested` (command run in this sandbox).
 
 ## Recommended decision
 Adopt `validate_harness.py` + `tolerance_policy.json` as the preregistered prototype validation baseline. The harness computes the returned model rank from a numerical rank check instead of assuming `predictors + 1`. Recommended ADR (proposed, not adopted): "R07 Prototype Validation Harness" — preregister tolerances before results are observed; prohibit tolerance-widening without recorded scientific justification; require production estimator (QR/SVD) before release certification. Claim label: `prototype_tested` (harness runs and tests pass); `documented` (policy derived from strategy docs). No item is `independently_verified` — no independent oracle was used.
@@ -62,5 +63,5 @@ Linear/OLS correctness is the critical risk; harness guards rank deficiency, emp
 
 ## Follow-up register / labels summary
 - Documented (strategy docs, fixture analytic closed forms): report policy and fixture design.
-- Prototype_tested (this sandbox): harness runs; 18/18 unittests pass; 5/5 fixtures pass (4 analytic + 1 classic-Longley R² regression); exact uncentered failure artifact recorded.
+- Prototype_tested (this sandbox): harness runs; 19/19 unittests pass; 5/5 fixtures pass (4 analytic + 1 classic-Longley R² regression); exact uncentered failure artifact recorded; no Python bytecode is tracked (`TestRepoHygiene`).
 - Blocked: NIST StRD certified values, independent oracles, cross-platform runs.
