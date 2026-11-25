@@ -2,10 +2,19 @@
 //! all G3, G4 and G5 statistical modules.
 //!
 //! Every case must either return finite, mathematically valid numbers or a
-//! clean typed error. NEVER a panic, NEVER silent NaN/Inf as a valid estimate
-//! (documented +inf F-statistic in one-way ANOVA with zero within-variance,
-//! infinity ndc in Gage R&R with zero GRR, and NaN/NaN-documented fields in
-//! correlation matrices are the only explicitly documented exceptions).
+//! clean typed error. NEVER a panic, NEVER silent NaN/Inf as a valid estimate.
+//!
+//! The only documented non-finite exceptions are asserted explicitly below,
+//! each with its exact expected shape (never merely tolerated):
+//! - one-way ANOVA with zero within-group variance but non-zero between-group
+//!   spread: F = +inf (`anova_one_group_and_zero_within_variance`);
+//! - Gage R&R with zero GRR: ndc = +inf
+//!   (`gage_rr_constant_and_bad_tolerance`);
+//! - correlation entries that involve a constant column: NaN
+//!   (`pca_constant_column_kmeans_k_exceeds_n`);
+//! - fully tied Kruskal-Wallis layout (tie correction exactly 0): the
+//!   statistic is mathematically undefined, so h = p_value = NaN
+//!   (`ttests_all_tied_zero_variance_tiny_n`).
 
 use leap_core::{CancelToken, CensoredObs, CensorKind, DesirabilityGoal, DesirabilitySpec, RowId};
 use leap_stats::anova::{group_summaries, one_way_anova};
@@ -145,7 +154,8 @@ fn anova_one_group_and_zero_within_variance() {
     check(group_summaries(&groups), |sums| {
         assert!(sums.iter().all(|s| s.mean.is_finite()), "ANOVA summary mean non-finite");
         for s in sums {
-            assert!(s.sd.is_finite() || s.sd.is_nan(), "ANOVA summary sd bad");
+            // Constant groups have sd = 0, which is finite: never NaN.
+            assert!(s.sd.is_finite() && s.sd >= 0.0, "ANOVA summary sd must be finite and >= 0, got {}", s.sd);
         }
     });
 }
@@ -265,10 +275,31 @@ fn ttests_all_tied_zero_variance_tiny_n() {
         assert!(in_unit_interval(r.p_value), "kruskal p_value out of range");
         assert_eq!(r.df, 1);
     });
-    // Note: fully tied groups (every observation identical across all
-    // groups) make the tie correction 0; the library emits Ok(h = NaN) for
-    // this input (correction <= 0), which cannot be accepted as a valid
-    // estimate. That case is not gated here; see the summary report.
+
+    // Fully tied layout: every observation identical across all groups. The
+    // tie correction is exactly 0, so H is mathematically undefined and the
+    // library returns Ok(h = NaN, p_value = NaN) (nonparametric.rs: the
+    // `correction > 0.0` branch). This is one of the documented exceptions in
+    // the file header, so the exact contract is asserted here instead of
+    // leaving the NaN merely tolerated: h and p_value must be NaN and df must
+    // remain the valid integer k - 1. Any other outcome (finite h, or an
+    // error) fails the gate.
+    for k in [2usize, 3] {
+        let tied: Vec<Vec<f64>> = (0..k).map(|_| vec![1.0, 1.0, 1.0]).collect();
+        let r = kruskal_wallis_h(&tied)
+            .unwrap_or_else(|e| panic!("all-tied kruskal ({k} groups) must not error: {e:?}"));
+        assert_eq!(r.df, k - 1, "all-tied kruskal df must be k - 1");
+        assert!(
+            r.h.is_nan(),
+            "all-tied kruskal ({k} groups) h must be the documented NaN, got {}",
+            r.h
+        );
+        assert!(
+            r.p_value.is_nan(),
+            "all-tied kruskal ({k} groups) p_value must be the documented NaN, got {}",
+            r.p_value
+        );
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -415,23 +446,38 @@ fn pca_constant_column_kmeans_k_exceeds_n() {
         assert!(in_pm_one(r.mean_silhouette) && r.mean_silhouette >= -1.0, "silhouette out of range: {}", r.mean_silhouette);
     });
 
-    // Correlation matrix with a constant column: documented NaN for the
-    // constant variable; every other entry must be finite and in range.
-    check(correlation_matrix(&cols), |r| {
-        assert_eq!(r.r.len(), 2);
-        assert_eq!(r.r[0].len(), 2);
-        for row in &r.r {
-            for &v in row {
-                assert!(v.is_nan() || in_pm_one(v), "correlation out of range: {v}");
+    // Correlation matrix with a constant column: the entries involving the
+    // constant variable are the documented NaN exception (header). Assert the
+    // exact shape: unit diagonal, NaN off-diagonal, finite/in-range rest.
+    let cm = correlation_matrix(&cols).expect("correlation with a constant column must be Ok");
+    assert_eq!(cm.r.len(), 2);
+    assert_eq!(cm.r[0].len(), 2);
+    assert_eq!(cm.r[0][0], 1.0, "diagonal correlation must be 1");
+    assert_eq!(cm.r[1][1], 1.0, "diagonal correlation must be 1");
+    for (i, row) in cm.r.iter().enumerate() {
+        for (j, &v) in row.iter().enumerate() {
+            if i == j {
+                assert_eq!(v, 1.0, "correlation diagonal [{i}][{j}] must be 1, got {v}");
+            } else if i == 1 || j == 1 {
+                assert!(v.is_nan(), "correlation with the constant column must be the documented NaN, got {v}");
+            } else {
+                assert!(in_pm_one(v), "correlation out of range: {v}");
             }
         }
-        for (i, prow) in r.p.iter().enumerate() {
-            for (_j, &v) in prow.iter().enumerate() {
-                assert!(v.is_nan() || in_unit_interval(v), "p-value out of range: {v}");
+    }
+    for (i, prow) in cm.p.iter().enumerate() {
+        for (j, &v) in prow.iter().enumerate() {
+            if i == j {
+                assert!(in_unit_interval(v), "p-value diagonal [{i}][{j}] out of range: {v}");
+            } else if i == 1 || j == 1 {
+                assert!(v.is_nan(), "p-value with the constant column must be the documented NaN, got {v}");
+            } else {
+                assert!(in_unit_interval(v), "p-value out of range: {v}");
             }
-            assert_eq!(r.n[i].len(), r.r[i].len());
         }
-    });
+        assert_eq!(cm.n[i].len(), cm.r[i].len());
+    }
+    assert!(cm.n.iter().all(|row| row.iter().all(|&n| n == 4)), "n must be the sample count");
 }
 
 // ----------------------------------------------------------------------
