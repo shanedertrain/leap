@@ -1,9 +1,12 @@
 //! End-to-end CLI 1.0 release contract tests for the `leap` binary.
 //!
 //! Verifies:
-//! 1. `leap --help` and `leap --version` succeed (exit 0). Their release
-//!    surface displays LEAP branding and the GPL-3.0-or-later notice, and
-//!    `--help` lists all 20 subcommands.
+//! 1. `leap --help` and `leap --version` succeed (exit 0). The `--help`
+//!    release surface displays LEAP branding and the GPL-3.0-or-later notice
+//!    and lists all 20 subcommands; `--version` reports the LEAP program
+//!    identity and release version. clap's version template is only
+//!    `<name> <version>`, so the license notice lives on the help surface, not
+//!    on the one-line version output (see the comments on each test).
 //! 2. Non-existent files, invalid CSVs and invalid arguments return non-zero
 //!    exit codes with non-empty, readable stderr messages (never panics).
 //! 3. Repeated invocations of `inspect`, `fit-ols` and `doe` produce
@@ -52,7 +55,7 @@ const SUBCOMMANDS: [&str; 20] = [
 // ---------------------------------------------------------------------------
 
 #[test]
-fn help_and_version_satisfy_release_banner_contract() {
+fn help_satisfies_release_banner_contract() {
     let (help_code, help, help_stderr) = run_leap(&["--help"]);
     assert_eq!(help_code, 0, "--help should exit 0 (stderr: {help_stderr})");
     assert!(
@@ -73,6 +76,21 @@ fn help_and_version_satisfy_release_banner_contract() {
             "--help should list subcommand {sub:?}:\n{help}"
         );
     }
+}
+
+#[test]
+fn version_reports_contract_identity() {
+    // The shipped CLI 1.0 contract version is the workspace package version
+    // 0.1.0 (Cargo.toml `[workspace.package] version`); "1.0" names the
+    // release contract milestone, not the crate semver. State it explicitly
+    // so a version regression is caught instead of merely mirroring whatever
+    // the package currently declares.
+    const CONTRACT_VERSION: &str = "0.1.0";
+    assert_eq!(
+        env!("CARGO_PKG_VERSION"),
+        CONTRACT_VERSION,
+        "the CLI 1.0 contract is pinned to workspace version {CONTRACT_VERSION}"
+    );
 
     let (version_code, version, version_stderr) = run_leap(&["--version"]);
     assert_eq!(
@@ -83,24 +101,15 @@ fn help_and_version_satisfy_release_banner_contract() {
         version_stderr.is_empty(),
         "--version should not write to stderr: {version_stderr}"
     );
-    // Pin the LEAP release identity reported by --version to the workspace
-    // package version so a rename or version regression is caught without
-    // hard-coding the release number. The complete help/version release
-    // surface below also carries the LEAP/GPL banner.
+    // clap emits exactly `<name> <version>` for --version. The LEAP branding
+    // visible on this surface is the `leap` program name; the GPL-3.0-or-later
+    // notice is part of the `--help` surface asserted above, because clap's
+    // version template deliberately excludes `about`. Assert the exact line so
+    // both a rename and a version regression fail this test.
     assert_eq!(
         version.trim(),
-        format!("leap {}", env!("CARGO_PKG_VERSION")),
-        "--version should report the LEAP program name and release version: {version}"
-    );
-
-    let release_surface = format!("{help}\n{version}");
-    assert!(
-        release_surface.contains("LEAP"),
-        "the CLI release surface should display LEAP branding: {release_surface}"
-    );
-    assert!(
-        release_surface.contains("GPL-3.0-or-later"),
-        "the CLI release surface should display the GPL-3.0-or-later notice: {release_surface}"
+        format!("leap {CONTRACT_VERSION}"),
+        "--version should report the LEAP program name and contract version: {version}"
     );
 }
 
