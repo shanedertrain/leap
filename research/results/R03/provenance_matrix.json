@@ -1,0 +1,141 @@
+{
+  "schema_version": 1,
+  "mission": "R03",
+  "date": "2026-11-25",
+  "status": "blocked_no_network",
+  "note": "No upstream repository was fetched or inspected in this session (offline sandbox). All licenses/revisions marked UNVERIFIED are hypothesis placeholders; none is a verified finding.",
+  "target_license": "GPL-3.0-or-later",
+  "candidates": [
+    {
+      "id": "octa",
+      "name": "Octa",
+      "repo": "https://github.com/thorstenfoltz/octa",
+      "role": "file adapters / spreadsheet UX / undo / CLI / packaging",
+      "status": "blocked",
+      "license": "UNVERIFIED",
+      "revision": "UNVERIFIED",
+      "decision": "study/adapt-narrowly (do not adopt yet)",
+      "notes": "row-major CellValue and Glow backend coupling to inspect; do not inherit canonical model blindly"
+    },
+    {
+      "id": "densa",
+      "name": "Densa",
+      "repo": "https://github.com/densa-rs/densa",
+      "role": "Arrow adapters / GridSource/GridModel / paged grid / incremental views / M4 time series",
+      "status": "blocked",
+      "license": "UNVERIFIED",
+      "revision": "UNVERIFIED",
+      "decision": "study/adapt-narrowly (do not adopt yet)",
+      "notes": "inspect crate boundaries and maturity"
+    },
+    {
+      "id": "rerun",
+      "name": "Rerun",
+      "repo": "https://github.com/rerun-io/rerun",
+      "role": "Cargo-layer checks / blueprints / view registry / selection / GPU architecture",
+      "status": "blocked",
+      "license": "UNVERIFIED",
+      "revision": "UNVERIFIED",
+      "decision": "study only; domain temporal store, not canonical table",
+      "notes": "confirm layer split; keep out of dataset/analysis crates"
+    },
+    {
+      "id": "rsplot",
+      "name": "rsplot",
+      "repo": "https://github.com/physwkim/rsplot",
+      "role": "scientific plot model / wgpu renderer / dirty updates / axes",
+      "status": "blocked",
+      "license": "UNVERIFIED",
+      "revision": "UNVERIFIED",
+      "decision": "study/adapt-narrowly (pending precision/license verification)",
+      "notes": "verify precision, licensing and egui/wgpu compatibility"
+    },
+    {
+      "id": "gpui-component",
+      "name": "GPUI Component",
+      "repo": "https://github.com/duo/gpui-component",
+      "role": "docking / desktop components / keyboard editing",
+      "status": "blocked",
+      "license": "UNVERIFIED",
+      "revision": "UNVERIFIED",
+      "decision": "study/defer",
+      "notes": "check repo redirects, GPU interoperability, repo redirects"
+    },
+    {
+      "id": "jasp",
+      "name": "JASP",
+      "repo": "https://github.com/jasp-stats/jasp-desktop",
+      "role": "statistical descriptors / reactive report UX",
+      "status": "blocked",
+      "license": "UNVERIFIED",
+      "revision": "UNVERIFIED",
+      "decision": "study only; copyleft audit required before any code reuse",
+      "notes": "audit exact license and file-level exceptions"
+    },
+    {
+      "id": "jamovi",
+      "name": "jamovi",
+      "repo": "https://github.com/jamovi/jamovi",
+      "role": "statistical descriptors / reactive report UX",
+      "status": "blocked",
+      "license": "UNVERIFIED",
+      "revision": "UNVERIFIED",
+      "decision": "study only; copyleft audit required before any code reuse",
+      "notes": "audit exact license and file-level exceptions"
+    },
+    {
+      "id": "nist-dataplot",
+      "name": "NIST Dataplot",
+      "repo": "https://github.com/usnistgov/dataplot",
+      "role": "engineering statistics / published numerical references",
+      "status": "blocked",
+      "license": "UNVERIFIED",
+      "revision": "UNVERIFIED",
+      "decision": "study/reference only; file-level rights unverified",
+      "notes": "verify file-level rights for code vs data/figures"
+    },
+    {
+      "id": "arrow",
+      "name": "Arrow Rust",
+      "repo": "https://github.com/apache/arrow-rs",
+      "role": "canonical buffers; Arrow IPC / Parquet",
+      "status": "blocked",
+      "license": "UNVERIFIED",
+      "revision": "UNVERIFIED",
+      "decision": "leading proposal (adopt) pending R05 workload measurement and license verification",
+      "notes": "compare version compatibility and copy semantics"
+    },
+    {
+      "id": "polars",
+      "name": "Polars",
+      "repo": "https://github.com/pola-rs/polars",
+      "role": "query engine",
+      "status": "blocked",
+      "license": "UNVERIFIED",
+      "revision": "UNVERIFIED",
+      "decision": "study/evaluate (not selected)",
+      "notes": "compare DataFusion vs Polars after R05 measurements"
+    },
+    {
+      "id": "datafusion",
+      "name": "DataFusion",
+      "repo": "https://github.com/apache/datafusion",
+      "role": "query engine",
+      "status": "blocked",
+      "license": "UNVERIFIED",
+      "revision": "UNVERIFIED",
+      "decision": "study/evaluate (not selected)",
+      "notes": "compare DataFusion vs Polars after R05 measurements"
+    }
+  ],
+  "pinning_checklist": [
+    "fetch exact upstream repository tarball/git archive at pinned commit for each candidate",
+    "record commit SHA, tag or release version and fetch date",
+    "inspect LICENSE/NOTICE/COPYING* and file-level SPDX headers",
+    "record crate names and versions from Cargo.toml/Cargo.lock",
+    "record exact dependency graph via cargo metadata/cargo tree",
+    "record exact file paths to be adapted/copied",
+    "record distribution plan, SBOM entry and notice locations",
+    "confirm license compatibility per LICENSING.md with owner approval recorded"
+  ]
+}
