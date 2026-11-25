@@ -166,13 +166,25 @@ fn assert_project_eq(actual: &Project, expected: &Project) {
     assert_eq!(id_values(&actual.snapshot), id_values(&expected.snapshot));
 }
 
+/// Every crash point the store supports. The exhaustive match is a compile-time
+/// guard: adding a `CrashPoint` variant forces this test list to be updated.
+fn all_crash_points() -> Vec<CrashPoint> {
+    let points = vec![CrashPoint::AfterObjectsBeforeCommit, CrashPoint::InsideTransaction];
+    for point in &points {
+        match point {
+            CrashPoint::AfterObjectsBeforeCommit | CrashPoint::InsideTransaction => {}
+        }
+    }
+    points
+}
+
 // ---------------------------------------------------------------------------
 // 1. Crash-point recovery
 // ---------------------------------------------------------------------------
 
 #[test]
 fn every_crash_point_recovers_prior_version() {
-    for crash_point in [CrashPoint::AfterObjectsBeforeCommit, CrashPoint::InsideTransaction] {
+    for crash_point in all_crash_points() {
         let dir = tempdir().unwrap();
         let store = ProjectStore::new(dir.path());
         let v1 = sample_project();
@@ -212,7 +224,7 @@ fn every_crash_point_recovers_prior_version() {
 
 #[test]
 fn crash_on_first_save_leaves_no_valid_state() {
-    for crash_point in [CrashPoint::AfterObjectsBeforeCommit, CrashPoint::InsideTransaction] {
+    for crash_point in all_crash_points() {
         let dir = tempdir().unwrap();
         let store = ProjectStore::new(dir.path());
         let v1 = sample_project();
@@ -371,26 +383,6 @@ fn set_schema_version(root: &Path, value: &str) {
     .unwrap();
 }
 
-fn assert_clean_storage_error(err: &ProjectError, detail: &str) {
-    let msg = err.to_string();
-    // The intended classification for an unreadable project root is
-    // `ProjectError::Storage`. Pre-versioning v1 stores created an empty
-    // layout and reported the same condition as a validation error; accept
-    // only those two clean, descriptive failures.
-    if msg.starts_with("storage error:") {
-        assert!(msg.contains(detail), "storage error should name {detail}: {msg}");
-    } else {
-        assert!(
-            matches!(err, ProjectError::Validation(_)),
-            "expected a clean storage/validation error for {detail}, got {err:?}"
-        );
-        assert!(
-            msg.contains("no project committed yet") || msg.contains(detail),
-            "validation error should be descriptive, got: {msg}"
-        );
-    }
-}
-
 #[test]
 fn unknown_schema_version_in_manifest_is_rejected_descriptively() {
     let dir = tempdir().unwrap();
@@ -398,58 +390,31 @@ fn unknown_schema_version_in_manifest_is_rejected_descriptively() {
     let project = sample_project();
     store.save(&project).unwrap();
 
-    // A v1 writer either omits schema_version (pre-versioning manifests) or
-    // records exactly "1".
-    let recorded = read_schema_version(dir.path());
-    assert!(
-        recorded.is_none() || recorded.as_deref() == Some("1"),
-        "v1 writer must record only v1 or leave the field implicit, got {recorded:?}"
+    // The current writer records exactly v1, and an untouched manifest opens.
+    assert_eq!(
+        read_schema_version(dir.path()).as_deref(),
+        Some("1"),
+        "the v1 writer must record schema_version=1"
     );
-    let records_schema_version = recorded.is_some();
+    store.open().unwrap();
 
-    // Simulate a future writer by pointing the manifest at a newer schema.
-    set_schema_version(dir.path(), "2");
-    match store.open() {
-        Err(err) => {
-            let msg = err.to_string();
-            assert!(
-                msg.starts_with("storage error:"),
-                "future schema version must be a Storage error, got {err:?}"
-            );
-            assert!(
-                msg.contains("schema version") && msg.contains('2'),
-                "rejection must name the unsupported version, got: {msg}"
-            );
-        }
-        Ok(reopened) => {
-            // Legacy v1 manifests carry no schema_version guard: the field is
-            // ignored and the committed v1 data must still be read exactly.
-            assert!(
-                !records_schema_version,
-                "a store that records schema_version must reject a future version"
-            );
-            assert_project_eq(&reopened, &project);
-        }
+    // Unknown/future versions must be rejected, never silently misread. Both a
+    // newer numeric schema and garbage must fail and name the bad version.
+    for unsupported in ["2", "banana"] {
+        set_schema_version(dir.path(), unsupported);
+        let err = store.open().unwrap_err();
+        assert!(
+            matches!(err, ProjectError::Storage(_)),
+            "schema version {unsupported:?} must be rejected as a Storage error, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("schema version") && msg.contains(unsupported),
+            "rejection must be descriptive and name {unsupported:?}, got: {msg}"
+        );
     }
 
-    // An unrecognised value (not just a numeric future one) follows the same rule.
-    set_schema_version(dir.path(), "banana");
-    match store.open() {
-        Err(err) => {
-            let msg = err.to_string();
-            assert!(msg.starts_with("storage error:"));
-            assert!(
-                msg.contains("schema version") && msg.contains("banana"),
-                "rejection must name the unsupported version, got: {msg}"
-            );
-        }
-        Ok(reopened) => {
-            assert!(!records_schema_version);
-            assert_project_eq(&reopened, &project);
-        }
-    }
-
-    // Restoring the known version must succeed again.
+    // Restoring the known version must succeed and preserve the data exactly.
     set_schema_version(dir.path(), "1");
     let reopened = store.open().unwrap();
     assert_eq!(reopened.dataset_id, "dataset-migration-1");
@@ -466,7 +431,11 @@ fn missing_directory_returns_storage_error() {
     let missing = dir.path().join("does-not-exist");
     let store = ProjectStore::new(&missing);
     let err = store.open().unwrap_err();
-    assert_clean_storage_error(&err, "does-not-exist");
+    assert!(
+        matches!(err, ProjectError::Storage(_)),
+        "missing directory must return Storage, got {err:?}"
+    );
+    assert!(err.to_string().contains("does-not-exist"));
 }
 
 #[test]
@@ -474,7 +443,11 @@ fn empty_directory_returns_storage_error() {
     let dir = tempdir().unwrap();
     let store = ProjectStore::new(dir.path()); // exists but has no manifest
     let err = store.open().unwrap_err();
-    assert_clean_storage_error(&err, "empty");
+    assert!(
+        matches!(err, ProjectError::Storage(_)),
+        "empty directory must return Storage, got {err:?}"
+    );
+    assert!(err.to_string().contains("empty"));
 }
 
 // ---------------------------------------------------------------------------
