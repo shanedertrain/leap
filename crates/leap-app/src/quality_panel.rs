@@ -582,33 +582,31 @@ pub fn compute_gage_rr(
     if n_parts == 0 || n_ops == 0 || trials_per_cell == 0 {
         return None;
     }
-    let total_cells = n_parts * n_ops;
-    if measurements.len() < total_cells * trials_per_cell {
+    let expected = n_parts
+        .checked_mul(n_ops)?
+        .checked_mul(trials_per_cell)?;
+    if measurements.len() < expected {
         return None;
     }
-    let mut cell_means = Vec::new();
-    let mut ev_components = Vec::new();
-    for p in 0..n_parts {
-        for o in 0..n_ops {
-            let start = (p * n_ops + o) * trials_per_cell;
-            let cell = &measurements[start..start + trials_per_cell];
-            cell_means.push(mean(cell));
-            if trials_per_cell >= 2 {
-                ev_components.push(variance(cell));
-            }
-        }
-    }
-    let repeatability = if ev_components.is_empty() {
-        0.0
-    } else {
-        mean(&ev_components)
+
+    let anova = gage_anova(measurements, n_parts, n_ops, trials_per_cell)?;
+    // Crossed and nested studies estimate the random effects differently.
+    // Crossed: operators are shared across parts, so the operator main effect
+    // and part x operator interaction are separable (two-way random model).
+    // Nested: operators are nested within parts, so operator variation is
+    // estimated from the between-operator-within-part contrast.
+    let components = match mode {
+        GageMode::Crossed => crossed_gage_components(&anova),
+        GageMode::Nested => nested_gage_components(&anova),
     };
-    let total = variance(measurements);
-    let reproducibility = (total - repeatability).max(0.0);
-    let total_gage = repeatability + reproducibility;
+
+    let total_gage = components.repeatability + components.reproducibility;
     let total_std = total_gage.sqrt();
-    let ndc = if repeatability > 0.0 {
-        (1.41 * ((total_gage - repeatability) / repeatability).sqrt()).floor().max(0.0)
+    // Number of distinct categories: 1.41 * (part variation / gage variation).
+    let ndc = if total_gage > 0.0 {
+        (1.41 * (components.part_variance / total_gage).sqrt())
+            .floor()
+            .max(0.0)
     } else {
         0.0
     };
@@ -627,8 +625,8 @@ pub fn compute_gage_rr(
         GageRow { component, variance, pct_contribution, pct_study_var, pct_tolerance }
     };
     let rows = vec![
-        mk(GageComponent::Repeatability, repeatability),
-        mk(GageComponent::Reproducibility, reproducibility),
+        mk(GageComponent::Repeatability, components.repeatability),
+        mk(GageComponent::Reproducibility, components.reproducibility),
     ];
     Some(GageResult {
         mode,
@@ -638,6 +636,199 @@ pub fn compute_gage_rr(
         ndc,
         tolerance,
     })
+}
+
+/// Balanced Gage R&R sufficient statistics for parts x operators x trials.
+struct GageAnova {
+    ss_error: f64,
+    ss_parts: f64,
+    ss_ops: f64,
+    ss_interaction: f64,
+    ss_ops_within: f64,
+    df_error: f64,
+    df_parts: f64,
+    df_ops: f64,
+    df_interaction: f64,
+    df_ops_within: f64,
+    n_parts: f64,
+    n_ops: f64,
+    n_trials: f64,
+}
+
+fn gage_anova(
+    measurements: &[f64],
+    n_parts: usize,
+    n_ops: usize,
+    trials_per_cell: usize,
+) -> Option<GageAnova> {
+    let expected = n_parts.checked_mul(n_ops)?.checked_mul(trials_per_cell)?;
+    if expected == 0 || measurements.len() < expected {
+        return None;
+    }
+    let mut cell_means = vec![0.0; n_parts * n_ops];
+    let mut part_means = vec![0.0; n_parts];
+    let mut op_means = vec![0.0; n_ops];
+    let mut grand_sum = 0.0;
+    for p in 0..n_parts {
+        for o in 0..n_ops {
+            let start = (p * n_ops + o) * trials_per_cell;
+            let cell = &measurements[start..start + trials_per_cell];
+            let cell_mean = mean(cell);
+            cell_means[p * n_ops + o] = cell_mean;
+            part_means[p] += cell_mean;
+            op_means[o] += cell_mean;
+            grand_sum += cell.iter().sum::<f64>();
+        }
+    }
+    for part_mean in &mut part_means {
+        *part_mean /= n_ops as f64;
+    }
+    for op_mean in &mut op_means {
+        *op_mean /= n_parts as f64;
+    }
+    let grand_mean = grand_sum / expected as f64;
+    let n_trials = trials_per_cell as f64;
+    let n_parts_f = n_parts as f64;
+    let n_ops_f = n_ops as f64;
+
+    let mut ss_error = 0.0;
+    for p in 0..n_parts {
+        for o in 0..n_ops {
+            let start = (p * n_ops + o) * trials_per_cell;
+            let cell_mean = cell_means[p * n_ops + o];
+            for t in 0..trials_per_cell {
+                let d = measurements[start + t] - cell_mean;
+                ss_error += d * d;
+            }
+        }
+    }
+    let ss_parts = n_ops_f * n_trials
+        * part_means
+            .iter()
+            .map(|m| (m - grand_mean) * (m - grand_mean))
+            .sum::<f64>();
+    let ss_ops = n_parts_f * n_trials
+        * op_means
+            .iter()
+            .map(|m| (m - grand_mean) * (m - grand_mean))
+            .sum::<f64>();
+    let mut ss_interaction = 0.0;
+    let mut ss_ops_within = 0.0;
+    for p in 0..n_parts {
+        let part_mean = part_means[p];
+        for o in 0..n_ops {
+            let cell_mean = cell_means[p * n_ops + o];
+            let interaction = cell_mean - part_mean - op_means[o] + grand_mean;
+            ss_interaction += interaction * interaction;
+            let within_part = cell_mean - part_mean;
+            ss_ops_within += within_part * within_part;
+        }
+    }
+    ss_interaction *= n_trials;
+    ss_ops_within *= n_trials;
+
+    Some(GageAnova {
+        ss_error,
+        ss_parts,
+        ss_ops,
+        ss_interaction,
+        ss_ops_within,
+        df_error: n_parts_f * n_ops_f * (n_trials - 1.0),
+        df_parts: n_parts_f - 1.0,
+        df_ops: n_ops_f - 1.0,
+        df_interaction: (n_parts_f - 1.0) * (n_ops_f - 1.0),
+        df_ops_within: n_parts_f * (n_ops_f - 1.0),
+        n_parts: n_parts_f,
+        n_ops: n_ops_f,
+        n_trials,
+    })
+}
+
+struct GageComponents {
+    repeatability: f64,
+    reproducibility: f64,
+    part_variance: f64,
+}
+
+fn crossed_gage_components(anova: &GageAnova) -> GageComponents {
+    let ms_error = if anova.df_error > 0.0 {
+        anova.ss_error / anova.df_error
+    } else {
+        0.0
+    };
+    let ms_interaction = if anova.df_interaction > 0.0 {
+        anova.ss_interaction / anova.df_interaction
+    } else {
+        ms_error
+    };
+    let ms_ops = if anova.df_ops > 0.0 {
+        anova.ss_ops / anova.df_ops
+    } else {
+        ms_interaction
+    };
+    let ms_parts = if anova.df_parts > 0.0 {
+        anova.ss_parts / anova.df_parts
+    } else {
+        ms_interaction
+    };
+
+    let repeatability = ms_error.max(0.0);
+    // Interaction is part of reproducibility in a crossed random-effects model.
+    let interaction = if anova.df_interaction > 0.0 && anova.df_error > 0.0 {
+        ((ms_interaction - ms_error) / anova.n_trials).max(0.0)
+    } else {
+        0.0
+    };
+    let operator = if anova.df_ops > 0.0 {
+        ((ms_ops - ms_interaction) / (anova.n_parts * anova.n_trials)).max(0.0)
+    } else {
+        0.0
+    };
+    let part_variance = if anova.df_parts > 0.0 {
+        ((ms_parts - ms_interaction) / (anova.n_ops * anova.n_trials)).max(0.0)
+    } else {
+        0.0
+    };
+    GageComponents {
+        repeatability,
+        reproducibility: operator + interaction,
+        part_variance,
+    }
+}
+
+fn nested_gage_components(anova: &GageAnova) -> GageComponents {
+    let ms_error = if anova.df_error > 0.0 {
+        anova.ss_error / anova.df_error
+    } else {
+        0.0
+    };
+    let ms_ops_within = if anova.df_ops_within > 0.0 {
+        anova.ss_ops_within / anova.df_ops_within
+    } else {
+        ms_error
+    };
+    let ms_parts = if anova.df_parts > 0.0 {
+        anova.ss_parts / anova.df_parts
+    } else {
+        ms_ops_within
+    };
+
+    let repeatability = ms_error.max(0.0);
+    let reproducibility = if anova.df_ops_within > 0.0 && anova.df_error > 0.0 {
+        ((ms_ops_within - ms_error) / anova.n_trials).max(0.0)
+    } else {
+        0.0
+    };
+    let part_variance = if anova.df_parts > 0.0 {
+        ((ms_parts - ms_ops_within) / (anova.n_ops * anova.n_trials)).max(0.0)
+    } else {
+        0.0
+    };
+    GageComponents {
+        repeatability,
+        reproducibility,
+        part_variance,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1058,6 +1249,32 @@ mod tests {
         assert!((sum - 100.0).abs() < 1.0);
         let total_var: f64 = r.rows.iter().map(|row| row.variance).sum();
         assert!((total_var - r.total_variance).abs() < 1e-9);
+    }
+
+    #[test]
+    fn gage_modes_produce_distinct_variance_components() {
+        // Probe the review premise: Crossed and Nested must not produce the
+        // same variance-component decomposition for the same measurement grid.
+        let mut panel = QualityPanel::default();
+        panel.gage_mode = GageMode::Crossed;
+        let crossed = panel.gage_result().unwrap();
+        panel.gage_mode = GageMode::Nested;
+        let nested = panel.gage_result().unwrap();
+
+        assert_eq!(crossed.mode, GageMode::Crossed);
+        assert_eq!(nested.mode, GageMode::Nested);
+        assert!(
+            (crossed.total_variance - nested.total_variance).abs() > 1e-9,
+            "mode must change the total gage variance: crossed={:?} nested={:?}",
+            crossed.rows,
+            nested.rows
+        );
+        assert!(
+            (crossed.rows[1].variance - nested.rows[1].variance).abs() > 1e-9,
+            "mode must change the reproducibility estimate: crossed={:?} nested={:?}",
+            crossed.rows,
+            nested.rows
+        );
     }
 
     #[test]
