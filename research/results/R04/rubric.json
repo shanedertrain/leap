@@ -1,0 +1,151 @@
+{
+  "mission": "R04",
+  "title": "Desktop prototypes",
+  "date": "2026-11-23",
+  "evidence_policy": "No numeric scores are fabricated. Every score is null until a measured run exists; status reflects this sandbox (no network, no cargo/rustc). Weights follow TECHNOLOGY_SELECTION.md (correctness/fit 25%, performance/resource use 25%, maintenance/stability 15%, integration effort 15%, cross-platform UX 15%, build/package burden 5%).",
+  "candidates": ["egui/eframe+wgpu", "Densa", "GPUI"],
+  "criteria": [
+    {
+      "id": "grid",
+      "label": "Data grid (virtual rows/columns, headers, typed metadata, freeze panes, multi-cell paste)",
+      "documented_notes": {
+        "egui/eframe+wgpu": "egui is an immediate-mode toolkit; grid/table is typically built on egui widgets or companion crates (e.g. rerun egui crates / egui_extras); not out of the box (documented, see repo UPSTREAM_REUSE.md).",
+        "Densa": "Densa provides a paged grid with GridSource/GridModel and arrow adapters (documented in repo UPSTREAM_REUSE.md); distinct UI toolkit, inspect boundaries in R03.",
+        "GPUI": "GPUI focuses on a GPU-rendered retained-mode UI with gpui-component docking/components; spreadsheet grid is not its primary feature (documented in repo UPSTREAM_REUSE.md)."
+      },
+      "scores": {
+        "egui/eframe+wgpu": {"score": null, "status": "not_measured_blocked_offline"},
+        "Densa": {"score": null, "status": "not_measured_blocked_offline"},
+        "GPUI": {"score": null, "status": "not_measured_blocked_offline"}
+      }
+    },
+    {
+      "id": "editing",
+      "label": "Cell editing / undo / clipboard TSV / atomic validation",
+      "documented_notes": {
+        "egui/eframe+wgpu": "Requires custom edit handling; undo/redo not built in (documented).",
+        "Densa": "Grid-oriented with incremental views; editing semantics to be verified in prototype (documented as unverified).",
+        "GPUI": "Retained-mode editing possible via component crates; undo not built in (documented as unverified)."
+      },
+      "scores": {
+        "egui/eframe+wgpu": {"score": null, "status": "not_measured_blocked_offline"},
+        "Densa": {"score": null, "status": "not_measured_blocked_offline"},
+        "GPUI": {"score": null, "status": "not_measured_blocked_offline"}
+      }
+    },
+    {
+      "id": "docking",
+      "label": "Dockable views (project tree, data, analysis, jobs, status)",
+      "documented_notes": {
+        "egui/eframe+wgpu": "dock_area requires custom or companion crates (documented).",
+        "Densa": "Intended as a desktop UI workspace; docking model to be verified in prototype (documented as unverified).",
+        "GPUI": "gpui-component ships docking-style desktop components; verify current repo redirects (documented in repo UPSTREAM_REUSE.md)."
+      },
+      "scores": {
+        "egui/eframe+wgpu": {"score": null, "status": "not_measured_blocked_offline"},
+        "Densa": {"score": null, "status": "not_measured_blocked_offline"},
+        "GPUI": {"score": null, "status": "not_measured_blocked_offline"}
+      }
+    },
+    {
+      "id": "plots",
+      "label": "Plots (scatter/line, rsplot/wgpu adapter, export SVG/PDF/PNG)",
+      "documented_notes": {
+        "egui/eframe+wgpu": "Natural fit: rsplot/egui/wgpu is the leading candidate in TECHNOLOGY_SELECTION.md; export path needs a vector backend (documented).",
+        "Densa": "Plots/visualization not its primary role; would need adapter (documented).",
+        "GPUI": "Requires custom plot rendering; wgpu-based rendering possible (documented as unverified)."
+      },
+      "scores": {
+        "egui/eframe+wgpu": {"score": null, "status": "not_measured_blocked_offline"},
+        "Densa": {"score": null, "status": "not_measured_blocked_offline"},
+        "GPUI": {"score": null, "status": "not_measured_blocked_offline"}
+      }
+    },
+    {
+      "id": "linked_selection",
+      "label": "Linked selection (grid<->plot region/brushing, cached <50ms p95)",
+      "documented_notes": {
+        "egui/eframe+wgpu": "Requires custom selection state shared between grid and plot (documented).",
+        "Densa": "Incremental views / frame handoff suggest data-driven updates; selection semantics unverified (documented).",
+        "GPUI": "Retained-mode reactive state could support linking; unverified (documented)."
+      },
+      "scores": {
+        "egui/eframe+wgpu": {"score": null, "status": "not_measured_blocked_offline"},
+        "Densa": {"score": null, "status": "not_measured_blocked_offline"},
+        "GPUI": {"score": null, "status": "not_measured_blocked_offline"}
+      }
+    },
+    {
+      "id": "accessibility",
+      "label": "Accessibility (keyboard-first, screen readers, contrast, no color-only)",
+      "documented_notes": {
+        "egui/eframe+wgpu": "Documented as supporting accessibility features; screen-reader coverage unverified for this context (repo docs).",
+        "Densa": "Accessibility support unverified for this context (repo docs).",
+        "GPUI": "Accessibility/screen-reader support unverified for this context (repo docs)."
+      },
+      "scores": {
+        "egui/eframe+wgpu": {"score": null, "status": "not_measured_blocked_offline"},
+        "Densa": {"score": null, "status": "not_measured_blocked_offline"},
+        "GPUI": {"score": null, "status": "not_measured_blocked_offline"}
+      }
+    },
+    {
+      "id": "dpi",
+      "label": "DPI / multi-monitor scaling",
+      "documented_notes": {
+        "egui/eframe+wgpu": "eframe handles DPI scaling; needs verification on target displays (repo docs).",
+        "Densa": "DPI behavior unverified for this context.",
+        "GPUI": "DPI handling unverified for this context."
+      },
+      "scores": {
+        "egui/eframe+wgpu": {"score": null, "status": "not_measured_blocked_offline"},
+        "Densa": {"score": null, "status": "not_measured_blocked_offline"},
+        "GPUI": {"score": null, "status": "not_measured_blocked_offline"}
+      }
+    },
+    {
+      "id": "software_fallback",
+      "label": "Software fallback graphics (integrated/no GPU) without broken UI",
+      "documented_notes": {
+        "egui/eframe+wgpu": "wgpu has a software fallback path; needs explicit test with device loss/fallback (documented in repo docs; not verified here).",
+        "Densa": "Fallback path unverified.",
+        "GPUI": "Fallback path unverified."
+      },
+      "scores": {
+        "egui/eframe+wgpu": {"score": null, "status": "not_measured_blocked_offline"},
+        "Densa": {"score": null, "status": "not_measured_blocked_offline"},
+        "GPUI": {"score": null, "status": "not_measured_blocked_offline"}
+      }
+    },
+    {
+      "id": "offline_builds",
+      "label": "Offline builds / bundle (pinned deps, no network at build or run)",
+      "documented_notes": {
+        "egui/eframe+wgpu": "Pure Rust + wgpu; offline builds feasible with pinned Cargo.lock and vendored deps (documented as requirement; not built here).",
+        "Densa": "Offline build feasibility unverified; repository redirects/maturity unverified (documented).",
+        "GPUI": "Offline build feasibility unverified; repo redirects/maturity unverified (documented)."
+      },
+      "scores": {
+        "egui/eframe+wgpu": {"score": null, "status": "not_measured_blocked_offline"},
+        "Densa": {"score": null, "status": "not_measured_blocked_offline"},
+        "GPUI": {"score": null, "status": "not_measured_blocked_offline"}
+      }
+    }
+  ],
+  "mandatory_pass_fail": {
+    "offline_operation": "not_verified_blocked_offline",
+    "legal_compatibility": "not_verified_blocked_offline_license_audit_pending",
+    "no_data_loss": "not_verified_blocked_offline",
+    "correctness": "not_verified_blocked_offline",
+    "local_cpu_analytical_path": "not_verified_blocked_offline",
+    "accessible_basic_workflow": "not_verified_blocked_offline",
+    "target_os_feasibility": "not_verified_blocked_offline",
+    "replaceable_boundary": "not_verified_blocked_offline"
+  },
+  "weighted_total": {
+    "egui/eframe+wgpu": null,
+    "Densa": null,
+    "GPUI": null,
+    "note": "Weights 25/25/15/15/15/5 per TECHNOLOGY_SELECTION.md; totals are null until measured. Do not interpret null as a zero or a win."
+  }
+}
