@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import prototype as proto
 
