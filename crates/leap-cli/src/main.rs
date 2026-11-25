@@ -1,11 +1,21 @@
-//! Leap CLI — offline statistical analysis command line (GPL-3.0-or-later).
+//! LEAP — Linked Exploratory Analysis & Plotting (GPL-3.0-or-later).
 //!
-//! Subcommands:
+//! Subcommands (G3):
 //! - `leap inspect <file>`            — CSV/Parquet summary JSON
 //! - `leap fit-ols <file> --y <col> --x <col1,col2> [--selected <ids>] [--json]`
 //! - `leap export-svg <file> --x <col> --y <col> --out <file.svg> [--selected <ids>]`
 //! - `leap project save <input> --out <proj.leap>`
 //! - `leap project open <proj.leap>`
+//!
+//! Subcommands (G4):
+//! - `leap ttest <file> --mode one|two|paired --column <col>|--a <col> --b <col> ...`
+//! - `leap nonparametric <file> --mode mann-whitney|wilcoxon|kruskal|spearman|kendall ...`
+//! - `leap contingency <file> --rows <col> --cols <col>`
+//! - `leap glm <file> --y <col> --x <col1,col2> --family binomial|poisson`
+//! - `leap pca <file> --columns <col1,col2> [--mode standardized|centered]`
+//! - `leap distribution <file> --column <col>`
+//! - `leap formula <file> --formula "name = expr" ...`
+//! - `leap graph-svg <file> --kind scatter|line|histogram ... --out <file.svg>`
 //!
 //! Note on numeric value extraction: leap-cli deliberately carries no direct
 //! `arrow` dependency (workspace lockfile is frozen). Cell values are read
@@ -22,16 +32,30 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 use leap_core::{CancelToken, DatasetVersion, PlotKind, PlotSpec, RowId, SelectionSet};
+use leap_data::formula::{FormulaSet, Value as FormulaValue};
 use leap_data::io::{export_csv, import_csv, import_parquet, ImportOutcome};
 use leap_data::project::{Project, ProjectStore};
+use leap_stats::contingency::ContingencyTable;
 use leap_stats::descriptives::{descriptives, SeriesPoint};
 use leap_stats::diagnostics::{residual_diagnostics, DiagnosticsInput};
+use leap_stats::distribution::{
+    anderson_darling_normality, compare_fits, empirical_quantiles, FittedParams,
+};
+use leap_stats::glm::{fit_glm, Family, GlmSpec};
+use leap_stats::multivariate::{pca, PcaMode};
+use leap_stats::nonparametric::{
+    kendall_tau_b, kruskal_wallis_h, mann_whitney_u, spearman_rho, wilcoxon_signed_rank,
+};
 use leap_stats::ols::{fit_ols, Basis, OlsSpec};
 use leap_stats::profiler::{even_grid, OlsProfileModel, PredictorSpec};
-use leap_plot::svg::{render_to_file, PlotPoint, SvgOptions};
+use leap_stats::ttest::{one_sample_ttest, paired_ttest, two_sample_ttest, Alternative};
+use leap_plot::svg::{
+    compute_histogram, render_histogram_svg, render_svg, render_to_file, write_svg_file,
+    HistogramValue, PlotPoint, SvgOptions,
+};
 
 #[derive(Parser)]
-#[command(name = "leap", version, about = "Leap — offline statistical analysis CLI")]
+#[command(name = "leap", version, about = "LEAP — Linked Exploratory Analysis & Plotting (GPL-3.0-or-later)")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -74,6 +98,130 @@ enum Command {
     Project {
         #[command(subcommand)]
         cmd: ProjectCommand,
+    },
+    /// Exact t-test (one-sample, two-sample or paired).
+    Ttest {
+        file: PathBuf,
+        /// one | two | paired
+        #[arg(long, value_parser = ["one", "two", "paired"])]
+        mode: String,
+        /// Column for one-sample mode.
+        #[arg(long)]
+        column: Option<String>,
+        /// First column for two-sample / paired mode.
+        #[arg(long)]
+        a: Option<String>,
+        /// Second column for two-sample / paired mode.
+        #[arg(long)]
+        b: Option<String>,
+        /// Hypothesized mean (one-sample mode).
+        #[arg(long)]
+        mu0: Option<f64>,
+        /// Significance level.
+        #[arg(long, default_value = "0.05")]
+        alpha: f64,
+        /// Alternative hypothesis.
+        #[arg(long, value_parser = ["two-sided", "greater", "less"], default_value = "two-sided")]
+        alternative: String,
+        /// Use pooled (equal-variance) t-test for two-sample mode.
+        #[arg(long)]
+        equal_var: bool,
+    },
+    /// Nonparametric tests: mann-whitney, wilcoxon, kruskal, spearman, kendall.
+    Nonparametric {
+        file: PathBuf,
+        #[arg(long, value_parser = ["mann-whitney", "wilcoxon", "kruskal", "spearman", "kendall"])]
+        mode: String,
+        /// First sample column (mann-whitney, wilcoxon).
+        #[arg(long)]
+        a: Option<String>,
+        /// Second sample column (mann-whitney, wilcoxon).
+        #[arg(long)]
+        b: Option<String>,
+        /// Value column (kruskal).
+        #[arg(long)]
+        value: Option<String>,
+        /// Categorical group column (kruskal).
+        #[arg(long)]
+        group: Option<String>,
+        /// X column (spearman, kendall).
+        #[arg(long)]
+        x: Option<String>,
+        /// Y column (spearman, kendall).
+        #[arg(long)]
+        y: Option<String>,
+        /// Apply continuity correction.
+        #[arg(long)]
+        continuity_correction: bool,
+    },
+    /// Contingency table analysis from two categorical columns.
+    Contingency {
+        file: PathBuf,
+        /// Row-category column.
+        #[arg(long)]
+        rows: String,
+        /// Column-category column.
+        #[arg(long)]
+        cols: String,
+        /// Confidence level for the odds-ratio interval.
+        #[arg(long, default_value = "0.95")]
+        confidence: f64,
+    },
+    /// Generalized linear model (binomial/logistic or Poisson).
+    Glm {
+        file: PathBuf,
+        #[arg(long)]
+        y: String,
+        #[arg(long, value_delimiter = ',')]
+        x: Vec<String>,
+        #[arg(long, value_parser = ["binomial", "poisson"])]
+        family: String,
+        /// Comma-separated row ids to restrict the fit to.
+        #[arg(long)]
+        selected: Option<String>,
+    },
+    /// Principal component analysis over numeric columns.
+    Pca {
+        file: PathBuf,
+        /// Comma-separated numeric columns to analyze.
+        #[arg(long, value_delimiter = ',')]
+        columns: Vec<String>,
+        #[arg(long, value_parser = ["standardized", "centered"], default_value = "standardized")]
+        mode: String,
+    },
+    /// Univariate distribution fitting, normality test and quantiles.
+    Distribution {
+        file: PathBuf,
+        #[arg(long)]
+        column: String,
+    },
+    /// Evaluate formula columns (e.g. `--formula "z = x1 + x2"`).
+    Formula {
+        file: PathBuf,
+        /// Formula definitions of the form "name = expression". Repeatable.
+        #[arg(long, value_name = "name = expr")]
+        formula: Vec<String>,
+    },
+    /// Render a scatter, line or histogram plot as SVG.
+    GraphSvg {
+        file: PathBuf,
+        #[arg(long, value_parser = ["scatter", "line", "histogram"])]
+        kind: String,
+        #[arg(long)]
+        x: Option<String>,
+        #[arg(long)]
+        y: Option<String>,
+        /// Column for histogram mode.
+        #[arg(long)]
+        column: Option<String>,
+        /// Bin count for histogram mode.
+        #[arg(long, default_value = "20")]
+        bins: u32,
+        #[arg(long)]
+        out: PathBuf,
+        /// Comma-separated row ids to mark as selected.
+        #[arg(long)]
+        selected: Option<String>,
     },
 }
 
@@ -831,6 +979,739 @@ fn cmd_project_open(project_dir: &Path) -> Result<String, leap_core::LeapError> 
 }
 
 // ---------------------------------------------------------------------------
+// G4 helpers
+// ---------------------------------------------------------------------------
+
+fn parse_alternative(s: &str) -> Result<Alternative, leap_core::LeapError> {
+    match s {
+        "two-sided" => Ok(Alternative::TwoSided),
+        "greater" => Ok(Alternative::Greater),
+        "less" => Ok(Alternative::Less),
+        other => Err(leap_core::LeapError::InvalidInput(format!(
+            "unknown alternative {other:?} (expected two-sided|greater|less)"
+        ))),
+    }
+}
+
+fn cmd_ttest(
+    file: &Path,
+    mode: &str,
+    column: Option<&str>,
+    a: Option<&str>,
+    b: Option<&str>,
+    mu0: Option<f64>,
+    alpha: f64,
+    alternative: &str,
+    equal_var: bool,
+) -> Result<String, leap_core::LeapError> {
+    let format = format_of(file)?;
+    let outcome = import_file(file)?;
+    let alt = parse_alternative(alternative)?;
+    let data = read_csv(&outcome)?;
+
+    let result = match mode {
+        "one" => {
+            let col = column.ok_or_else(|| leap_core::LeapError::InvalidInput(
+                "one-sample mode requires --column".into(),
+            ))?;
+            let mu0 = mu0.ok_or_else(|| leap_core::LeapError::InvalidInput(
+                "one-sample mode requires --mu0".into(),
+            ))?;
+            required_columns(&outcome, &[col])?;
+            let values = required_numeric(&data, &outcome, col)?;
+            one_sample_ttest(&values, mu0, alpha, alt)?
+        }
+        "two" => {
+            let (a, b) = two_cols(&outcome, a, b)?;
+            let va = required_numeric(&data, &outcome, a)?;
+            let vb = required_numeric(&data, &outcome, b)?;
+            two_sample_ttest(&va, &vb, equal_var, alpha, alt)?
+        }
+        "paired" => {
+            let (a, b) = two_cols(&outcome, a, b)?;
+            let va = required_numeric(&data, &outcome, a)?;
+            let vb = required_numeric(&data, &outcome, b)?;
+            paired_ttest(&va, &vb, alpha, alt)?
+        }
+        other => {
+            return Err(leap_core::LeapError::InvalidInput(format!(
+                "unknown ttest mode {other:?}"
+            )))
+        }
+    };
+
+    let out = serde_json::json!({
+        "file": file.to_string_lossy().to_string(),
+        "format": format,
+        "mode": mode,
+        "alpha": alpha,
+        "alternative": alternative,
+        "mean_difference": num(result.mean_difference),
+        "se": num(result.se),
+        "t": num(result.t),
+        "df": opt_num(result.df),
+        "p_value": num(result.p_value),
+        "ci_low": opt_num(result.ci_low),
+        "ci_high": opt_num(result.ci_high),
+        "cohens_d": opt_num(result.cohens_d),
+        "hedges_g": opt_num(result.hedges_g),
+        "n": result.n,
+        "n_missing": result.n_missing,
+    });
+    Ok(json_output(&out, false))
+}
+
+fn two_cols<'a>(
+    outcome: &ImportOutcome,
+    a: Option<&'a str>,
+    b: Option<&'a str>,
+) -> Result<(&'a str, &'a str), leap_core::LeapError> {
+    let a = a.ok_or_else(|| leap_core::LeapError::InvalidInput(
+        "two/paired mode requires --a and --b".into(),
+    ))?;
+    let b = b.ok_or_else(|| leap_core::LeapError::InvalidInput(
+        "two/paired mode requires --a and --b".into(),
+    ))?;
+    required_columns(outcome, &[a, b])?;
+    Ok((a, b))
+}
+
+fn cmd_nonparametric(
+    file: &Path,
+    mode: &str,
+    a: Option<&str>,
+    b: Option<&str>,
+    value: Option<&str>,
+    group: Option<&str>,
+    x: Option<&str>,
+    y: Option<&str>,
+    continuity_correction: bool,
+) -> Result<String, leap_core::LeapError> {
+    let format = format_of(file)?;
+    let outcome = import_file(file)?;
+    let data = read_csv(&outcome)?;
+
+    let mut out = serde_json::json!({
+        "file": file.to_string_lossy().to_string(),
+        "format": format,
+        "mode": mode,
+    });
+
+    match mode {
+        "mann-whitney" => {
+            let (a_name, b_name) = two_cols(&outcome, a, b)?;
+            let va = required_numeric(&data, &outcome, a_name)?;
+            let vb = required_numeric(&data, &outcome, b_name)?;
+            let xa: Vec<f64> = va.iter().flatten().copied().filter(|v| v.is_finite()).collect();
+            let xb: Vec<f64> = vb.iter().flatten().copied().filter(|v| v.is_finite()).collect();
+            let r = mann_whitney_u(&xa, &xb, continuity_correction)?;
+            out["u"] = num(r.u);
+            out["mean"] = num(r.mean);
+            out["sd"] = num(r.sd);
+            out["z"] = num(r.z);
+            out["p_value"] = num(r.p_value);
+            out["n_a"] = serde_json::json!(xa.len());
+            out["n_b"] = serde_json::json!(xb.len());
+        }
+        "wilcoxon" => {
+            let (a_name, b_name) = two_cols(&outcome, a, b)?;
+            let va = required_numeric(&data, &outcome, a_name)?;
+            let vb = required_numeric(&data, &outcome, b_name)?;
+            let mut diffs = Vec::new();
+            for i in 0..va.len() {
+                if let (Some(x), Some(y)) = (va[i], vb[i]) {
+                    if x.is_finite() && y.is_finite() {
+                        diffs.push(x - y);
+                    }
+                }
+            }
+            let r = wilcoxon_signed_rank(&diffs, continuity_correction)?;
+            out["w_plus"] = num(r.w_plus);
+            out["n"] = serde_json::json!(r.n);
+            out["mean"] = num(r.mean);
+            out["sd"] = num(r.sd);
+            out["z"] = num(r.z);
+            out["p_value"] = num(r.p_value);
+        }
+        "kruskal" => {
+            let value = value.ok_or_else(|| leap_core::LeapError::InvalidInput(
+                "kruskal mode requires --value and --group".into(),
+            ))?;
+            let group = group.ok_or_else(|| leap_core::LeapError::InvalidInput(
+                "kruskal mode requires --value and --group".into(),
+            ))?;
+            required_columns(&outcome, &[value, group])?;
+            let values = required_numeric(&data, &outcome, value)?;
+            let col = column_cells(&data, group).ok_or_else(|| leap_core::LeapError::Schema(
+                format!("group column {group:?} missing"),
+            ))?;
+            let mut groups: std::collections::BTreeMap<String, Vec<f64>> = std::collections::BTreeMap::new();
+            for (i, cell) in col.cells.iter().enumerate() {
+                let label = cell.trim().to_string();
+                if label.is_empty() {
+                    continue;
+                }
+                if let Some(v) = values[i] {
+                    if v.is_finite() {
+                        groups.entry(label).or_default().push(v);
+                    }
+                }
+            }
+            if groups.len() < 2 {
+                return Err(leap_core::LeapError::InsufficientData(
+                    "kruskal-wallis requires at least 2 groups with values".into(),
+                ));
+            }
+            let group_list: Vec<Vec<f64>> = groups.values().cloned().collect();
+            let r = kruskal_wallis_h(&group_list)?;
+            out["h"] = num(r.h);
+            out["df"] = serde_json::json!(r.df);
+            out["p_value"] = num(r.p_value);
+            out["groups"] = serde_json::json!(groups.keys().cloned().collect::<Vec<_>>());
+        }
+        "spearman" | "kendall" => {
+            let (x, y) = (x.ok_or_else(|| leap_core::LeapError::InvalidInput(
+                "spearman/kendall mode requires --x and --y".into(),
+            ))?, y.ok_or_else(|| leap_core::LeapError::InvalidInput(
+                "spearman/kendall mode requires --x and --y".into(),
+            ))?);
+            required_columns(&outcome, &[x, y])?;
+            let xv = required_numeric(&data, &outcome, x)?;
+            let yv = required_numeric(&data, &outcome, y)?;
+            let mut xs = Vec::new();
+            let mut ys = Vec::new();
+            for i in 0..xv.len() {
+                if let (Some(x), Some(y)) = (xv[i], yv[i]) {
+                    if x.is_finite() && y.is_finite() {
+                        xs.push(x);
+                        ys.push(y);
+                    }
+                }
+            }
+            if mode == "spearman" {
+                let r = spearman_rho(&xs, &ys)?;
+                out["rho"] = num(r.rho);
+                out["z"] = num(r.z);
+                out["p_value"] = num(r.p_value);
+            } else {
+                let r = kendall_tau_b(&xs, &ys)?;
+                out["tau"] = num(r.tau);
+                out["z"] = num(r.z);
+                out["p_value"] = num(r.p_value);
+            }
+            out["n"] = serde_json::json!(xs.len());
+        }
+        other => {
+            return Err(leap_core::LeapError::InvalidInput(format!(
+                "unknown nonparametric mode {other:?}"
+            )))
+        }
+    }
+    Ok(json_output(&out, false))
+}
+
+fn cmd_contingency(
+    file: &Path,
+    rows: &str,
+    cols: &str,
+    confidence: f64,
+) -> Result<String, leap_core::LeapError> {
+    let format = format_of(file)?;
+    let outcome = import_file(file)?;
+    required_columns(&outcome, &[rows, cols])?;
+    let data = read_csv(&outcome)?;
+
+    let row_cells = column_cells(&data, rows).ok_or_else(|| leap_core::LeapError::Schema(
+        format!("row column {rows:?} missing"),
+    ))?;
+    let col_cells = column_cells(&data, cols).ok_or_else(|| leap_core::LeapError::Schema(
+        format!("column column {cols:?} missing"),
+    ))?;
+
+    let mut row_labels: Vec<String> = Vec::new();
+    let mut col_labels: Vec<String> = Vec::new();
+    for c in row_cells.cells.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        if !row_labels.contains(&c) {
+            row_labels.push(c);
+        }
+    }
+    for c in col_cells.cells.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        if !col_labels.contains(&c) {
+            col_labels.push(c);
+        }
+    }
+    row_labels.sort();
+    col_labels.sort();
+    if row_labels.is_empty() || col_labels.is_empty() {
+        return Err(leap_core::LeapError::InsufficientData(
+            "contingency table has no usable rows".into(),
+        ));
+    }
+
+    let mut counts = vec![vec![0.0f64; col_labels.len()]; row_labels.len()];
+    for i in 0..row_cells.cells.len() {
+        let r = row_cells.cells[i].trim();
+        let c = col_cells.cells[i].trim();
+        if r.is_empty() || c.is_empty() {
+            continue;
+        }
+        let ri = row_labels.iter().position(|l| l == r).unwrap();
+        let ci = col_labels.iter().position(|l| l == c).unwrap();
+        counts[ri][ci] += 1.0;
+    }
+
+    let table = ContingencyTable::new(counts).map_err(|e| leap_core::LeapError::Numerical(e.to_string()))?;
+    let expected = table.expected().map_err(|e| leap_core::LeapError::Numerical(e.to_string()))?;
+    let chi = table.chi_square().map_err(|e| leap_core::LeapError::Numerical(e.to_string()))?;
+    let lr = table.likelihood_ratio().map_err(|e| leap_core::LeapError::Numerical(e.to_string()))?;
+    let cramer_v = table.cramer_v().map_err(|e| leap_core::LeapError::Numerical(e.to_string()))?;
+
+    let mut fisher = serde_json::Value::Null;
+    let mut odds = serde_json::Value::Null;
+    if table.rows() == 2 && table.cols() == 2 {
+        let f = table.fisher_exact().map_err(|e| leap_core::LeapError::Numerical(e.to_string()))?;
+        fisher = serde_json::json!({ "p_value": num(f.p_value) });
+        let o = table.odds_ratio(confidence).map_err(|e| leap_core::LeapError::Numerical(e.to_string()))?;
+        odds = serde_json::json!({
+            "odds_ratio": num(o.odds_ratio),
+            "log_odds_se": num(o.log_odds_se),
+            "confidence_interval": [num(o.confidence_interval.0), num(o.confidence_interval.1)],
+            "haldane_anscombe_applied": o.haldane_anscombe_applied,
+        });
+    }
+
+    let out = serde_json::json!({
+        "file": file.to_string_lossy().to_string(),
+        "format": format,
+        "row_column": rows,
+        "col_column": cols,
+        "row_labels": row_labels,
+        "col_labels": col_labels,
+        "counts": table.counts(),
+        "expected": expected,
+        "row_totals": table.row_totals(),
+        "col_totals": table.col_totals(),
+        "grand_total": table.grand_total(),
+        "chi_square": { "statistic": num(chi.statistic), "df": num(chi.df), "p_value": num(chi.p_value) },
+        "likelihood_ratio": { "statistic": num(lr.statistic), "df": num(lr.df), "p_value": num(lr.p_value) },
+        "cramer_v": num(cramer_v),
+        "fisher_exact": fisher,
+        "odds_ratio": odds,
+    });
+    Ok(json_output(&out, false))
+}
+
+fn cmd_glm(
+    file: &Path,
+    y: &str,
+    x: &[String],
+    family: &str,
+    selected: Option<&str>,
+) -> Result<String, leap_core::LeapError> {
+    if x.is_empty() {
+        return Err(leap_core::LeapError::InvalidInput(
+            "--x requires at least one predictor column".into(),
+        ));
+    }
+    let format = format_of(file)?;
+    let outcome = import_file(file)?;
+    required_columns(&outcome, std::iter::once(y).chain(x.iter().map(|s| s.as_str())).collect::<Vec<_>>().as_slice())?;
+
+    let data = read_csv(&outcome)?;
+    let row_ids = row_ids_u64(&data)?;
+    let y_values = required_numeric(&data, &outcome, y)?;
+    let mut x_columns = Vec::with_capacity(x.len());
+    for name in x {
+        x_columns.push(required_numeric(&data, &outcome, name)?);
+    }
+
+    let selection = select_ids(selected)?;
+    let mask: Option<Vec<bool>> = selection.as_ref().map(|sel| {
+        row_ids.iter().map(|&id| sel.contains(RowId(id))).collect()
+    });
+
+    let n_total = row_ids.len();
+    let y_vec: Vec<f64> = y_values.iter().map(|v| v.filter(|v| v.is_finite()).unwrap_or(f64::NAN)).collect();
+    let x_vec: Vec<Vec<f64>> = (0..n_total).map(|i| {
+        x_columns.iter().map(|c| c[i].filter(|v| v.is_finite()).unwrap_or(f64::NAN)).collect()
+    }).collect();
+
+    let fam = match family {
+        "binomial" => Family::Binomial,
+        "poisson" => Family::Poisson,
+        other => return Err(leap_core::LeapError::InvalidInput(format!(
+            "unknown family {other:?} (expected binomial|poisson)"
+        ))),
+    };
+
+    let names: Vec<String> = x.to_vec();
+    let spec = GlmSpec {
+        y: &y_vec,
+        x: &x_vec,
+        selection: mask.as_deref(),
+        intercept: true,
+        family: fam,
+        x_names: Some(&names),
+        max_iter: 100,
+        tol: 1e-8,
+    };
+    let fit = fit_glm(&spec, &CancelToken::new())?;
+
+    let coefs: Vec<serde_json::Value> = fit.coefficients.iter().map(|c| serde_json::json!({
+        "name": c.name,
+        "estimate": num(c.estimate),
+        "std_error": num(c.std_error),
+        "z_stat": num(c.z_stat),
+        "p_value": num(c.p_value),
+        "ci_low": num(c.ci_low),
+        "ci_high": num(c.ci_high),
+        "ratio": num(c.ratio),
+    })).collect();
+
+    let out = serde_json::json!({
+        "file": file.to_string_lossy().to_string(),
+        "format": format,
+        "family": family,
+        "selected_only": selection.is_some(),
+        "n_total": n_total,
+        "n_used": fit.n_used,
+        "n_excluded_missing": fit.n_excluded_missing,
+        "n_excluded_unselected": fit.n_excluded_unselected,
+        "converged": fit.converged,
+        "iterations": fit.iterations,
+        "n_params": fit.n_params,
+        "rank": fit.rank,
+        "coefficients": coefs,
+        "deviance_null": num(fit.deviance_null),
+        "deviance_residual": num(fit.deviance_residual),
+        "log_likelihood": num(fit.log_likelihood),
+        "aic": num(fit.aic),
+        "bic": num(fit.bic),
+    });
+    Ok(json_output(&out, false))
+}
+
+fn cmd_pca(
+    file: &Path,
+    columns: &[String],
+    mode: &str,
+) -> Result<String, leap_core::LeapError> {
+    if columns.is_empty() {
+        return Err(leap_core::LeapError::InvalidInput(
+            "--columns requires at least one column".into(),
+        ));
+    }
+    let format = format_of(file)?;
+    let outcome = import_file(file)?;
+    required_columns(&outcome, columns.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice())?;
+    let data = read_csv(&outcome)?;
+
+    let mut col_vecs = Vec::with_capacity(columns.len());
+    for name in columns {
+        let vals = required_numeric(&data, &outcome, name)?;
+        col_vecs.push(vals.iter().map(|v| v.unwrap_or(f64::NAN)).collect());
+    }
+
+    let pca_mode = match mode {
+        "standardized" => PcaMode::Standardized,
+        "centered" => PcaMode::Centered,
+        other => return Err(leap_core::LeapError::InvalidInput(format!(
+            "unknown pca mode {other:?}"
+        ))),
+    };
+    let result = pca(&col_vecs, pca_mode)?;
+
+    let out = serde_json::json!({
+        "file": file.to_string_lossy().to_string(),
+        "format": format,
+        "mode": mode,
+        "columns": columns,
+        "eigenvalues": result.eigenvalues.iter().map(|&v| num(v)).collect::<Vec<_>>(),
+        "explained_variance_ratio": result.explained_variance_ratio.iter().map(|&v| num(v)).collect::<Vec<_>>(),
+        "cumulative_variance": result.cumulative_variance.iter().map(|&v| num(v)).collect::<Vec<_>>(),
+        "loadings": result.loadings,
+        "scores": result.scores,
+    });
+    Ok(json_output(&out, false))
+}
+
+fn fmt_params(kind: &str, params: &FittedParams) -> serde_json::Value {
+    match params {
+        FittedParams::Normal { mean, sd } => serde_json::json!({ "kind": kind, "mean": num(*mean), "sd": num(*sd) }),
+        FittedParams::Lognormal { mu, sigma } => serde_json::json!({ "kind": kind, "mu": num(*mu), "sigma": num(*sigma) }),
+        FittedParams::Exponential { scale } => serde_json::json!({ "kind": kind, "scale": num(*scale) }),
+        FittedParams::Weibull { shape, scale } => serde_json::json!({ "kind": kind, "shape": num(*shape), "scale": num(*scale) }),
+    }
+}
+
+fn kind_name(k: leap_stats::distribution::DistributionKind) -> &'static str {
+    match k {
+        leap_stats::distribution::DistributionKind::Normal => "normal",
+        leap_stats::distribution::DistributionKind::Lognormal => "lognormal",
+        leap_stats::distribution::DistributionKind::Exponential => "exponential",
+        leap_stats::distribution::DistributionKind::Weibull => "weibull",
+    }
+}
+
+fn cmd_distribution(
+    file: &Path,
+    column: &str,
+) -> Result<String, leap_core::LeapError> {
+    let format = format_of(file)?;
+    let outcome = import_file(file)?;
+    required_columns(&outcome, &[column])?;
+    let data = read_csv(&outcome)?;
+    let values = required_numeric(&data, &outcome, column)?;
+    let vals: Vec<f64> = values.iter().flatten().copied().filter(|v| v.is_finite()).collect();
+    if vals.is_empty() {
+        return Err(leap_core::LeapError::InsufficientData(
+            "distribution requires at least one finite observation".into(),
+        ));
+    }
+
+    let fits = compare_fits(&vals)?;
+    let fits_json: Vec<serde_json::Value> = fits.iter().map(|f| serde_json::json!({
+        "kind": kind_name(f.kind),
+        "params": fmt_params(kind_name(f.kind), &f.params),
+        "log_likelihood": num(f.log_likelihood),
+        "n_params": f.n_params,
+        "aic": num(f.aic),
+        "bic": num(f.bic),
+        "n": f.n,
+    })).collect();
+
+    let ad = anderson_darling_normality(&vals).ok();
+    let quantiles = empirical_quantiles(&vals)?;
+
+    let out = serde_json::json!({
+        "file": file.to_string_lossy().to_string(),
+        "format": format,
+        "column": column,
+        "n": vals.len(),
+        "fits": fits_json,
+        "anderson_darling": ad.map(|a| serde_json::json!({
+            "statistic": num(a.statistic),
+            "adjusted_statistic": num(a.adjusted_statistic),
+            "p_value": num(a.p_value),
+            "n": a.n,
+        })),
+        "quantiles": {
+            "p5": num(quantiles.p5),
+            "p25": num(quantiles.p25),
+            "p50": num(quantiles.p50),
+            "p75": num(quantiles.p75),
+            "p95": num(quantiles.p95),
+            "n": quantiles.n,
+        },
+    });
+    Ok(json_output(&out, false))
+}
+
+fn cmd_formula(
+    file: &Path,
+    formulas: &[String],
+) -> Result<String, leap_core::LeapError> {
+    if formulas.is_empty() {
+        return Err(leap_core::LeapError::InvalidInput(
+            "--formula requires at least one \"name = expression\"".into(),
+        ));
+    }
+    let format = format_of(file)?;
+    let outcome = import_file(file)?;
+    let data = read_csv(&outcome)?;
+
+    // Parse "name = expr" definitions.
+    let mut defs: Vec<(String, String)> = Vec::new();
+    for spec in formulas {
+        let eq = spec.find('=').ok_or_else(|| leap_core::LeapError::InvalidInput(
+            format!("formula must be of the form \"name = expression\", got {spec:?}"),
+        ))?;
+        let name = spec[..eq].trim().to_string();
+        let expr = spec[eq + 1..].trim().to_string();
+        if name.is_empty() || expr.is_empty() {
+            return Err(leap_core::LeapError::InvalidInput(format!(
+                "formula must be of the form \"name = expression\", got {spec:?}"
+            )));
+        }
+        defs.push((name, expr));
+    }
+
+    let formula_set = FormulaSet::build(&defs.iter().map(|(n, e)| (n.clone(), e.clone())).collect::<Vec<_>>())
+        .map_err(|e| leap_core::LeapError::InvalidInput(format!("invalid formula set: {e}")))?;
+
+    // Check data columns referenced by formulas exist.
+    for col in formula_set.required_data_columns() {
+        col_name_of(&outcome, col)?;
+    }
+
+    // Pre-extract numeric cells as f64 maps.
+    let mut col_cells: std::collections::HashMap<String, Vec<Option<f64>>> = std::collections::HashMap::new();
+    for name in formula_set.required_data_columns() {
+        if let Some(vals) = numeric_column(&data, name)? {
+            col_cells.insert(name.to_string(), vals);
+        } else {
+            // Non-numeric data column: formulas will resolve it to Missing.
+            col_cells.insert(name.to_string(), vec![None; data.rows.len()]);
+        }
+    }
+
+    let mut result_formulas = Vec::new();
+    for (name, expr) in &defs {
+        let mut values: Vec<serde_json::Value> = Vec::with_capacity(data.rows.len());
+        for row in 0..data.rows.len() {
+            let mut env: std::collections::HashMap<String, FormulaValue> = std::collections::HashMap::new();
+            for (col_name, cell_vals) in &col_cells {
+                let v = cell_vals.get(row).copied().unwrap_or(None);
+                env.insert(col_name.clone(), match v {
+                    Some(x) if x.is_finite() => FormulaValue::Number(x),
+                    _ => FormulaValue::Missing,
+                });
+            }
+            let v = formula_set.evaluate(name, &env)
+                .map_err(|e| leap_core::LeapError::InvalidInput(format!("formula {name:?}: {e}")))?;
+            values.push(match v {
+                FormulaValue::Number(x) if x.is_finite() => serde_json::json!(x),
+                FormulaValue::Bool(b) => serde_json::json!(b),
+                _ => serde_json::Value::Null,
+            });
+        }
+        result_formulas.push(serde_json::json!({
+            "name": name,
+            "expression": expr,
+            "values": values,
+        }));
+    }
+
+    let out = serde_json::json!({
+        "file": file.to_string_lossy().to_string(),
+        "format": format,
+        "formulas": result_formulas,
+    });
+    Ok(json_output(&out, false))
+}
+
+fn cmd_graph_svg(
+    file: &Path,
+    kind: &str,
+    x: Option<&str>,
+    y: Option<&str>,
+    column: Option<&str>,
+    bins: u32,
+    out: &Path,
+    selected: Option<&str>,
+) -> Result<String, leap_core::LeapError> {
+    let format = format_of(file)?;
+    let outcome = import_file(file)?;
+    let data = read_csv(&outcome)?;
+    let row_ids = row_ids_u64(&data)?;
+    let selection = select_ids(selected)?;
+
+    match kind {
+        "histogram" => {
+            let column = column.ok_or_else(|| leap_core::LeapError::InvalidInput(
+                "histogram mode requires --column".into(),
+            ))?;
+            required_columns(&outcome, &[column])?;
+            let values = required_numeric(&data, &outcome, column)?;
+            let vals: Vec<f64> = values.iter().flatten().copied().filter(|v| v.is_finite()).collect();
+            if vals.is_empty() {
+                return Err(leap_core::LeapError::InvalidInput(
+                    "histogram requires at least one finite value".into(),
+                ));
+            }
+            let bin_list = compute_histogram(&vals, bins).map_err(|e| leap_core::LeapError::Numerical(e.to_string()))?;
+
+            let hist_values: Vec<HistogramValue> = values.iter().enumerate()
+                .filter_map(|(i, v)| v.filter(|v| v.is_finite()).map(|v| HistogramValue { row_id: RowId(row_ids[i]), value: v }))
+                .collect();
+
+            let spec = PlotSpec {
+                spec_version: 1,
+                kind: PlotKind::Histogram,
+                x_col: column.to_string(),
+                y_col: None,
+                title: None,
+                x_label: None,
+                y_label: None,
+                selection: selection.clone(),
+                bins: Some(bins),
+                legend: true,
+            };
+            let svg = render_histogram_svg(&spec, &hist_values, &SvgOptions::default())
+                .map_err(|e| leap_core::LeapError::Storage(format!("SVG export failed: {e}")))?;
+            write_svg_file(out, &svg).map_err(|e| leap_core::LeapError::Storage(format!("SVG export failed: {e}")))?;
+
+            let summary = serde_json::json!({
+                "file": file.to_string_lossy().to_string(),
+                "format": format,
+                "out": out.to_string_lossy().to_string(),
+                "kind": "histogram",
+                "column": column,
+                "bins": bins,
+                "bin_count": bin_list.len(),
+                "values": vals.len(),
+                "selected_points": selection.as_ref().map(|s| hist_values.iter().filter(|v| s.contains(v.row_id)).count()),
+            });
+            Ok(json_output(&summary, false))
+        }
+        "scatter" | "line" => {
+            let (x_name, y_name) = (x.ok_or_else(|| leap_core::LeapError::InvalidInput(
+                "scatter/line mode requires --x and --y".into(),
+            ))?, y.ok_or_else(|| leap_core::LeapError::InvalidInput(
+                "scatter/line mode requires --x and --y".into(),
+            ))?);
+            required_columns(&outcome, &[y_name, x_name])?;
+            let x_values = required_numeric(&data, &outcome, x_name)?;
+            let y_values = required_numeric(&data, &outcome, y_name)?;
+
+            let mut points = Vec::new();
+            for i in 0..row_ids.len() {
+                let (Some(xv), Some(yv)) = (x_values[i], y_values[i]) else { continue };
+                if !xv.is_finite() || !yv.is_finite() {
+                    continue;
+                }
+                points.push(PlotPoint { row_id: RowId(row_ids[i]), x: xv, y: yv });
+            }
+            if points.is_empty() {
+                return Err(leap_core::LeapError::InvalidInput(
+                    "no finite x/y points to plot".into(),
+                ));
+            }
+
+            let spec = PlotSpec {
+                spec_version: 1,
+                kind: if kind == "line" { PlotKind::Line } else { PlotKind::Scatter },
+                x_col: x_name.to_string(),
+                y_col: Some(y_name.to_string()),
+                title: None,
+                x_label: None,
+                y_label: None,
+                selection: selection.clone(),
+                bins: None,
+                legend: true,
+            };
+            let svg = render_svg(&spec, &points, &SvgOptions::default())
+                .map_err(|e| leap_core::LeapError::Storage(format!("SVG export failed: {e}")))?;
+            write_svg_file(out, &svg).map_err(|e| leap_core::LeapError::Storage(format!("SVG export failed: {e}")))?;
+
+            let summary = serde_json::json!({
+                "file": file.to_string_lossy().to_string(),
+                "format": format,
+                "out": out.to_string_lossy().to_string(),
+                "kind": kind,
+                "points": points.len(),
+                "selected_points": selection.as_ref().map(|s| points.iter().filter(|p| s.contains(p.row_id)).count()),
+            });
+            Ok(json_output(&summary, false))
+        }
+        other => Err(leap_core::LeapError::InvalidInput(format!(
+            "unknown graph kind {other:?}"
+        ))),
+    }
+}
+
+
+// ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
 
@@ -848,6 +1729,30 @@ fn run() -> Result<String, leap_core::LeapError> {
             ProjectCommand::Save { input, out } => cmd_project_save(&input, &out),
             ProjectCommand::Open { project } => cmd_project_open(&project),
         },
+        Command::Ttest { file, mode, column, a, b, mu0, alpha, alternative, equal_var } => {
+            cmd_ttest(&file, &mode, column.as_deref(), a.as_deref(), b.as_deref(), mu0, alpha, &alternative, equal_var)
+        }
+        Command::Nonparametric { file, mode, a, b, value, group, x, y, continuity_correction } => {
+            cmd_nonparametric(&file, &mode, a.as_deref(), b.as_deref(), value.as_deref(), group.as_deref(), x.as_deref(), y.as_deref(), continuity_correction)
+        }
+        Command::Contingency { file, rows, cols, confidence } => {
+            cmd_contingency(&file, &rows, &cols, confidence)
+        }
+        Command::Glm { file, y, x, family, selected } => {
+            cmd_glm(&file, &y, &x, &family, selected.as_deref())
+        }
+        Command::Pca { file, columns, mode } => {
+            cmd_pca(&file, &columns, &mode)
+        }
+        Command::Distribution { file, column } => {
+            cmd_distribution(&file, &column)
+        }
+        Command::Formula { file, formula } => {
+            cmd_formula(&file, &formula)
+        }
+        Command::GraphSvg { file, kind, x, y, column, bins, out, selected } => {
+            cmd_graph_svg(&file, &kind, x.as_deref(), y.as_deref(), column.as_deref(), bins, &out, selected.as_deref())
+        }
     }
 }
 
