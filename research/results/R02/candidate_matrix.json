@@ -1,317 +1,721 @@
 {
-  "schema_version": 1,
-  "generated_for": "R02 numerical ecosystem audit",
+  "schema_version": 2,
+  "generated_for": "R02 numerical ecosystem audit (per-method provider decision matrix)",
   "offline": true,
-  "legend": {
-    "claimed_status": "documented = claim from project docs/READMEs/name, not verified here; needs_online_audit = not inspectable offline, must be checked before adoption",
-    "decision_status": "not_decided (audit pending online inspection)"
+  "scope_note": "Nothing here is an adopted dependency. No network, no cargo, no vendored crate sources in the R02 sandbox: crate versions, license texts, dependency trees and concrete APIs are all blocked and must be verified online before adoption (see online_audit_checklist).",
+  "status_labels": {
+    "documented": "crate role comes from this project's own documents (TECHNOLOGY_SELECTION.md, UPSTREAM_REUSE.md, STATISTICAL_ENGINE.md); no crate source was inspected here",
+    "source_inspected": "crate source/manifest read locally (not achieved by R02 in the offline sandbox)",
+    "prototype_tested": "exercised by a script in this directory (Python stdlib baseline only)",
+    "independently_verified": "checked against an external oracle (not achieved by R02)",
+    "needs_online_audit": "claim (version, license, API surface, tail behaviour, test quality) cannot be checked offline"
+  },
+  "allowed_decision_status": ["not_decided", "needs_online_audit", "blocked"],
+  "fit_levels": {
+    "primary": "first implementation to evaluate for this method",
+    "secondary": "credible alternative if the primary fails the audit",
+    "support": "not the method provider itself; supplies linear algebra, containers or distributions the method needs",
+    "deferred": "plausible crate that is not a candidate for this method; recorded so the choice is explicit"
   },
   "crates": {
     "faer": {
-      "role": "dense linear algebra (BLAS-like)",
-      "license": "unverified (needs online check)",
-      "latest_version": "needs online check",
-      "status": "needs_online_audit",
-      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+      "documented_role": "dense linear algebra (numerical foundations)",
+      "doc_reference": "TECHNOLOGY_SELECTION.md (Numerical), UPSTREAM_REUSE.md",
+      "license": "needs_online_audit",
+      "version": "needs_online_audit",
+      "status": "documented",
+      "audit_status": "needs_online_audit",
+      "notes": "Role is documented; QR/SVD API names, pivoting, rank-revealing behaviour and conditioning output are unverified offline."
     },
     "statrs": {
-      "role": "statistics: descriptive, distributions, regression (documented)",
-      "license": "unverified (needs online check)",
-      "latest_version": "needs online check",
-      "status": "needs_online_audit",
-      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+      "documented_role": "statistics (descriptive, distributions, regression), numerical foundations",
+      "doc_reference": "TECHNOLOGY_SELECTION.md (Numerical), UPSTREAM_REUSE.md",
+      "license": "needs_online_audit",
+      "version": "needs_online_audit",
+      "status": "documented",
+      "audit_status": "needs_online_audit",
+      "notes": "Role is documented; which distributions, tail-stable quantiles and test procedures it actually exposes is unverified offline."
     },
     "ndarray": {
-      "role": "dense array container (documented)",
-      "license": "unverified (needs online check)",
-      "latest_version": "needs online check",
-      "status": "needs_online_audit",
-      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+      "documented_role": "dense array container (numerical foundations)",
+      "doc_reference": "TECHNOLOGY_SELECTION.md (Numerical)",
+      "license": "needs_online_audit",
+      "version": "needs_online_audit",
+      "status": "documented",
+      "audit_status": "needs_online_audit",
+      "notes": "Container/support role only; Arrow interoperability and copy behaviour belong to R05."
     },
     "nalgebra": {
-      "role": "linear algebra (documented)",
-      "license": "unverified (needs online check)",
-      "latest_version": "needs online check",
-      "status": "needs_online_audit",
-      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+      "documented_role": "linear algebra (numerical foundations)",
+      "doc_reference": "TECHNOLOGY_SELECTION.md (Numerical)",
+      "license": "needs_online_audit",
+      "version": "needs_online_audit",
+      "status": "documented",
+      "audit_status": "needs_online_audit",
+      "notes": "Alternative decomposition backend to faer; overlap must be resolved by benchmark, not by preference."
     },
     "argmin": {
-      "role": "numerical optimization (documented)",
-      "license": "unverified (needs online check)",
-      "latest_version": "needs online check",
-      "status": "needs_online_audit",
-      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+      "documented_role": "numerical optimization (numerical foundations)",
+      "doc_reference": "TECHNOLOGY_SELECTION.md (Numerical), UPSTREAM_REUSE.md",
+      "license": "needs_online_audit",
+      "version": "needs_online_audit",
+      "status": "documented",
+      "audit_status": "needs_online_audit",
+      "notes": "Optimization drivers; convergence reporting, constraint support and determinism unverified offline."
     },
     "sprs": {
-      "role": "sparse linear algebra (documented)",
-      "license": "unverified (needs online check)",
-      "latest_version": "needs online check",
-      "status": "needs_online_audit",
-      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+      "documented_role": "sparse linear algebra (numerical foundations)",
+      "doc_reference": "TECHNOLOGY_SELECTION.md (Numerical)",
+      "license": "needs_online_audit",
+      "version": "needs_online_audit",
+      "status": "documented",
+      "audit_status": "needs_online_audit",
+      "notes": "Only relevant once sparse design matrices are a P1 concern; no P0 method needs it."
     },
     "inferust": {
-      "role": "inference (documented, uninspected)",
-      "license": "unverified (needs online check)",
-      "latest_version": "needs online check",
-      "status": "needs_online_audit",
-      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+      "documented_role": "statistical inference",
+      "doc_reference": "TECHNOLOGY_SELECTION.md (Inference), UPSTREAM_REUSE.md",
+      "license": "needs_online_audit",
+      "version": "needs_online_audit",
+      "status": "documented",
+      "audit_status": "needs_online_audit",
+      "notes": "Uninspected upstream; which hypothesis tests/ANOVA/model inference it covers is unknown offline. Do not assume coverage."
     },
-    "Anofox (anofox-regression / anofox-statistics-rs)": {
-      "role": "regression/statistics (documented, uninspected)",
-      "license": "unverified (needs online check)",
-      "latest_version": "needs online check",
-      "status": "needs_online_audit",
-      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+    "anofox-regression": {
+      "documented_role": "regression modelling/inference",
+      "doc_reference": "TECHNOLOGY_SELECTION.md (Inference), UPSTREAM_REUSE.md (anofox-regression)",
+      "license": "needs_online_audit",
+      "version": "needs_online_audit",
+      "status": "documented",
+      "audit_status": "needs_online_audit",
+      "notes": "Candidate for coefficient/SE/covariance layer; rank handling, contrasts and diagnostic surface unverified offline."
+    },
+    "anofox-statistics-rs": {
+      "documented_role": "statistical tests/procedures",
+      "doc_reference": "TECHNOLOGY_SELECTION.md (Inference), UPSTREAM_REUSE.md (anofox-statistics-rs)",
+      "license": "needs_online_audit",
+      "version": "needs_online_audit",
+      "status": "documented",
+      "audit_status": "needs_online_audit",
+      "notes": "Separate crate from anofox-regression in the project inventory; the actual test list is unverified offline."
     },
     "rs-stats": {
-      "role": "statistics (documented, uninspected)",
-      "license": "unverified (needs online check)",
-      "latest_version": "needs online check",
-      "status": "needs_online_audit",
-      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+      "documented_role": "statistics",
+      "doc_reference": "TECHNOLOGY_SELECTION.md (Inference), UPSTREAM_REUSE.md",
+      "license": "needs_online_audit",
+      "version": "needs_online_audit",
+      "status": "documented",
+      "audit_status": "needs_online_audit",
+      "notes": "Uninspected upstream; API overlap with statrs/anofox must be resolved before adding a third statistics crate."
+    },
+    "survival/prom": {
+      "documented_role": "survival analysis (inference)",
+      "doc_reference": "TECHNOLOGY_SELECTION.md (Inference), UPSTREAM_REUSE.md",
+      "license": "needs_online_audit",
+      "version": "needs_online_audit",
+      "status": "documented",
+      "audit_status": "needs_online_audit",
+      "notes": "Only survival-family methods depend on it; censoring conventions and strata API unverified offline."
     },
     "RustFFT": {
-      "role": "FFT (documented)",
-      "license": "unverified (needs online check)",
-      "latest_version": "needs online check",
-      "status": "needs_online_audit",
-      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+      "documented_role": "DSP/FFT (not statistical inference)",
+      "doc_reference": "TECHNOLOGY_SELECTION.md (DSP), UPSTREAM_REUSE.md",
+      "license": "needs_online_audit",
+      "version": "needs_online_audit",
+      "status": "documented",
+      "audit_status": "needs_online_audit",
+      "notes": "Belongs to the signal-processing workstream (SIGNAL_PROCESSING.md); no R02 statistical method depends on FFT."
     },
     "realfft": {
-      "role": "FFT (documented)",
-      "license": "unverified (needs online check)",
-      "latest_version": "needs online check",
-      "status": "needs_online_audit",
-      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
-    },
-    "survival / prom": {
-      "role": "survival/hazard (documented, uninspected)",
-      "license": "unverified (needs online check)",
-      "latest_version": "needs online check",
-      "status": "needs_online_audit",
-      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+      "documented_role": "DSP/FFT (not statistical inference)",
+      "doc_reference": "TECHNOLOGY_SELECTION.md (DSP), UPSTREAM_REUSE.md",
+      "license": "needs_online_audit",
+      "version": "needs_online_audit",
+      "status": "documented",
+      "audit_status": "needs_online_audit",
+      "notes": "Same as RustFFT; deferred to the DSP workstream."
     }
   },
   "methods": {
-    "descriptive/mean/variance": {
-      "recommended_provider": "not_decided",
-      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
-      "reference_implementation": "Python stdlib baseline (this directory)",
-      "rust_candidates": [
-        "faer",
-        "statrs",
-        "ndarray",
-        "nalgebra",
-        "argmin",
-        "sprs",
-        "inferust",
-        "Anofox (anofox-regression / anofox-statistics-rs)",
-        "rs-stats",
-        "RustFFT",
-        "realfft",
-        "survival / prom"
+    "descriptive (mean/variance/quantiles/ranks)": {
+      "method_scope_documented_in": "STATISTICAL_ENGINE.md (P0 first modules)",
+      "candidates": [
+        {
+          "crate": "statrs",
+          "fit": "primary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Documented statistics crate; the natural first provider for summary statistics. Whether its variance/moment routines are compensated or naive is unverified offline."
+        },
+        {
+          "crate": "rs-stats",
+          "fit": "secondary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Alternative statistics crate if statrs lacks quantiles/ranks."
+        },
+        {
+          "crate": "anofox-statistics-rs",
+          "fit": "secondary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Alternative provider; do not stack two statistics crates without a coverage gap."
+        }
       ],
-      "decision_status": "needs_online_audit"
+      "own_implementation": {
+        "fit": "primary",
+        "why": "Mergeable/compensated streaming sums and explicit missingness/ddof conventions are cheap to own and must match the documented conventions regardless of provider (STATISTICAL_ENGINE.md)."
+      },
+      "deferred": [
+        {"crate": "faer", "reason": "dense linear algebra only; no descriptive-statistics API expected"},
+        {"crate": "ndarray", "reason": "array container, not a statistics provider"},
+        {"crate": "nalgebra", "reason": "linear algebra, not a statistics provider"},
+        {"crate": "argmin", "reason": "optimization drivers"},
+        {"crate": "sprs", "reason": "sparse linear algebra"},
+        {"crate": "inferust", "reason": "inference procedures, not summary statistics"},
+        {"crate": "anofox-regression", "reason": "regression models, not summaries"},
+        {"crate": "survival/prom", "reason": "survival-family methods"},
+        {"crate": "RustFFT", "reason": "DSP, not a statistical method"},
+        {"crate": "realfft", "reason": "DSP, not a statistical method"}
+      ],
+      "reference_implementation": "distributions.py::sample_mean_variance (prototype_tested)",
+      "recommended_provider": "not_decided",
+      "decision_status": "needs_online_audit",
+      "leading_direction": "own implementation on Arrow buffers, cross-checked against statrs if statrs passes the audit",
+      "blocking_unknowns": ["statrs quantile/rank coverage", "statrs numerical accuracy of higher moments", "license"]
     },
-    "normal/distribution functions": {
-      "recommended_provider": "not_decided",
-      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
-      "reference_implementation": "Python stdlib baseline (this directory)",
-      "rust_candidates": [
-        "faer",
-        "statrs",
-        "ndarray",
-        "nalgebra",
-        "argmin",
-        "sprs",
-        "inferust",
-        "Anofox (anofox-regression / anofox-statistics-rs)",
-        "rs-stats",
-        "RustFFT",
-        "realfft",
-        "survival / prom"
+    "distribution functions (pdf/cdf/quantile/rng)": {
+      "method_scope_documented_in": "STATISTICAL_ENGINE.md (P0 distribution module; log-tail requirement)",
+      "candidates": [
+        {
+          "crate": "statrs",
+          "fit": "primary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Documented statistics crate and the obvious distribution provider. Which families exist (t, F, chi-square, beta, gamma) and whether log-pdf/survival functions are exposed is unverified offline."
+        },
+        {
+          "crate": "rs-stats",
+          "fit": "secondary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Fallback for families statrs may not provide."
+        },
+        {
+          "crate": "anofox-statistics-rs",
+          "fit": "secondary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Fallback provider; must be checked for tail accuracy before use in p-value computation."
+        }
       ],
-      "decision_status": "needs_online_audit"
+      "own_implementation": {
+        "fit": "support",
+        "why": "STATISTICAL_ENGINE.md requires survival/log-tail functions for tiny p-values; if the audited crate returns plain probabilities, add log-space wrappers rather than accept underflow."
+      },
+      "deferred": [
+        {"crate": "faer", "reason": "linear algebra; no distribution API expected"},
+        {"crate": "ndarray", "reason": "container"},
+        {"crate": "nalgebra", "reason": "linear algebra"},
+        {"crate": "argmin", "reason": "optimization"},
+        {"crate": "sprs", "reason": "sparse linear algebra"},
+        {"crate": "inferust", "reason": "test procedures rather than distribution primitives"},
+        {"crate": "anofox-regression", "reason": "models rather than distributions"},
+        {"crate": "survival/prom", "reason": "survival models only"},
+        {"crate": "RustFFT", "reason": "DSP"},
+        {"crate": "realfft", "reason": "DSP"}
+      ],
+      "reference_implementation": "distributions.py (normal, chi-square, regularized incomplete gamma; prototype_tested)",
+      "recommended_provider": "not_decided",
+      "decision_status": "needs_online_audit",
+      "leading_direction": "statrs for the body of the distribution, own log/survival wrappers where tail accuracy matters",
+      "blocking_unknowns": ["statrs family coverage", "statrs tail/underflow behaviour", "accuracy of incomplete gamma implementation", "license"]
     },
-    "t tests": {
-      "recommended_provider": "not_decided",
-      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
-      "reference_implementation": "Python stdlib baseline (this directory)",
-      "rust_candidates": [
-        "faer",
-        "statrs",
-        "ndarray",
-        "nalgebra",
-        "argmin",
-        "sprs",
-        "inferust",
-        "Anofox (anofox-regression / anofox-statistics-rs)",
-        "rs-stats",
-        "RustFFT",
-        "realfft",
-        "survival / prom"
+    "t tests (one/two sample, paired, Welch)": {
+      "method_scope_documented_in": "STATISTICAL_ENGINE.md (P0), VALIDATION_STRATEGY.md (V1/V3/V5)",
+      "candidates": [
+        {
+          "crate": "statrs",
+          "fit": "primary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Provides the t distribution and summary statistics a t test needs; whether a ready-made t-test procedure with Welch df exists is unverified offline."
+        },
+        {
+          "crate": "anofox-statistics-rs",
+          "fit": "secondary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Candidate for the test procedure itself (paired/Welch conventions, one/two-sided handling)."
+        },
+        {
+          "crate": "inferust",
+          "fit": "secondary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Inference crate; test coverage unknown offline."
+        },
+        {
+          "crate": "rs-stats",
+          "fit": "secondary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Alternative test provider; compare conventions before choosing."
+        }
       ],
-      "decision_status": "needs_online_audit"
+      "own_implementation": {
+        "fit": "primary",
+        "why": "Test statistic, df convention (Welch vs pooled), tail definition and missingness rules are ours to specify; a provider only supplies the t distribution."
+      },
+      "deferred": [
+        {"crate": "faer", "reason": "no statistical test API expected; t tests need no decomposition"},
+        {"crate": "ndarray", "reason": "container"},
+        {"crate": "nalgebra", "reason": "linear algebra"},
+        {"crate": "argmin", "reason": "optimization"},
+        {"crate": "sprs", "reason": "sparse linear algebra"},
+        {"crate": "anofox-regression", "reason": "regression models, not group comparisons"},
+        {"crate": "survival/prom", "reason": "survival methods"},
+        {"crate": "RustFFT", "reason": "DSP"},
+        {"crate": "realfft", "reason": "DSP"}
+      ],
+      "reference_implementation": "own statistic + distributions.py t distribution (t distribution NOT yet implemented; see follow-up tasks)",
+      "recommended_provider": "not_decided",
+      "decision_status": "needs_online_audit",
+      "leading_direction": "own test procedure with a crates' t distribution, or anofox-statistics-rs if its conventions match ours exactly",
+      "blocking_unknowns": ["Welch/pooled defaults", "one-sided tail convention", "missingness handling", "license"]
     },
     "OLS (QR/SVD)": {
-      "recommended_provider": "not_decided",
-      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
-      "reference_implementation": "Python stdlib baseline (this directory)",
-      "rust_candidates": [
-        "faer",
-        "statrs",
-        "ndarray",
-        "nalgebra",
-        "argmin",
-        "sprs",
-        "inferust",
-        "Anofox (anofox-regression / anofox-statistics-rs)",
-        "rs-stats",
-        "RustFFT",
-        "realfft",
-        "survival / prom"
+      "method_scope_documented_in": "STATISTICAL_ENGINE.md (P0; QR/SVD rather than normal equations), MASTER_PLAN.md (G3 needs OLS)",
+      "candidates": [
+        {
+          "crate": "faer",
+          "fit": "primary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Documented dense linear algebra; expected QR/SVD backend. Pivoting, rank-revealing behaviour and conditioning reporting are unverified offline."
+        },
+        {
+          "crate": "anofox-regression",
+          "fit": "primary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Candidate for the regression layer on top of the decomposition (coefficients, SE, covariance, diagnostics)."
+        },
+        {
+          "crate": "nalgebra",
+          "fit": "secondary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Alternative decomposition backend; choose faer or nalgebra, not both, by benchmark and rank-revealing capability."
+        },
+        {
+          "crate": "statrs",
+          "fit": "support",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Supplies the t/F distributions needed for OLS inference; its documented regression role may also cover part of the model layer."
+        },
+        {
+          "crate": "inferust",
+          "fit": "secondary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Inference crate; possible model-inference layer instead of anofox-regression."
+        },
+        {
+          "crate": "rs-stats",
+          "fit": "secondary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Possible regression implementation; compare conventions."
+        }
       ],
-      "decision_status": "needs_online_audit"
+      "own_implementation": {
+        "fit": "support",
+        "why": "Rank/conditioning diagnostics, row scope and prediction interface are ours; decomposition must come from an audited backend."
+      },
+      "deferred": [
+        {"crate": "sprs", "reason": "only needed for sparse design matrices (P1); no P0 OLS requires it"},
+        {"crate": "argmin", "reason": "iterative optimization unnecessary for full-rank linear least squares"},
+        {"crate": "survival/prom", "reason": "survival models"},
+        {"crate": "RustFFT", "reason": "DSP"},
+        {"crate": "realfft", "reason": "DSP"},
+        {"crate": "ndarray", "reason": "container; not a solver"}
+      ],
+      "reference_implementation": "ols_qr_reference.py (Householder QR OLS, prototype_tested)",
+      "recommended_provider": "not_decided",
+      "decision_status": "needs_online_audit",
+      "leading_direction": "faer decomposition + own or anofox-regression inference layer, validated against the stdlib QR baseline",
+      "blocking_unknowns": ["faer QR/SVD rank-revealing API", "condition number reporting", "ill-conditioned/pivoting behaviour", "license"]
     },
     "ANOVA": {
-      "recommended_provider": "not_decided",
-      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
-      "reference_implementation": "Python stdlib baseline (this directory)",
-      "rust_candidates": [
-        "faer",
-        "statrs",
-        "ndarray",
-        "nalgebra",
-        "argmin",
-        "sprs",
-        "inferust",
-        "Anofox (anofox-regression / anofox-statistics-rs)",
-        "rs-stats",
-        "RustFFT",
-        "realfft",
-        "survival / prom"
+      "method_scope_documented_in": "STATISTICAL_ENGINE.md (P0 basic ANOVA)",
+      "candidates": [
+        {
+          "crate": "inferust",
+          "fit": "primary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Inference crate; expected ANOVA/model-comparison coverage but unverified offline."
+        },
+        {
+          "crate": "anofox-regression",
+          "fit": "primary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "ANOVA as a model comparison; sums-of-squares type and contrasts must be explicit (STATISTICAL_ENGINE.md)."
+        },
+        {
+          "crate": "rs-stats",
+          "fit": "secondary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Alternative test provider."
+        },
+        {
+          "crate": "statrs",
+          "fit": "support",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "F distribution and descriptive statistics for the computation; not expected to provide the design/SS logic."
+        }
       ],
-      "decision_status": "needs_online_audit"
+      "own_implementation": {
+        "fit": "primary",
+        "why": "SS type (I/II/III), contrast coding, unbalanced-design and singular-model behaviour are conventions we must state explicitly; most crates pick one silently."
+      },
+      "deferred": [
+        {"crate": "faer", "reason": "reached only through the OLS decomposition; not an ANOVA provider"},
+        {"crate": "ndarray", "reason": "container"},
+        {"crate": "nalgebra", "reason": "linear algebra"},
+        {"crate": "argmin", "reason": "optimization"},
+        {"crate": "sprs", "reason": "sparse linear algebra"},
+        {"crate": "survival/prom", "reason": "survival methods"},
+        {"crate": "RustFFT", "reason": "DSP"},
+        {"crate": "realfft", "reason": "DSP"}
+      ],
+      "reference_implementation": "none yet (blocked: needs a balanced/unbalanced fixture; proposed follow-up)",
+      "recommended_provider": "not_decided",
+      "decision_status": "needs_online_audit",
+      "leading_direction": "own design/SS layer on the OLS backend if no audited crate exposes explicit SS types",
+      "blocking_unknowns": ["crate SS type support", "unbalanced design handling", "error-stratum conventions", "license"]
     },
-    "correlations": {
-      "recommended_provider": "not_decided",
-      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
-      "reference_implementation": "Python stdlib baseline (this directory)",
-      "rust_candidates": [
-        "faer",
-        "statrs",
-        "ndarray",
-        "nalgebra",
-        "argmin",
-        "sprs",
-        "inferust",
-        "Anofox (anofox-regression / anofox-statistics-rs)",
-        "rs-stats",
-        "RustFFT",
-        "realfft",
-        "survival / prom"
+    "correlations (Pearson/Spearman/Kendall)": {
+      "method_scope_documented_in": "STATISTICAL_ENGINE.md (P0 correlations)",
+      "candidates": [
+        {
+          "crate": "statrs",
+          "fit": "primary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Statistics crate; expected correlation helpers plus needed distributions for p-values. Rank/tie conventions unverified offline."
+        },
+        {
+          "crate": "rs-stats",
+          "fit": "secondary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Alternative provider for rank correlations."
+        },
+        {
+          "crate": "anofox-statistics-rs",
+          "fit": "secondary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Alternative provider."
+        },
+        {
+          "crate": "faer",
+          "fit": "support",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Matrix products/decompositions when a full correlation or covariance matrix is needed."
+        }
       ],
-      "decision_status": "needs_online_audit"
+      "own_implementation": {
+        "fit": "support",
+        "why": "Missing-data convention (pairwise vs listwise) and tie handling must be stated in the result contract; providers differ."
+      },
+      "deferred": [
+        {"crate": "ndarray", "reason": "container"},
+        {"crate": "nalgebra", "reason": "linear algebra"},
+        {"crate": "argmin", "reason": "optimization"},
+        {"crate": "sprs", "reason": "sparse linear algebra"},
+        {"crate": "inferust", "reason": "inference procedures rather than coefficient/rank computation"},
+        {"crate": "anofox-regression", "reason": "models, not pair statistics"},
+        {"crate": "survival/prom", "reason": "survival methods"},
+        {"crate": "RustFFT", "reason": "DSP"},
+        {"crate": "realfft", "reason": "DSP"}
+      ],
+      "reference_implementation": "none yet (proposed follow-up: pairwise correlation vs closed-form 2-parameter identity)",
+      "recommended_provider": "not_decided",
+      "decision_status": "needs_online_audit",
+      "leading_direction": "own coefficient computation with a crate distribution for p-values",
+      "blocking_unknowns": ["tie handling in rank correlations", "pairwise vs listwise missingness", "p-value tail accuracy", "license"]
     },
-    "chi-square/GOF": {
-      "recommended_provider": "not_decided",
-      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
-      "reference_implementation": "Python stdlib baseline (this directory)",
-      "rust_candidates": [
-        "faer",
-        "statrs",
-        "ndarray",
-        "nalgebra",
-        "argmin",
-        "sprs",
-        "inferust",
-        "Anofox (anofox-regression / anofox-statistics-rs)",
-        "rs-stats",
-        "RustFFT",
-        "realfft",
-        "survival / prom"
+    "chi-square / goodness-of-fit and contingency": {
+      "method_scope_documented_in": "STATISTICAL_ENGINE.md (P0 distribution + tests)",
+      "candidates": [
+        {
+          "crate": "statrs",
+          "fit": "primary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Chi-square distribution is the p-value source; expected to expose chi-square cdf/quantile but unverified offline."
+        },
+        {
+          "crate": "rs-stats",
+          "fit": "secondary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Alternative test/distribution provider."
+        },
+        {
+          "crate": "anofox-statistics-rs",
+          "fit": "secondary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Alternative provider; check whether continuity correction is applied and whether it is optional."
+        }
       ],
-      "decision_status": "needs_online_audit"
+      "own_implementation": {
+        "fit": "primary",
+        "why": "Cell-level expected counts, sparse-category policy, df derivation and correction convention must be explicit in the result."
+      },
+      "deferred": [
+        {"crate": "faer", "reason": "no test API expected"},
+        {"crate": "ndarray", "reason": "container"},
+        {"crate": "nalgebra", "reason": "linear algebra"},
+        {"crate": "argmin", "reason": "optimization"},
+        {"crate": "sprs", "reason": "sparse linear algebra"},
+        {"crate": "inferust", "reason": "model inference rather than cell-based GOF"},
+        {"crate": "anofox-regression", "reason": "models rather than contingency tables"},
+        {"crate": "survival/prom", "reason": "survival methods"},
+        {"crate": "RustFFT", "reason": "DSP"},
+        {"crate": "realfft", "reason": "DSP"}
+      ],
+      "reference_implementation": "distributions.py::chi_square_cdf (prototype_tested, checked against the documented chi2(2) exponential identity)",
+      "recommended_provider": "not_decided",
+      "decision_status": "needs_online_audit",
+      "leading_direction": "own statistic + statrs chi-square distribution",
+      "blocking_unknowns": ["continuity-correction policy", "small-expected-count warnings", "df for sparse tables", "license"]
     },
-    "regression inference": {
-      "recommended_provider": "not_decided",
-      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
-      "reference_implementation": "Python stdlib baseline (this directory)",
-      "rust_candidates": [
-        "faer",
-        "statrs",
-        "ndarray",
-        "nalgebra",
-        "argmin",
-        "sprs",
-        "inferust",
-        "Anofox (anofox-regression / anofox-statistics-rs)",
-        "rs-stats",
-        "RustFFT",
-        "realfft",
-        "survival / prom"
+    "regression inference (SE/CI/diagnostics)": {
+      "method_scope_documented_in": "STATISTICAL_ENGINE.md (result contract: uncertainty, diagnostics, rank/conditioning)",
+      "candidates": [
+        {
+          "crate": "anofox-regression",
+          "fit": "primary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Documented regression crate; expected coefficient/SE/covariance surface. Diagnostic coverage (VIF, influence, residual tests) unverified offline."
+        },
+        {
+          "crate": "inferust",
+          "fit": "secondary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Alternative inference layer."
+        },
+        {
+          "crate": "statrs",
+          "fit": "support",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "t/F distribution quantiles for CI and tests."
+        },
+        {
+          "crate": "faer",
+          "fit": "support",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Covariance from the QR/SVD factor; rank and conditioning detection."
+        }
       ],
-      "decision_status": "needs_online_audit"
+      "own_implementation": {
+        "fit": "primary",
+        "why": "STATISTICAL_ENGINE.md's result contract (rank, conditioning, included/excluded rows, prediction capability) is ours; providers rarely emit it."
+      },
+      "deferred": [
+        {"crate": "ndarray", "reason": "container"},
+        {"crate": "nalgebra", "reason": "linear algebra support alternative"},
+        {"crate": "argmin", "reason": "optimization; only needed for nonlinear models"},
+        {"crate": "sprs", "reason": "sparse designs (P1)"},
+        {"crate": "rs-stats", "reason": "possible overlap; decide after audit rather than stacking crates"},
+        {"crate": "survival/prom", "reason": "survival models"},
+        {"crate": "RustFFT", "reason": "DSP"},
+        {"crate": "realfft", "reason": "DSP"}
+      ],
+      "reference_implementation": "ols_qr_reference.py (SE from inverse R, prototype_tested against the closed-form 2-parameter identity)",
+      "recommended_provider": "not_decided",
+      "decision_status": "needs_online_audit",
+      "leading_direction": "own diagnostics on faer factors; adopt anofox-regression only for what it demonstrably matches",
+      "blocking_unknowns": ["covariance/CI conventions", "rank-deficiency reporting", "diagnostic set", "license"]
     },
-    "DOE/optimal designs": {
-      "recommended_provider": "not_decided",
-      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
-      "reference_implementation": "Python stdlib baseline (this directory)",
-      "rust_candidates": [
-        "faer",
-        "statrs",
-        "ndarray",
-        "nalgebra",
-        "argmin",
-        "sprs",
-        "inferust",
-        "Anofox (anofox-regression / anofox-statistics-rs)",
-        "rs-stats",
-        "RustFFT",
-        "realfft",
-        "survival / prom"
+    "DOE / optimal designs": {
+      "method_scope_documented_in": "STATISTICAL_ENGINE.md (P1 DOE), research/WORKSTREAMS.md (R12 owns DOE contracts)",
+      "candidates": [
+        {
+          "crate": "faer",
+          "fit": "support",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "D-optimality needs (X'X)^-1 or a decomposition; support role only."
+        },
+        {
+          "crate": "argmin",
+          "fit": "support",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Point-exchange/coordinate-exchange optimal design is an optimization loop; convergence and determinism unverified offline."
+        },
+        {
+          "crate": "nalgebra",
+          "fit": "support",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Alternative linear algebra backend for the design criteria."
+        }
       ],
-      "decision_status": "needs_online_audit"
+      "own_implementation": {
+        "fit": "primary",
+        "why": "No inspected crate owns design generation, factor/model coding and optimality criteria; R12 owns these contracts."
+      },
+      "deferred": [
+        {"crate": "statrs", "reason": "supplies distributions, not designs"},
+        {"crate": "inferust", "reason": "inference, not design generation"},
+        {"crate": "anofox-regression", "reason": "fits models; design generation stays ours"},
+        {"crate": "anofox-statistics-rs", "reason": "test procedures"},
+        {"crate": "rs-stats", "reason": "test procedures"},
+        {"crate": "ndarray", "reason": "container"},
+        {"crate": "sprs", "reason": "sparse linear algebra"},
+        {"crate": "survival/prom", "reason": "survival methods"},
+        {"crate": "RustFFT", "reason": "DSP"},
+        {"crate": "realfft", "reason": "DSP"}
+      ],
+      "reference_implementation": "none yet (R12 owns DOE references; PyDOE/PyOptEx/AlgDesign are documented candidates)",
+      "recommended_provider": "not_decided",
+      "decision_status": "needs_online_audit",
+      "leading_direction": "own design generation with faer/argmin support; coordinate with R12",
+      "blocking_unknowns": ["algorithm choice (Fedorov exchange vs coordinate exchange)", "optimality criterion conventions", "seed/determinism", "license"]
     },
     "survival": {
-      "recommended_provider": "not_decided",
-      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
-      "reference_implementation": "Python stdlib baseline (this directory)",
-      "rust_candidates": [
-        "faer",
-        "statrs",
-        "ndarray",
-        "nalgebra",
-        "argmin",
-        "sprs",
-        "inferust",
-        "Anofox (anofox-regression / anofox-statistics-rs)",
-        "rs-stats",
-        "RustFFT",
-        "realfft",
-        "survival / prom"
+      "method_scope_documented_in": "STATISTICAL_ENGINE.md (P1 survival subset), MASTER_PLAN.md (G5)",
+      "candidates": [
+        {
+          "crate": "survival/prom",
+          "fit": "primary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Documented survival crate; censoring/strata/robust-variance conventions and the estimator surface are unverified offline."
+        },
+        {
+          "crate": "rs-stats",
+          "fit": "secondary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Possible alternative for survival estimators."
+        },
+        {
+          "crate": "statrs",
+          "fit": "support",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Distributions (exponential/Weibull-type) usable in parametric survival; coverage unverified offline."
+        }
       ],
-      "decision_status": "needs_online_audit"
+      "own_implementation": {
+        "fit": "support",
+        "why": "Kaplan-Meier/Nelson-Aalen are small and well specified; censoring-indicator roles and risk-set reporting are contract concerns (STATISTICAL_ENGINE.md role checking)."
+      },
+      "deferred": [
+        {"crate": "faer", "reason": "reached only via a fitted model; not a survival API"},
+        {"crate": "ndarray", "reason": "container"},
+        {"crate": "nalgebra", "reason": "linear algebra"},
+        {"crate": "argmin", "reason": "only needed for parametric MLE"},
+        {"crate": "sprs", "reason": "sparse linear algebra"},
+        {"crate": "inferust", "reason": "general inference; possible overlap to check"},
+        {"crate": "anofox-regression", "reason": "non-survival regression"},
+        {"crate": "anofox-statistics-rs", "reason": "test procedures"},
+        {"crate": "RustFFT", "reason": "DSP"},
+        {"crate": "realfft", "reason": "DSP"}
+      ],
+      "reference_implementation": "none yet (proposed follow-up: KM curve vs hand-computed risk set)",
+      "recommended_provider": "not_decided",
+      "decision_status": "needs_online_audit",
+      "leading_direction": "survival/prom if its conventions match, otherwise own KM/Aalen with statrs distributions for parametric fits",
+      "blocking_unknowns": ["censoring-code conventions", "strata/robust variance", "license of survival crates"]
     },
-    "numerical optimization": {
-      "recommended_provider": "not_decided",
-      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
-      "reference_implementation": "Python stdlib baseline (this directory)",
-      "rust_candidates": [
-        "faer",
-        "statrs",
-        "ndarray",
-        "nalgebra",
-        "argmin",
-        "sprs",
-        "inferust",
-        "Anofox (anofox-regression / anofox-statistics-rs)",
-        "rs-stats",
-        "RustFFT",
-        "realfft",
-        "survival / prom"
+    "numerical optimization (MLE, profile, model fitting)": {
+      "method_scope_documented_in": "STATISTICAL_ENGINE.md (optimizer/tolerances must be reported), MASTER_PLAN.md (profiler at G3)",
+      "candidates": [
+        {
+          "crate": "argmin",
+          "fit": "primary",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Documented optimization driver; convergence criteria, constraint support and reproducibility reporting unverified offline."
+        },
+        {
+          "crate": "nalgebra",
+          "fit": "support",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Possible least-squares/Levenberg-Marquardt support; exact module availability unverified offline."
+        },
+        {
+          "crate": "faer",
+          "fit": "support",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Linear solves inside Newton-type iterations."
+        },
+        {
+          "crate": "anofox-regression",
+          "fit": "support",
+          "status": "documented",
+          "audit_status": "needs_online_audit",
+          "why": "Built-in fits where the model is already covered; avoids writing a custom objective."
+        }
       ],
-      "decision_status": "needs_online_audit"
+      "own_implementation": {
+        "fit": "support",
+        "why": "Optimizer choice, tolerances, seed and nonconvergence reporting are part of our result contract, even when argmin drives the iteration."
+      },
+      "deferred": [
+        {"crate": "statrs", "reason": "likelihood/distribution building blocks, not an optimizer"},
+        {"crate": "inferust", "reason": "consumes fits rather than optimizing"},
+        {"crate": "anofox-statistics-rs", "reason": "test procedures"},
+        {"crate": "rs-stats", "reason": "statistics"},
+        {"crate": "ndarray", "reason": "container"},
+        {"crate": "sprs", "reason": "sparse linear algebra"},
+        {"crate": "survival/prom", "reason": "survival models"},
+        {"crate": "RustFFT", "reason": "DSP"},
+        {"crate": "realfft", "reason": "DSP"}
+      ],
+      "reference_implementation": "none yet (optimization is validated by closed-form/analytic optima; proposed follow-up)",
+      "recommended_provider": "not_decided",
+      "decision_status": "needs_online_audit",
+      "leading_direction": "argmin behind our own optimizer abstraction so it can be replaced",
+      "blocking_unknowns": ["bounded/constrained support", "convergence report API", "deterministic seeding", "license"]
     }
-  }
+  },
+  "out_of_scope_for_R02": {
+    "DSP / FFT": {
+      "crates": ["RustFFT", "realfft"],
+      "reason": "signal processing workstream (SIGNAL_PROCESSING.md); no R02 statistical method depends on FFT",
+      "status": "deferred",
+      "owner": "DSP/signal-processing audit, not R02"
+    }
+  },
+  "online_audit_checklist": [
+    "record exact crate version/tag/commit and repository URL",
+    "record license files and notices verbatim; confirm GPL-3.0-or-later compatibility (MASTER_PLAN.md)",
+    "record dependency tree and MSRV",
+    "inspect the actual API for the method (function signatures, defaults, tails, log-space)",
+    "inspect existing test suite; note whether it is independent of the same reference implementation",
+    "run the R02 Python baseline against the crate for the method and compare with declared tolerances",
+    "record release cadence and open issues relevant to the method",
+    "update research/SOURCES.md / R03 provenance registry with pinned revisions"
+  ]
 }

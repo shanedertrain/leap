@@ -1,11 +1,15 @@
 """Unittest baseline for R02 reference implementations (offline, stdlib)."""
+import json
 import math
-import os
+import pathlib
 import random
 import sys
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Keep sibling imports from writing __pycache__ into the research tree: compiled
+# artifacts are build output, not evidence, and must never be committed.
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from distributions import (
     normal_cdf, normal_pdf, chi_square_cdf, sample_mean_variance,
@@ -102,6 +106,60 @@ class TestOLS(unittest.TestCase):
         self.assertAlmostEqual(res.s2, res.rss / (n - 2), places=12)
         self.assertEqual(len(res.se), 2)
         self.assertTrue(all(se > 0 for se in res.se))
+
+
+class TestCandidateMatrix(unittest.TestCase):
+    """Structural checks on the machine-readable per-method decision matrix.
+
+    These encode the review finding that an earlier matrix listed the identical
+    crate list for every method: each method must name realistic candidates and
+    explicitly defer the crates that are not relevant to it.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        path = pathlib.Path(__file__).resolve().parent / "candidate_matrix.json"
+        cls.matrix = json.loads(path.read_text(encoding="utf-8"))
+
+    def test_every_method_has_candidates_and_deferrals(self):
+        crates = set(self.matrix["crates"])
+        for name, method in self.matrix["methods"].items():
+            candidates = {c["crate"] for c in method["candidates"]}
+            deferred = {d["crate"] for d in method["deferred"]}
+            self.assertTrue(candidates, f"{name}: no candidates")
+            self.assertTrue(deferred, f"{name}: nothing deferred (candidate list is not method-specific)")
+            self.assertFalse(candidates & deferred, f"{name}: crate both candidate and deferred")
+            self.assertTrue(candidates <= crates, f"{name}: unknown candidate crate")
+            self.assertTrue(deferred <= crates, f"{name}: unknown deferred crate")
+            self.assertLess(
+                len(candidates), len(crates),
+                f"{name}: every crate is a candidate, so the matrix is not method-specific")
+
+    def test_status_labels_are_from_the_declared_set(self):
+        allowed = set(self.matrix["status_labels"])
+        self.assertIn("documented", allowed)
+        self.assertIn("needs_online_audit", allowed)
+        for name, crate in self.matrix["crates"].items():
+            self.assertIn(crate["status"], allowed, f"{name}: bad crate status")
+            self.assertEqual(crate["audit_status"], "needs_online_audit", f"{name}: offline audit status")
+        for name, method in self.matrix["methods"].items():
+            self.assertIn(method["decision_status"], self.matrix["allowed_decision_status"], name)
+            for cand in method["candidates"]:
+                self.assertIn(cand["status"], allowed, f"{name}/{cand['crate']}: bad status")
+                self.assertEqual(cand["audit_status"], "needs_online_audit",
+                                 f"{name}/{cand['crate']}: claim not yet audited")
+                self.assertIn(cand["fit"], self.matrix["fit_levels"])
+
+    def test_no_version_or_license_is_invented(self):
+        for name, crate in self.matrix["crates"].items():
+            self.assertEqual(crate["version"], "needs_online_audit", name)
+            self.assertEqual(crate["license"], "needs_online_audit", name)
+
+    def test_every_method_states_a_decision_and_blockers(self):
+        for name, method in self.matrix["methods"].items():
+            self.assertEqual(method["recommended_provider"], "not_decided", name)
+            self.assertTrue(method["blocking_unknowns"], f"{name}: no blocking unknowns recorded")
+            self.assertTrue(method["reference_implementation"], f"{name}: no reference stated")
 
 
 if __name__ == "__main__":
