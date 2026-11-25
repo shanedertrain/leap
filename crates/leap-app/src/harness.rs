@@ -95,6 +95,8 @@ pub enum HarnessStep {
         by: Vec<String>,
     },
     CloseDialogs,
+    /// Open (or close with "none") a G5 engineering workbench tab.
+    OpenEngineeringTab { tab: String },
     SetGraphBuilder {
         open: bool,
         #[serde(default)]
@@ -372,6 +374,17 @@ impl HarnessApp {
             },
             HarnessStep::CloseDialogs => {
                 self.app.close_dialogs();
+            }
+            HarnessStep::OpenEngineeringTab { tab } => {
+                let known = matches!(
+                    tab.to_lowercase().as_str(),
+                    "doe" | "quality" | "reliability" | "none" | "off" | "close" | "closed"
+                );
+                if !known {
+                    self.fail(ctx, format!("unknown engineering tab {tab:?}"));
+                } else {
+                    self.app.open_engineering_tab(&tab);
+                }
             }
             HarnessStep::SetGraphBuilder {
                 open,

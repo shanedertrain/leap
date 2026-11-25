@@ -56,6 +56,9 @@ pub use analysis::AnalysisState;
 pub use grid::Grid;
 pub use plots::{LinkedPlots, ScatterPoint};
 
+pub use doe_panel::DoePanel;
+pub use quality_panel::QualityPanel;
+pub use reliability_panel::ReliabilityState;
 pub use launch::{AnalysisLaunchDialog, LaunchRequest};
 pub use report::{default_report_tree, GraphBuilderPanel, ReportAction, ReportActionSink, ReportNode};
 pub use sidebar::{Sidebar, SidebarAction, RowCounts};
@@ -114,6 +117,35 @@ fn launch_report_tree(headline: String, lines: &[String]) -> Vec<report::ReportN
         .map(|(i, line)| report::ReportNode::new(format!("launch.section.{i}"), line.clone()))
         .collect();
     vec![report::ReportNode::new("launch", headline).with_children(children)]
+}
+
+/// Which G5 engineering workbench tab is open (None = closed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineeringTab {
+    Doe,
+    Quality,
+    Reliability,
+}
+
+impl EngineeringTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            EngineeringTab::Doe => "DOE Workbench",
+            EngineeringTab::Quality => "Quality & Process",
+            EngineeringTab::Reliability => "Reliability & Survival",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.to_lowercase().as_str() {
+            "doe" | "design_of_experiments" | "doe_workbench" => Some(EngineeringTab::Doe),
+            "quality" | "quality_process" | "quality&process" => Some(EngineeringTab::Quality),
+            "reliability" | "reliability_survival" | "reliability&survival" => {
+                Some(EngineeringTab::Reliability)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Eligible row set used for analysis and plots.
@@ -189,6 +221,11 @@ pub struct LeapApp {
     import_error: Option<String>,
     sidebar_synced_key: (u64, usize, usize),
     last_launch: Option<LaunchOutcome>,
+    // ── G5 Engineering Beta wiring ───────────────────────────────────────
+    engineering_tab: Option<EngineeringTab>,
+    doe_panel: doe_panel::DoePanel,
+    quality_panel: quality_panel::QualityPanel,
+    reliability_panel: reliability_panel::ReliabilityState,
 }
 
 /// Comparison operator for the view filter (numeric only).
@@ -254,6 +291,10 @@ impl LeapApp {
             import_error: None,
             sidebar_synced_key: (0, 0, 0),
             last_launch: None,
+            engineering_tab: None,
+            doe_panel: doe_panel::DoePanel::new(),
+            quality_panel: quality_panel::QualityPanel::default(),
+            reliability_panel: reliability_panel::ReliabilityState::default(),
         }
     }
 
@@ -1600,6 +1641,83 @@ impl LeapApp {
         Ok(())
     }
 
+    // ── G5 engineering workbench ───────────────────────────────────────────
+
+    pub fn engineering_tab(&self) -> Option<EngineeringTab> {
+        self.engineering_tab
+    }
+
+    pub fn doe_panel(&self) -> &doe_panel::DoePanel {
+        &self.doe_panel
+    }
+
+    pub fn quality_panel(&self) -> &quality_panel::QualityPanel {
+        &self.quality_panel
+    }
+
+    pub fn reliability_panel(&self) -> &reliability_panel::ReliabilityState {
+        &self.reliability_panel
+    }
+
+    pub fn quality_panel_mut(&mut self) -> &mut quality_panel::QualityPanel {
+        &mut self.quality_panel
+    }
+
+    pub fn reliability_panel_mut(&mut self) -> &mut reliability_panel::ReliabilityState {
+        &mut self.reliability_panel
+    }
+
+    pub fn doe_panel_mut(&mut self) -> &mut doe_panel::DoePanel {
+        &mut self.doe_panel
+    }
+
+    /// Open (or close with "none") an engineering tab. When opening, the
+    /// Quality panel is re-fed from the live dataset's first numeric column
+    /// (demo presets are retained when no numeric column exists).
+    pub fn open_engineering_tab(&mut self, tab: &str) {
+        let key = tab.trim().to_lowercase();
+        if key == "none" || key == "off" || key == "close" || key == "closed" {
+            self.engineering_tab = None;
+            return;
+        }
+        let Some(tab) = EngineeringTab::parse(&key) else { return };
+        self.engineering_tab = Some(tab);
+        if tab == EngineeringTab::Quality {
+            self.sync_quality_panel_from_dataset();
+        }
+    }
+
+    /// Reset the three engineering panels to their built-in demo presets.
+    pub fn load_engineering_demo_presets(&mut self) {
+        self.doe_panel = doe_panel::DoePanel::new();
+        self.quality_panel = quality_panel::QualityPanel::default();
+        self.reliability_panel = reliability_panel::ReliabilityState::default();
+    }
+
+    /// Copy the first numeric dataset column into the Quality panel's
+    /// SPC / capability value lists (no-op when there is no numeric column).
+    fn sync_quality_panel_from_dataset(&mut self) {
+        let mut vals: Option<Vec<f64>> = None;
+        for (ci, _col) in self.columns.iter().enumerate() {
+            let mut col = Vec::new();
+            for row in &self.rows {
+                if let Some(cell) = row.get(ci) {
+                    if let Some(v) = cell_as_f64(cell.clone()) {
+                        col.push(v);
+                    }
+                }
+            }
+            if col.len() >= 3 {
+                vals = Some(col);
+                break;
+            }
+        }
+        if let Some(v) = vals {
+            self.quality_panel.spc_values = v.clone();
+            self.quality_panel.capability_values = v;
+        }
+    }
+
     // ── menu dispatch ─────────────────────────────────────────────────────
 
     /// Apply a top menu action (opens dialogs / toggles panels). The workspace
@@ -1628,6 +1746,45 @@ impl LeapApp {
             MenuAction::SummaryTable => self.summary_open = true,
             MenuAction::SwitchProfile => {}
             MenuAction::ToggleHighContrast => {}
+            MenuAction::DoeClassicalFactorial => {
+                self.doe_panel.kind = doe_panel::DesignKind::FullFactorial;
+                self.open_engineering_tab("doe");
+            }
+            MenuAction::DoeResponseSurface => {
+                self.doe_panel.kind = doe_panel::DesignKind::CentralComposite;
+                self.open_engineering_tab("doe");
+            }
+            MenuAction::DoeOptimalDesign => {
+                self.doe_panel.kind = doe_panel::DesignKind::DOptimal;
+                self.open_engineering_tab("doe");
+            }
+            MenuAction::DoeDesirabilityProfiler => {
+                self.open_engineering_tab("doe");
+            }
+            MenuAction::QualitySpcControlChart => {
+                self.quality_panel.tab = quality_panel::QualityTab::Spc;
+                self.open_engineering_tab("quality");
+            }
+            MenuAction::QualityProcessCapability => {
+                self.quality_panel.tab = quality_panel::QualityTab::Capability;
+                self.open_engineering_tab("quality");
+            }
+            MenuAction::QualityGageRr => {
+                self.quality_panel.tab = quality_panel::QualityTab::GageRr;
+                self.open_engineering_tab("quality");
+            }
+            MenuAction::ReliabilityKaplanMeier => {
+                self.reliability_panel.view = reliability_panel::ReliabilityView::KmLogRank;
+                self.open_engineering_tab("reliability");
+            }
+            MenuAction::ReliabilityLifeTest => {
+                self.reliability_panel.view = reliability_panel::ReliabilityView::LifeTest;
+                self.open_engineering_tab("reliability");
+            }
+            MenuAction::ReliabilityCoxAlt => {
+                self.reliability_panel.view = reliability_panel::ReliabilityView::CoxAlt;
+                self.open_engineering_tab("reliability");
+            }
         }
     }
 
@@ -1951,6 +2108,8 @@ impl LeapApp {
 
         self.render_import_dialog(ctx);
 
+        self.render_engineering_workbench(ctx);
+
         // ── G4 Alpha dialogs ────────────────────────────────────────────
 
         if self.launch_open {
@@ -2027,6 +2186,41 @@ impl LeapApp {
                     }
                 });
         }
+    }
+
+    /// Mount the active G5 engineering workbench tab as a switchable drawer
+    /// overlaid on the center panel (sidebar/right-rail widths untouched).
+    fn render_engineering_workbench(&mut self, ctx: &Context) {
+        let Some(tab) = self.engineering_tab else { return };
+        egui::Window::new(tab.label())
+            .collapsible(true)
+            .resizable(true)
+            .default_width(560.0)
+            .default_height(620.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.weak("G5 Engineering Beta");
+                    if ui.button("Demo preset").clicked() {
+                        self.load_engineering_demo_presets();
+                    }
+                    if ui.button("Close").clicked() {
+                        self.engineering_tab = None;
+                        return;
+                    }
+                });
+                ui.separator();
+                match tab {
+                    EngineeringTab::Doe => {
+                        doe_panel::show(ui, &mut self.doe_panel);
+                    }
+                    EngineeringTab::Quality => {
+                        quality_panel::show(ui, &mut self.quality_panel);
+                    }
+                    EngineeringTab::Reliability => {
+                        reliability_panel::show(ui, &mut self.reliability_panel);
+                    }
+                }
+            });
     }
 
     fn render_import_dialog(&mut self, ctx: &Context) {

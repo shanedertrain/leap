@@ -29,6 +29,17 @@ pub enum MenuAction {
     SummaryTable,
     SwitchProfile,
     ToggleHighContrast,
+    // ── G5 Engineering Beta ────────────────────────────────────────────
+    DoeClassicalFactorial,
+    DoeResponseSurface,
+    DoeOptimalDesign,
+    DoeDesirabilityProfiler,
+    QualitySpcControlChart,
+    QualityProcessCapability,
+    QualityGageRr,
+    ReliabilityKaplanMeier,
+    ReliabilityLifeTest,
+    ReliabilityCoxAlt,
 }
 
 impl MenuAction {
@@ -47,6 +58,16 @@ impl MenuAction {
             MenuAction::SummaryTable => "Ctrl+Alt+S",
             MenuAction::SwitchProfile => "Ctrl+Shift+P",
             MenuAction::ToggleHighContrast => "Ctrl+Shift+H",
+            MenuAction::DoeClassicalFactorial => "",
+            MenuAction::DoeResponseSurface => "",
+            MenuAction::DoeOptimalDesign => "",
+            MenuAction::DoeDesirabilityProfiler => "",
+            MenuAction::QualitySpcControlChart => "",
+            MenuAction::QualityProcessCapability => "",
+            MenuAction::QualityGageRr => "",
+            MenuAction::ReliabilityKaplanMeier => "",
+            MenuAction::ReliabilityLifeTest => "",
+            MenuAction::ReliabilityCoxAlt => "",
         }
     }
 
@@ -64,6 +85,16 @@ impl MenuAction {
             MenuAction::SummaryTable => (Key::S, Modifiers::CTRL | Modifiers::ALT),
             MenuAction::SwitchProfile => (Key::P, Modifiers::CTRL | Modifiers::SHIFT),
             MenuAction::ToggleHighContrast => (Key::H, Modifiers::CTRL | Modifiers::SHIFT),
+            MenuAction::DoeClassicalFactorial => (Key::F, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
+            MenuAction::DoeResponseSurface => (Key::R, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
+            MenuAction::DoeOptimalDesign => (Key::O, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
+            MenuAction::DoeDesirabilityProfiler => (Key::P, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
+            MenuAction::QualitySpcControlChart => (Key::C, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
+            MenuAction::QualityProcessCapability => (Key::K, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
+            MenuAction::QualityGageRr => (Key::G, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
+            MenuAction::ReliabilityKaplanMeier => (Key::M, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
+            MenuAction::ReliabilityLifeTest => (Key::L, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
+            MenuAction::ReliabilityCoxAlt => (Key::X, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
         }
     }
 
@@ -81,6 +112,16 @@ impl MenuAction {
             MenuAction::SummaryTable => "Summary Table",
             MenuAction::SwitchProfile => "Switch Profile",
             MenuAction::ToggleHighContrast => "Toggle High Contrast",
+            MenuAction::DoeClassicalFactorial => "Classical Factorial",
+            MenuAction::DoeResponseSurface => "Response Surface",
+            MenuAction::DoeOptimalDesign => "Optimal Design",
+            MenuAction::DoeDesirabilityProfiler => "Desirability Profiler",
+            MenuAction::QualitySpcControlChart => "SPC Control Chart",
+            MenuAction::QualityProcessCapability => "Process Capability",
+            MenuAction::QualityGageRr => "Gage R&R",
+            MenuAction::ReliabilityKaplanMeier => "Kaplan-Meier",
+            MenuAction::ReliabilityLifeTest => "Life Test",
+            MenuAction::ReliabilityCoxAlt => "Cox PH / ALT",
         }
     }
 }
@@ -176,6 +217,25 @@ const ANALYSE_MENU: &[MenuEntry] = &[
     MenuEntry { action: MenuAction::Contingency },
 ];
 
+const DOE_MENU: &[MenuEntry] = &[
+    MenuEntry { action: MenuAction::DoeClassicalFactorial },
+    MenuEntry { action: MenuAction::DoeResponseSurface },
+    MenuEntry { action: MenuAction::DoeOptimalDesign },
+    MenuEntry { action: MenuAction::DoeDesirabilityProfiler },
+];
+
+const QUALITY_MENU: &[MenuEntry] = &[
+    MenuEntry { action: MenuAction::QualitySpcControlChart },
+    MenuEntry { action: MenuAction::QualityProcessCapability },
+    MenuEntry { action: MenuAction::QualityGageRr },
+];
+
+const RELIABILITY_MENU: &[MenuEntry] = &[
+    MenuEntry { action: MenuAction::ReliabilityKaplanMeier },
+    MenuEntry { action: MenuAction::ReliabilityLifeTest },
+    MenuEntry { action: MenuAction::ReliabilityCoxAlt },
+];
+
 const TABLES_MENU: &[MenuEntry] = &[
     MenuEntry { action: MenuAction::FormulaColumn },
     MenuEntry { action: MenuAction::SummaryTable },
@@ -194,7 +254,7 @@ fn file_menu() -> &'static str {
     "File"
 }
 
-/// Render the top menu bar (File / Tables / Analyze / Graph / View) into `ui`.
+/// Render the top menu bar (File / DOE / Tables / Analyze / Graph / View) into `ui`.
 ///
 /// Returns the actions selected by menu clicks during this frame; callers are
 /// responsible for applying the returned [`MenuAction`]s. Keyboard shortcuts
@@ -209,6 +269,16 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
         ui.menu_button(file_menu(), |ui| {
             for entry in FILE_MENU {
                 let label = format!("{}  {}", entry.action.label(), entry.action.shortcut_label());
+                if ui.button(label).clicked() {
+                    events.push(entry.action);
+                    ui.close_menu();
+                }
+            }
+        });
+
+        ui.menu_button("DOE", |ui| {
+            for entry in DOE_MENU {
+                let label = entry.action.label();
                 if ui.button(label).clicked() {
                     events.push(entry.action);
                     ui.close_menu();
@@ -234,6 +304,23 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
                     ui.close_menu();
                 }
             }
+            ui.separator();
+            ui.menu_button("Quality & Process", |ui| {
+                for entry in QUALITY_MENU {
+                    if ui.button(entry.action.label()).clicked() {
+                        events.push(entry.action);
+                        ui.close_menu();
+                    }
+                }
+            });
+            ui.menu_button("Reliability & Survival", |ui| {
+                for entry in RELIABILITY_MENU {
+                    if ui.button(entry.action.label()).clicked() {
+                        events.push(entry.action);
+                        ui.close_menu();
+                    }
+                }
+            });
         });
 
         ui.menu_button("Graph", |ui| {
