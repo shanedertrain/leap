@@ -1,0 +1,36 @@
+{
+  "generator": "prototypes/bench-fixtures",
+  "generator_version": 1,
+  "seed": 20261123,
+  "namespace": "bench-fixtures",
+  "base_epoch_ns": 1700000000000000000,
+  "schema": [
+    { "name": "row_id", "type": "UInt64", "nullable": false, "notes": "monotonic, 1-based, u64" },
+    { "name": "ts_ns", "type": "Int64", "nullable": false, "notes": "epoch-scale nanoseconds, base + [0, 10^13)" },
+    { "name": "correlated_x", "type": "Float64", "nullable": false, "notes": "uniform [0, 100)" },
+    { "name": "correlated_y", "type": "Float64", "nullable": false, "notes": "2.0 * correlated_x + noise in [-1, 1)" },
+    { "name": "independent", "type": "Float64", "nullable": false, "notes": "uniform [0, 1); rows with row_id % 100 == 0 are 100x outliers" },
+    { "name": "category", "type": "Utf8", "nullable": false, "notes": "one of alpha, beta, gamma, delta" },
+    { "name": "measured", "type": "Float64", "nullable": true, "notes": "null exactly when row_id % 10 == 0" }
+  ],
+  "determinism": "Byte-identical output across runs on the same crate/library versions; rng-driven columns use rand StdRng seeded with the manifest seed; null/outlier patterns are pure functions of row_id",
+  "fixtures": [
+    {
+      "name": "small",
+      "rows": 1000,
+      "parquet_sha256": "e4d519afbf269b8b4ab66e9b85a311eec2a06f8ab0b44b0b3be9f7a93db8caf5",
+      "parquet_bytes": 53437,
+      "csv_sha256": "2a4f81c9ba061115885cf55c241d28cbef527c6413304fc8416eb939c28903be",
+      "csv_bytes": 102301
+    },
+    {
+      "name": "medium",
+      "rows": 10000,
+      "parquet_sha256": "b1df489245d9d44538b0bc966f5ab0d76da8dba3b02dfbb067238a0b8f0d1a81",
+      "parquet_bytes": 540677,
+      "csv_sha256": "b3f6e3d2b2ad60e5272601a1b3d262cb032a445d8c05fb68f85ceed9b49bea3a",
+      "csv_bytes": 1032224
+    }
+  ],
+  "verification": "cargo test -p bench-fixtures --offline --locked (manifest_checksums_match_generator compares generator output to the checksums above)"
+}
