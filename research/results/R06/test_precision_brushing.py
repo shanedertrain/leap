@@ -35,33 +35,49 @@ def brush_select(xs_f64, ids, origin, x0, x1, y0, y1, ys_f64):
     return selected
 
 
-def extrema_preserving_decimate(xs, ys, max_marks):
+def extrema_preserving_decimate(xs, ys, max_marks, gap_ns=None):
     """Downsample ordered samples keeping min/max per bucket plus first/last.
 
-    Invariants enforced by construction; tests verify them.
+    When gap_ns is given, the input is split into segments at explicit gaps
+    (x diff > gap_ns) and each segment is decimated independently, so the
+    decimated line never bridges a gap. Segment boundaries are always kept.
     """
     n = len(xs)
     if n == 0:
         return []
+
+    def _decimate_segment(start, end):
+        m = end - start
+        if m <= max_marks:
+            return list(range(start, end))
+        buckets = max_marks // 2
+        if buckets < 1:
+            buckets = 1
+        idx_buckets = [[] for _ in range(buckets)]
+        for i in range(start, end):
+            idx_buckets[min(int((i - start) * buckets / m), buckets - 1)].append(i)
+        keep = {start, end - 1}
+        for b in idx_buckets:
+            if not b:
+                continue
+            keep.add(max(b, key=lambda i: ys[i]))
+            keep.add(min(b, key=lambda i: ys[i]))
+        return sorted(keep)
+
+    if gap_ns is not None:
+        segments = []
+        seg_start = 0
+        for i in range(1, n):
+            if xs[i] - xs[i - 1] > gap_ns:
+                segments.append((seg_start, i))
+                seg_start = i
+        segments.append((seg_start, n))
+        # return one index list per segment; never bridges a gap by construction
+        return [_decimate_segment(start, end) for start, end in segments]
+
     if n <= max_marks:
         return list(range(n))
-    buckets = max_marks // 2
-    if buckets < 1:
-        buckets = 1
-    idx_buckets = [[] for _ in range(buckets)]
-    for i in range(n):
-        idx_buckets[min(int(i * buckets / n), buckets - 1)].append(i)
-    keep = set()
-    keep.add(0)
-    keep.add(n - 1)
-    for b in idx_buckets:
-        if not b:
-            continue
-        imax = max(b, key=lambda i: ys[i])
-        imin = min(b, key=lambda i: ys[i])
-        keep.add(imax)
-        keep.add(imin)
-    return sorted(keep)
+    return _decimate_segment(0, n)
 
 
 def has_line_across_gap(xs_kept, ys_kept, xs, ys, gaps_ns):
@@ -75,17 +91,20 @@ def has_line_across_gap(xs_kept, ys_kept, xs, ys, gaps_ns):
 
 class TestF64OriginPrecision(unittest.TestCase):
     def test_epoch_scale_timestamps_tiny_deltas(self):
-        # ns timestamps near epoch scale with tiny deltas
-        epoch_ns = 1_700_000_000_000_000_000  # ~2023 epoch in ns (int, exceeds f32 exactly)
+        # f64 epoch-scale timestamps (seconds) with tiny deltas, kept as floats
+        base = 1_700_000_000.5
         rng = random.Random(20261123)
-        base = epoch_ns + rng.randint(0, 10**9)
-        values = [base + rng.randint(-1000, 1000) for _ in range(500)]
+        values = [base + rng.uniform(-1e-3, 1e-3) for _ in range(500)]
         origin = values[0]  # f64 origin
         f32_vals = origin_subtract_f32(values, origin)
-        # f64 origin subtraction keeps relative deltas representable in f32
-        for v, f32v in zip(values, f32_vals):
-            rel = v - origin
-            self.assertAlmostEqual(f32v, rel, delta=1e-3 + abs(rel) * 1e-6)
+        rels = [v - origin for v in values]
+        f32_direct = [struct.unpack("<f", struct.pack("<f", v))[0] for v in values]
+        # distinct relative values must survive f32 conversion (direct would collapse)
+        self.assertEqual(len(set(f32_vals)), len(set(rels)))
+        self.assertLess(len(set(f32_direct)), len(set(f32_vals)))
+        # explicit relative error against the exact f64 origin-minus-value
+        for rel, f32v in zip(rels, f32_vals):
+            self.assertAlmostEqual(f32v, rel, delta=abs(rel) * 2e-7 + 1e-9)
 
     def test_original_retained_for_selection(self):
         rng = random.Random(7)
@@ -151,20 +170,43 @@ class TestDownsamplingInvariants(unittest.TestCase):
         xs = list(range(n))
         ys = [rng.uniform(-1, 1) for _ in range(n)]
         keep = extrema_preserving_decimate(xs, ys, 40)
+        keep_set = set(keep)
         self.assertEqual(keep[0], 0)
         self.assertEqual(keep[-1], n - 1)
-        # every kept bucket preserves its local max and min
-        buckets = [[0], list(range(1, n))]  # not exact; instead per-bucket check below
         # verify: kept set contains global extrema
-        self.assertIn(max(range(n), key=lambda i: ys[i]), set(keep))
+        self.assertIn(max(range(n), key=lambda i: ys[i]), keep_set)
+        self.assertIn(min(range(n), key=lambda i: ys[i]), keep_set)
+        # verify each bucket's local max and min are retained
+        max_marks = 40
+        buckets = max_marks // 2
+        idx_buckets = [[] for _ in range(buckets)]
+        for i in range(n):
+            idx_buckets[min(int(i * buckets / n), buckets - 1)].append(i)
+        for b in idx_buckets:
+            if not b:
+                continue
+            self.assertIn(max(b, key=lambda i: ys[i]), keep_set)
+            self.assertIn(min(b, key=lambda i: ys[i]), keep_set)
 
     def test_gap_not_bridged(self):
         # synthetic ordered samples with a gap
         n = 100
         xs = list(range(50)) + [200 + i for i in range(50)]  # gap between 49 and 200
         ys = [float(i % 7) for i in range(n)]
-        keep = extrema_preserving_decimate(xs, ys, 20)
-        self.assertTrue(has_line_across_gap(keep, ys, xs, ys, 50))
+        # naive decimation would bridge the gap; gap-aware decimation must not
+        naive = extrema_preserving_decimate(xs, ys, 20)
+        self.assertTrue(has_line_across_gap(naive, ys, xs, ys, 50))
+        segments = extrema_preserving_decimate(xs, ys, 20, gap_ns=50)
+        self.assertEqual(len(segments), 2)
+        for seg in segments:
+            self.assertFalse(has_line_across_gap(seg, ys, xs, ys, 50))
+        # segment boundaries are always kept
+        self.assertEqual(segments[0][0], 0)
+        self.assertIn(49, set(segments[0]))
+        self.assertEqual(segments[1][0], 50)
+        self.assertIn(99, set(segments[1]))
+        keep = [i for seg in segments for i in seg]
+        self.assertEqual(keep, sorted(set(keep)))
 
     def test_decimation_never_increases_count(self):
         rng = random.Random(5)

@@ -31,7 +31,7 @@ Artifacts:
 Verified results (from the test run):
 - f64 origin subtraction keeps epoch-scale timestamps with tiny deltas representable and distinct in f32 (`test_epoch_scale_timestamps_tiny_deltas`, `test_no_future_datetime_regression`). Claim: **prototype_tested** (our reference implementation; not production renderer).
 - Exact brush selection over full f64 data matches brute-force reference; decimated geometry is explicitly never used as the selection source (`test_selection_matches_full_data_reference`, `test_bin_aggregates_do_not_shrink_selection_region`). Claim: **prototype_tested**.
-- Extrema-preserving decimation keeps first/last, global extrema and does not bridge explicit gaps (`test_keep_first_last_and_extrema`, `test_gap_not_bridged`, `test_decimation_never_increases_count`). Claim: **prototype_tested** (reference model; not a production renderer).
+- Extrema-preserving decimation (gap-aware when a gap threshold is given) keeps first/last and per-bucket local max/min, retains global extrema, and returns segments that never bridge explicit gaps (`test_keep_first_last_and_extrema`, `test_gap_not_bridged`, `test_decimation_never_increases_count`). Claim: **prototype_tested** (reference model; not a production renderer).
 
 ## 6. Alternatives and tradeoffs
 - Pure raster/pixel-hit brushing (fast) vs. exact full-data query (correct): spec requires exact selection; dense layers may be decimated for display only, never for selection. Tradeoff: selection latency vs. correctness. Reference target (PERFORMANCE_REQUIREMENTS.md): cached linked selection p95 <= 50 ms with exact uncached query distinguished.
