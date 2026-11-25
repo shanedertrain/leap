@@ -24,12 +24,13 @@ def _checksum(payload) -> str:
 
 
 class Dataset:
-    def __init__(self, dataset_id, columns, seed_row=0):
+    def __init__(self, dataset_id, columns, seed_row=0, metadata=None):
         self.dataset_id = dataset_id
         self.columns = list(columns)
         self._next_row_id = seed_row
         self._deleted = set()
         self._rows = {}  # row_id -> dict[col, value]
+        self.metadata = dict(metadata or {})
         self._schema_hash = _checksum(self.columns)
 
     def allocate_row_id(self):
@@ -58,6 +59,13 @@ class Dataset:
             raise KeyError(f"column {col} not present")
         self._rows[rid][col] = value
 
+    def delete_cell(self, rid, col):
+        if rid not in self._rows or rid in self._deleted:
+            raise KeyError(f"row {rid} not present")
+        if col not in self.columns:
+            raise KeyError(f"column {col} not present")
+        self._rows[rid][col] = None
+
     def snapshot(self, version_id, parent=None):
         rows = {str(rid): dict(row) for rid, row in self._rows.items() if rid not in self._deleted}
         snap = {
@@ -69,6 +77,7 @@ class Dataset:
             "rows": rows,
             "deleted_ids": sorted(self._deleted),
             "next_row_id": self._next_row_id,
+            "metadata": dict(self.metadata),
             "checksum": None,
         }
         snap["checksum"] = _checksum({k: v for k, v in snap.items() if k != "checksum"})
@@ -113,40 +122,50 @@ class SnapshotStore:
             raise StaleBaseError(f"base {expected_base} != current {snap['version_id']}")
         # validate
         for op in ops:
-            if op["op"] == "cell_set":
+            kind = op["op"]
+            if kind in ("cell_set", "cell_delete"):
                 rid, col = op["row_id"], op["column"]
                 rid_known = rid in self.dataset._rows and rid not in self.dataset._deleted
                 if not rid_known or col not in self.dataset.columns:
-                    raise ValueError("invalid cell_set")
-            elif op["op"] == "row_insert":
+                    raise ValueError(f"invalid {kind}")
+            elif kind == "row_insert":
                 pass  # id allocated at apply time
-            elif op["op"] == "row_delete":
+            elif kind == "row_delete":
                 rid = op["row_id"]
                 if rid not in self.dataset._rows or rid in self.dataset._deleted:
                     raise ValueError("invalid row_delete")
+            elif kind == "metadata_edit":
+                if not isinstance(op.get("key"), str) or not op["key"]:
+                    raise ValueError("invalid metadata_edit")
             else:
-                raise ValueError(f"unknown op {op['op']}")
+                raise ValueError(f"unknown op {kind}")
         base = snap["version_id"]
-        base_next = snap["next_row_id"]
         new_deleted = set(snap["deleted_ids"])
         new_rows = {int(rid): dict(r) for rid, r in snap["rows"].items()}
+        new_metadata = dict(snap.get("metadata", {}))
         next_id = snap["next_row_id"]
         for op in ops:
-            if op["op"] == "cell_set":
+            kind = op["op"]
+            if kind == "cell_set":
                 new_rows[op["row_id"]][op["column"]] = op["value"]
-            elif op["op"] == "row_insert":
+            elif kind == "cell_delete":
+                new_rows[op["row_id"]][op["column"]] = None
+            elif kind == "row_insert":
                 if next_id >= 2**64 - 1:
                     raise RowIdExhaustedError()
                 rid = next_id
                 next_id += 1
                 new_rows[rid] = {c: op.get("values", {}).get(c) for c in self.dataset.columns}
                 op["allocated_row_id"] = rid
-            elif op["op"] == "row_delete":
+            elif kind == "row_delete":
                 new_deleted.add(op["row_id"])
+            elif kind == "metadata_edit":
+                new_metadata[op["key"]] = op["value"]
         # rebuild dataset state from new rows
         self.dataset._rows = {rid: dict(r) for rid, r in new_rows.items()}
         self.dataset._deleted = set(new_deleted)
         self.dataset._next_row_id = next_id
+        self.dataset.metadata = dict(new_metadata)
         vid = self._next_version()
         new_snap = self.dataset.snapshot(vid, parent=[base])
         self.snapshots[vid] = new_snap
@@ -179,6 +198,7 @@ class SnapshotStore:
         self.dataset._rows = {int(rid): dict(r) for rid, r in snap["rows"].items()}
         self.dataset._deleted = set(snap["deleted_ids"])
         self.dataset._next_row_id = snap["next_row_id"]
+        self.dataset.metadata = dict(snap.get("metadata", {}))
 
 
 def save_project(store, project_dir):
@@ -228,6 +248,7 @@ def load_project(project_dir):
     ds._rows = {int(rid): r for rid, r in snap["rows"].items()}
     ds._deleted = set(snap["deleted_ids"])
     ds._next_row_id = snap["next_row_id"]
+    ds.metadata = dict(snap.get("metadata", {}))
     # clean orphan staged files
     tmp_dir = project_dir / "tmp"
     if tmp_dir.exists():

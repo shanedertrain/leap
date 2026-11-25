@@ -66,6 +66,41 @@ class SnapshotPatchTests(unittest.TestCase):
         with self.assertRaises(proto.StaleBaseError):
             store.commit([{"op": "cell_set", "row_id": r, "column": "x", "value": 3.0}], expected_base=base)
 
+    def test_cell_delete_marks_missing_and_undo_restores(self):
+        ds, store = make_store()
+        r = ds.insert_row({"x": 1.5, "g": "A"})
+        store.current_snapshot()
+        store.commit([{"op": "cell_delete", "row_id": r, "column": "x"}])
+        self.assertIsNone(store.dataset._rows[r]["x"])
+        store.undo()
+        self.assertEqual(store.dataset._rows[r]["x"], 1.5)
+
+    def test_metadata_edit_is_versioned_and_undo_restores(self):
+        ds, store = make_store()
+        base = store.current_snapshot()
+        store.commit([{"op": "metadata_edit", "key": "label", "value": "wave 1"}])
+        committed = store.current_snapshot()
+        self.assertEqual(committed["metadata"]["label"], "wave 1")
+        # the base snapshot stays immutable
+        self.assertNotIn("label", store.snapshots[base["version_id"]]["metadata"])
+        store.undo()
+        self.assertEqual(store.dataset.metadata, {})
+
+    def test_metadata_and_cell_delete_survive_save_reopen(self):
+        ds, store = make_store()
+        r = ds.insert_row({"x": 1.5, "g": "A"})
+        store.current_snapshot()
+        store.commit([
+            {"op": "cell_delete", "row_id": r, "column": "x"},
+            {"op": "metadata_edit", "key": "units", "value": "mg"},
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "proj"
+            proto.save_project(store, proj)
+            reopened = proto.load_project(proj)
+            self.assertIsNone(reopened.dataset._rows[r]["x"])
+            self.assertEqual(reopened.dataset.metadata["units"], "mg")
+
     def test_row_id_never_reused_after_delete(self):
         ds, store = make_store()
         r = ds.insert_row({"x": 1.0, "g": "A"})

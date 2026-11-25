@@ -33,7 +33,7 @@
   },
   "immutable_snapshots": {
     "definition": "An immutable snapshot pins a DatasetVersion: sorted set of (RowId, ColumnId, value) at commit time.",
-    "fields": ["dataset_id", "version_id", "parent_versions", "row_count", "column_schema_hash", "checksum", "created_at_utc"],
+    "fields": ["dataset_id", "version_id", "parent_versions", "row_count", "column_schema_hash", "checksum", "created_at_utc", "metadata"],
     "rules": [
       "Snapshots are never mutated in place; edits create a new patch/batch relative to a base snapshot.",
       "A fit or query must pin the snapshot version it read; it must not observe compaction/sort of a newer version.",
@@ -43,7 +43,16 @@
   "edit_patches": {
     "definition": "A patch is a typed, reversible delta against a base snapshot.",
     "operations": ["cell_set", "cell_delete", "row_insert", "row_delete", "metadata_edit"],
+    "operation_status": {
+      "cell_set": "prototype_tested",
+      "cell_delete": "prototype_tested",
+      "row_insert": "prototype_tested",
+      "row_delete": "prototype_tested",
+      "metadata_edit": "prototype_tested"
+    },
     "cell_set": {"key": ["row_id", "column_id"], "base_snapshot_id": "string", "value": "any"},
+    "cell_delete": {"key": ["row_id", "column_id"], "base_snapshot_id": "string", "effect": "sets the cell to explicit missing; the prior value is recoverable from the base snapshot or undo"},
+    "metadata_edit": {"key": "string", "value": "any", "base_snapshot_id": "string", "effect": "versioned dataset-level metadata edit; every snapshot carries the metadata map"},
     "insert_id_rule": "row_insert allocates a fresh monotonic uint64 row id never reused",
     "delete_rule": "row_delete marks the row deleted in the new version; the id is never reused",
     "validation": [
@@ -95,7 +104,7 @@
   ],
   "claims_status": {
     "schema_and_semantics": "documented (DATA_MODEL.md)",
-    "prototype_semantics": "prototype_tested (pure-stdlib prototype; Arrow-native path not executed)",
+    "prototype_semantics": "prototype_tested for cell_set, cell_delete, row_insert, row_delete, metadata_edit, snapshot immutability, undo/redo invalidation, stable row ids and crash-safe save/reopen (pure-stdlib prototype; Arrow-native path not executed)",
     "arrow_native_performance": "blocked/deferred (no network/crates in sandbox)"
   }
 }
