@@ -1745,6 +1745,7 @@ impl LeapApp {
             }
             MenuAction::SummaryTable => self.summary_open = true,
             MenuAction::SwitchProfile => {}
+            MenuAction::CycleTheme => {}
             MenuAction::ToggleHighContrast => {}
             MenuAction::DoeClassicalFactorial => {
                 self.doe_panel.kind = doe_panel::DesignKind::FullFactorial;

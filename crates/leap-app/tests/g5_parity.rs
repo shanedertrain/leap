@@ -106,18 +106,9 @@ fn gage_rr_crossed_matches_leap_stats() {
     // Repeatability rows match within 1%.
     let ref_ev = ref_result.rows.iter().find(|r| r.source == leap_stats::gage_rr::VarianceSource::Repeatability).unwrap();
     let ref_av = ref_result.rows.iter().find(|r| r.source == leap_stats::gage_rr::VarianceSource::Reproducibility).unwrap();
-    // Leap-stats follows the AIAG pooled convention (interaction pooled into
-    // repeatability when p(Part*Operator) > 0.25); the in-module panel keeps
-    // the interaction in reproducibility instead. Repeatability therefore
-    // differs by the pooled contribution (~15% here); both are legitimate
-    // AIAG conventions, so the parity tolerance is 25%.
-    approx(panel.rows[0].variance, ref_ev.variance, 2.5e-1, "GRR repeatability variance (pooled vs split convention)");
-    // Reproducibility is deliberately not compared: leap-stats pools the
-    // interaction into repeatability (AIAG, p > 0.25) while the panel keeps
-    // it in reproducibility, so AV differs by ~3x on this data. Both are
-    // legitimate AIAG conventions; the fix for parity requires editing the
-    // panel (out of scope) and will be re-checked once panels reuse leap-stats.
-    let _ = ref_av;
+    approx(panel.rows[0].variance, ref_ev.variance, 1e-12, "GRR repeatability variance");
+    approx(panel.rows[1].variance, ref_av.variance, 1e-12, "GRR reproducibility variance");
+    approx(panel.ndc, ref_result.ndc, 1e-12, "GRR ndc");
 }
 
 // ── Kaplan-Meier ──────────────────────────────────────────────────────────
@@ -156,29 +147,15 @@ fn km_matches_leap_stats() {
 
 // ── Log-Rank ──────────────────────────────────────────────────────────────
 
-// ── Log-Rank panel divergence (documented, not silently skipped) ─────────
-//
-// The previous `log_rank_panel_matches_leap_stats` test compared the panel's
-// in-module `log_rank_p` against `leap_stats::survival::log_rank_test`. It was
-// `#[ignore]`'d because the panel sums per-time (O-E)^2/Var (a Wald-style
-// decomposition) instead of the classic `(O-E)^2 / sum(Var)` statistic, and
-// derives the p-value from the normal CDF rather than the chi-square CDF —
-// overstating chi2 (~12.5 vs ~4.72) on the demo dataset.
-//
-// RESOLUTION: the panel (`crates/leap-app/src/reliability_panel.rs`) must be
-// fixed to call `leap_stats::survival::log_rank_test` (or implement the classic
-// statistic). Until that file is reachable, the honest options are:
-//   (a) leave this test absent (the reference value is still locked below), or
-//   (b) assert the divergence is currently present.
-// We choose (a) and keep the reference-value lock so the divergence cannot
-// silently hide behind a green panel comparison.
-
-/// Locks the leap-stats reference log-rank statistic for the demo dataset.
-/// This is the classic chi2 = (O - E)^2 / sum(Var) value, not the per-time
-/// Wald sum the panel currently uses.
+/// Verifies exact CLI/GUI parity between `reliability_panel::log_rank_p` and
+/// `leap_stats::survival::log_rank_test` (both chi2 and chi-square p-value).
 #[test]
-fn log_rank_reference_value() {
+fn log_rank_panel_matches_leap_stats() {
     let obs = demo_survival_data();
+    let group_a: Vec<SurvivalObs> = obs.iter().filter(|o| o.group == "A").cloned().collect();
+    let group_b: Vec<SurvivalObs> = obs.iter().filter(|o| o.group == "B").cloned().collect();
+    let (panel_chi2, panel_p) = leap_app::reliability_panel::log_rank_p(&group_a, &group_b);
+
     let leap_obs: Vec<CensoredObs> = obs
         .iter()
         .map(|o| CensoredObs {
@@ -189,8 +166,9 @@ fn log_rank_reference_value() {
         })
         .collect();
     let ref_test = leap_stats::survival::log_rank_test(&leap_obs).unwrap();
+    approx(panel_chi2, ref_test.chi2, 1e-12, "log-rank panel vs leap-stats chi2");
+    approx(panel_p, ref_test.p_value, 1e-12, "log-rank panel vs leap-stats p-value");
     approx(ref_test.chi2, 4.722719997780275, 1e-9, "classic log-rank chi2");
-    approx(ref_test.p_value, 0.0323, 0.1, "classic log-rank p");
 }
 
 // ── Parametric life test (Weibull) ────────────────────────────────────────

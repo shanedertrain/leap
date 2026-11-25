@@ -225,41 +225,39 @@ pub fn km_curve(obs: &[SurvivalObs]) -> KmCurve {
     }
 }
 
-/// Log-rank test between two groups. Returns `(chi2, p_value)`.
+/// Log-rank test between two groups. Delegates directly to
+/// [`leap_stats::survival::log_rank_test`] for exact CLI/GUI parity.
+/// Returns `(chi2, p_value)`.
 pub fn log_rank_p(a: &[SurvivalObs], b: &[SurvivalObs]) -> (f64, f64) {
-    let mut event_times: Vec<f64> = Vec::new();
-    for o in a.iter().chain(b.iter()) {
-        if o.event && !event_times.contains(&o.time) {
-            event_times.push(o.time);
-        }
+    let mut obs = Vec::with_capacity(a.len() + b.len());
+    for o in a {
+        obs.push(leap_core::CensoredObs {
+            time: o.time,
+            censor: if o.event {
+                leap_core::CensorKind::Uncensored
+            } else {
+                leap_core::CensorKind::RightCensored
+            },
+            weight: 1.0,
+            group: Some("A".to_string()),
+        });
     }
-    event_times.sort_by(|x, y| x.partial_cmp(y).unwrap());
-
-    let mut chi2 = 0.0_f64;
-    for &t in &event_times {
-        let n_a = a.iter().filter(|o| o.time >= t).count();
-        let n_b = b.iter().filter(|o| o.time >= t).count();
-        let n = n_a + n_b;
-        if n < 2 {
-            continue;
-        }
-        let d_a = a.iter().filter(|o| o.event && o.time == t).count();
-        let d_b = b.iter().filter(|o| o.event && o.time == t).count();
-        let d = d_a + d_b;
-        if d == 0 {
-            continue;
-        }
-        let observed = d_a as f64;
-        let expected = d as f64 * n_a as f64 / n as f64;
-        let var = (n_a as f64 * n_b as f64 * d as f64 * (n - d) as f64)
-            / (n as f64 * n as f64 * (n - 1) as f64);
-        if var <= 0.0 {
-            continue;
-        }
-        chi2 += (observed - expected).powi(2) / var;
+    for o in b {
+        obs.push(leap_core::CensoredObs {
+            time: o.time,
+            censor: if o.event {
+                leap_core::CensorKind::Uncensored
+            } else {
+                leap_core::CensorKind::RightCensored
+            },
+            weight: 1.0,
+            group: Some("B".to_string()),
+        });
     }
-    let p = 2.0 * (1.0 - norm_cdf(chi2.sqrt()));
-    (chi2, p)
+    match leap_stats::survival::log_rank_test(&obs) {
+        Ok(res) => (res.chi2, res.p_value),
+        Err(_) => (0.0, 1.0),
+    }
 }
 
 // ── parametric fits ──────────────────────────────────────────────────────

@@ -14,6 +14,36 @@ pub enum WorkspaceProfile {
     ModernDocked,
 }
 
+/// Color theme preference (follows OS by default, or user-overridden).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+    HighContrast,
+}
+
+impl ThemeMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeMode::System => "System",
+            ThemeMode::Light => "Light",
+            ThemeMode::Dark => "Dark",
+            ThemeMode::HighContrast => "High Contrast",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ThemeMode::System => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::HighContrast,
+            ThemeMode::HighContrast => ThemeMode::System,
+        }
+    }
+}
+
 /// Typed events emitted by the top menu bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
@@ -28,6 +58,7 @@ pub enum MenuAction {
     FormulaColumn,
     SummaryTable,
     SwitchProfile,
+    CycleTheme,
     ToggleHighContrast,
     // ── G5 Engineering Beta ────────────────────────────────────────────
     DoeClassicalFactorial,
@@ -57,6 +88,7 @@ impl MenuAction {
             MenuAction::FormulaColumn => "Ctrl+Alt+L",
             MenuAction::SummaryTable => "Ctrl+Alt+S",
             MenuAction::SwitchProfile => "Ctrl+Shift+P",
+            MenuAction::CycleTheme => "Ctrl+Shift+T",
             MenuAction::ToggleHighContrast => "Ctrl+Shift+H",
             MenuAction::DoeClassicalFactorial => "",
             MenuAction::DoeResponseSurface => "",
@@ -84,6 +116,7 @@ impl MenuAction {
             MenuAction::FormulaColumn => (Key::L, Modifiers::CTRL | Modifiers::ALT),
             MenuAction::SummaryTable => (Key::S, Modifiers::CTRL | Modifiers::ALT),
             MenuAction::SwitchProfile => (Key::P, Modifiers::CTRL | Modifiers::SHIFT),
+            MenuAction::CycleTheme => (Key::T, Modifiers::CTRL | Modifiers::SHIFT),
             MenuAction::ToggleHighContrast => (Key::H, Modifiers::CTRL | Modifiers::SHIFT),
             MenuAction::DoeClassicalFactorial => (Key::F, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
             MenuAction::DoeResponseSurface => (Key::R, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
@@ -111,6 +144,7 @@ impl MenuAction {
             MenuAction::FormulaColumn => "Formula Column",
             MenuAction::SummaryTable => "Summary Table",
             MenuAction::SwitchProfile => "Switch Profile",
+            MenuAction::CycleTheme => "Cycle Theme (System/Light/Dark)",
             MenuAction::ToggleHighContrast => "Toggle High Contrast",
             MenuAction::DoeClassicalFactorial => "Classical Factorial",
             MenuAction::DoeResponseSurface => "Response Surface",
@@ -130,6 +164,8 @@ impl MenuAction {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorkspaceConfig {
     pub profile: WorkspaceProfile,
+    #[serde(default)]
+    pub theme: ThemeMode,
     pub high_contrast: bool,
     pub font_scale: f32,
     pub show_sidebar: bool,
@@ -139,6 +175,7 @@ impl WorkspaceConfig {
     pub fn new(profile: WorkspaceProfile) -> Self {
         Self {
             profile,
+            theme: ThemeMode::System,
             high_contrast: false,
             font_scale: 1.0,
             show_sidebar: true,
@@ -153,12 +190,28 @@ impl WorkspaceConfig {
         };
     }
 
+    pub fn set_theme(&mut self, theme: ThemeMode) {
+        self.theme = theme;
+        self.high_contrast = theme == ThemeMode::HighContrast;
+    }
+
+    pub fn cycle_theme(&mut self) {
+        self.set_theme(self.theme.next());
+    }
+
     pub fn set_high_contrast(&mut self, on: bool) {
         self.high_contrast = on;
+        self.theme = if on {
+            ThemeMode::HighContrast
+        } else if self.theme == ThemeMode::HighContrast {
+            ThemeMode::System
+        } else {
+            self.theme
+        };
     }
 
     pub fn toggle_high_contrast(&mut self) {
-        self.high_contrast = !self.high_contrast;
+        self.set_high_contrast(!self.high_contrast);
     }
 
     pub fn set_font_scale(&mut self, scale: f32) {
@@ -179,16 +232,49 @@ impl WorkspaceConfig {
         if (ctx.zoom_factor() - target_zoom).abs() > 1e-4 {
             ctx.set_zoom_factor(target_zoom);
         }
+        let effective = if self.high_contrast {
+            ThemeMode::HighContrast
+        } else {
+            self.theme
+        };
         let hc_fg = egui::Color32::from_rgb(0xfa, 0xf0, 0x40);
         let currently_hc = ctx.style().visuals.widgets.noninteractive.fg_stroke.color == hc_fg;
-        if self.high_contrast && !currently_hc {
-            let mut style = (*ctx.style()).clone();
-            style.visuals.dark_mode = true;
-            style.visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(0x1a, 0x1a, 0x1a);
-            style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(2.0_f32, hc_fg);
-            ctx.set_style(style);
-        } else if !self.high_contrast && currently_hc {
-            ctx.set_style(egui::Style::default());
+        match effective {
+            ThemeMode::System => {
+                ctx.set_theme(egui::ThemePreference::System);
+                if currently_hc {
+                    let mut style = egui::Style::default();
+                    style.visuals = if ctx.system_theme() == Some(egui::Theme::Light) {
+                        egui::Visuals::light()
+                    } else {
+                        egui::Visuals::dark()
+                    };
+                    ctx.set_style(style);
+                }
+            }
+            ThemeMode::Light => {
+                ctx.set_theme(egui::ThemePreference::Light);
+                if currently_hc || ctx.style().visuals.dark_mode {
+                    ctx.set_visuals(egui::Visuals::light());
+                }
+            }
+            ThemeMode::Dark => {
+                ctx.set_theme(egui::ThemePreference::Dark);
+                if currently_hc || !ctx.style().visuals.dark_mode {
+                    ctx.set_visuals(egui::Visuals::dark());
+                }
+            }
+            ThemeMode::HighContrast => {
+                ctx.set_theme(egui::ThemePreference::Dark);
+                if !currently_hc {
+                    let mut style = egui::Style::default();
+                    style.visuals = egui::Visuals::dark();
+                    style.visuals.widgets.noninteractive.bg_fill =
+                        egui::Color32::from_rgb(0x1a, 0x1a, 0x1a);
+                    style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(2.0_f32, hc_fg);
+                    ctx.set_style(style);
+                }
+            }
         }
     }
 }
@@ -338,9 +424,33 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
                 let label = format!("{}  {}", entry.action.label(), entry.action.shortcut_label());
                 if ui.button(label).clicked() {
                     events.push(entry.action);
+                    match entry.action {
+                        MenuAction::SwitchProfile => config.cycle_profile(),
+                        MenuAction::CycleTheme => config.cycle_theme(),
+                        MenuAction::ToggleHighContrast => config.toggle_high_contrast(),
+                        _ => {}
+                    }
                     ui.close_menu();
                 }
             }
+            ui.separator();
+            ui.menu_button(format!("Theme: {}", config.theme.label()), |ui| {
+                for mode in [
+                    ThemeMode::System,
+                    ThemeMode::Light,
+                    ThemeMode::Dark,
+                    ThemeMode::HighContrast,
+                ] {
+                    if ui
+                        .selectable_label(config.theme == mode, mode.label())
+                        .clicked()
+                    {
+                        config.set_theme(mode);
+                        events.push(MenuAction::CycleTheme);
+                        ui.close_menu();
+                    }
+                }
+            });
         });
 
         ui.separator();
@@ -353,9 +463,12 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
             config.cycle_profile();
             events.push(MenuAction::SwitchProfile);
         }
-        if ui.small_button(if config.high_contrast { "Contrast: ON" } else { "Contrast: OFF" }).clicked() {
-            config.toggle_high_contrast();
-            events.push(MenuAction::ToggleHighContrast);
+        if ui
+            .small_button(format!("Theme: {}", config.theme.label()))
+            .clicked()
+        {
+            config.cycle_theme();
+            events.push(MenuAction::CycleTheme);
         }
     });
 
@@ -387,6 +500,7 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
             MenuAction::FormulaColumn,
             MenuAction::SummaryTable,
             MenuAction::SwitchProfile,
+            MenuAction::CycleTheme,
             MenuAction::ToggleHighContrast,
         ] {
             let (k, m) = action.shortcut_key();
@@ -394,6 +508,7 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
                 events.push(action);
                 match action {
                     MenuAction::SwitchProfile => config.cycle_profile(),
+                    MenuAction::CycleTheme => config.cycle_theme(),
                     MenuAction::ToggleHighContrast => config.toggle_high_contrast(),
                     _ => {}
                 }
@@ -408,6 +523,7 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
 pub fn apply_event(config: &mut WorkspaceConfig, action: MenuAction) {
     match action {
         MenuAction::SwitchProfile => config.cycle_profile(),
+        MenuAction::CycleTheme => config.cycle_theme(),
         MenuAction::ToggleHighContrast => config.toggle_high_contrast(),
         _ => {}
     }

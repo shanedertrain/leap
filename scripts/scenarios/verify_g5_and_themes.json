@@ -1,0 +1,27 @@
+{
+  "name": "verify_g5_engineering_and_themes",
+  "steps": [
+    { "action": "load_demo" },
+    { "action": "select_rows", "rows": [0, 1, 2, 3, 4, 5] },
+    { "action": "fit_ols", "x": "temperature_c", "y": "yield_pct" },
+    { "action": "set_theme", "theme": "light" },
+    { "action": "wait_frames", "count": 4 },
+    { "action": "assert_stable", "frames": 10 },
+    { "action": "screenshot", "path": "target/ui-verify/g5_01_light_classic.png" },
+    { "action": "set_theme", "theme": "dark" },
+    { "action": "open_engineering_tab", "tab": "doe" },
+    { "action": "wait_frames", "count": 4 },
+    { "action": "assert_stable", "frames": 10 },
+    { "action": "screenshot", "path": "target/ui-verify/g5_02_doe_panel.png" },
+    { "action": "open_engineering_tab", "tab": "quality" },
+    { "action": "wait_frames", "count": 4 },
+    { "action": "assert_stable", "frames": 10 },
+    { "action": "screenshot", "path": "target/ui-verify/g5_03_quality_panel.png" },
+    { "action": "open_engineering_tab", "tab": "reliability" },
+    { "action": "wait_frames", "count": 4 },
+    { "action": "assert_stable", "frames": 10 },
+    { "action": "screenshot", "path": "target/ui-verify/g5_04_reliability_panel.png" },
+    { "action": "dump_state", "path": "target/ui-verify/g5_state.json" },
+    { "action": "quit" }
+  ]
+}

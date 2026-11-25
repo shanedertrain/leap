@@ -589,6 +589,83 @@ pub fn compute_gage_rr(
         return None;
     }
 
+    // Delegate directly to `leap_stats::gage_rr` (AIAG MSA 4th ed. ANOVA) for
+    // exact CLI/GUI parity whenever dimensions satisfy the ANOVA model.
+    if n_parts >= 2 && n_ops >= 2 && trials_per_cell >= 2 {
+        let opts = leap_stats::gage_rr::GageRrOptions {
+            tolerance: (tolerance > 0.0).then_some((tolerance, 0.0)),
+            ..Default::default()
+        };
+        let stats_res = match mode {
+            GageMode::Crossed => {
+                let mut parts = vec![vec![vec![0.0; trials_per_cell]; n_ops]; n_parts];
+                for p in 0..n_parts {
+                    for o in 0..n_ops {
+                        for t in 0..trials_per_cell {
+                            parts[p][o][t] =
+                                measurements[(p * n_ops + o) * trials_per_cell + t];
+                        }
+                    }
+                }
+                leap_stats::gage_rr::crossed_gage_rr(&parts, &opts).ok()
+            }
+            GageMode::Nested => {
+                let mut ops_parts = vec![vec![vec![0.0; trials_per_cell]; n_parts]; n_ops];
+                for p in 0..n_parts {
+                    for o in 0..n_ops {
+                        for t in 0..trials_per_cell {
+                            ops_parts[o][p][t] =
+                                measurements[(p * n_ops + o) * trials_per_cell + t];
+                        }
+                    }
+                }
+                leap_stats::gage_rr::nested_gage_rr(&ops_parts, &opts).ok()
+            }
+        };
+        if let Some(res) = stats_res {
+            let find = |src: leap_stats::gage_rr::VarianceSource| {
+                res.rows.iter().find(|r| r.source == src)
+            };
+            let ev = find(leap_stats::gage_rr::VarianceSource::Repeatability);
+            let av = find(leap_stats::gage_rr::VarianceSource::Reproducibility);
+            let total_grr = find(leap_stats::gage_rr::VarianceSource::TotalGageRr);
+            if let (Some(ev), Some(av), Some(total_grr)) = (ev, av, total_grr) {
+                let mk_pct = |v: f64| {
+                    if total_grr.variance > 0.0 {
+                        100.0 * v / total_grr.variance
+                    } else {
+                        0.0
+                    }
+                };
+                let rows = vec![
+                    GageRow {
+                        component: GageComponent::Repeatability,
+                        variance: ev.variance,
+                        pct_contribution: mk_pct(ev.variance),
+                        pct_study_var: ev.pct_study_var,
+                        pct_tolerance: ev.pct_tolerance.unwrap_or(0.0),
+                    },
+                    GageRow {
+                        component: GageComponent::Reproducibility,
+                        variance: av.variance,
+                        pct_contribution: mk_pct(av.variance),
+                        pct_study_var: av.pct_study_var,
+                        pct_tolerance: av.pct_tolerance.unwrap_or(0.0),
+                    },
+                ];
+                let ndc = if res.ndc.is_finite() { res.ndc } else { 0.0 };
+                return Some(GageResult {
+                    mode,
+                    rows,
+                    total_variance: total_grr.variance,
+                    total_std: total_grr.sd,
+                    ndc,
+                    tolerance,
+                });
+            }
+        }
+    }
+
     let anova = gage_anova(measurements, n_parts, n_ops, trials_per_cell)?;
     // Crossed and nested studies estimate the random effects differently.
     // Crossed: operators are shared across parts, so the operator main effect

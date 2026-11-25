@@ -364,6 +364,43 @@ impl Grid {
         let mut rendered_cells = 0usize;
         let mut click: Option<(usize, bool, bool)> = None; // (row, shift, command)
 
+        let dark = ui.visuals().dark_mode;
+        let row_bg_even = if dark {
+            egui::Color32::from_rgb(28, 28, 32)
+        } else {
+            egui::Color32::from_rgb(248, 249, 251)
+        };
+        let row_bg_odd = if dark {
+            egui::Color32::from_rgb(33, 34, 39)
+        } else {
+            egui::Color32::from_rgb(239, 242, 247)
+        };
+        let selected_bg = if dark {
+            egui::Color32::from_rgb(40, 70, 110)
+        } else {
+            egui::Color32::from_rgb(198, 222, 248)
+        };
+        let cursor_tint = if dark {
+            egui::Color32::from_rgb(120, 120, 60)
+        } else {
+            egui::Color32::from_rgb(235, 220, 130)
+        };
+        let cursor_stroke_color = if dark {
+            egui::Color32::from_rgb(230, 230, 230)
+        } else {
+            egui::Color32::from_rgb(45, 95, 165)
+        };
+        let gutter_color = if dark {
+            egui::Color32::from_gray(150)
+        } else {
+            egui::Color32::from_gray(105)
+        };
+        let cell_text_color = if dark {
+            egui::Color32::from_gray(225)
+        } else {
+            egui::Color32::from_gray(28)
+        };
+
         egui::ScrollArea::vertical()
             .id_salt("grid_area")
             .show_rows(ui, ROW_HEIGHT, data.row_count(), |ui, row_range| {
@@ -373,12 +410,14 @@ impl Grid {
                     let is_cursor = cursor.row == row;
 
                     let mut bg = if is_selected {
-                        egui::Color32::from_rgb(40, 70, 110)
+                        selected_bg
+                    } else if row % 2 == 0 {
+                        row_bg_even
                     } else {
-                        egui::Color32::from_rgb(28, 28, 32)
+                        row_bg_odd
                     };
                     if is_cursor {
-                        bg = bg.lerp_to_gamma(egui::Color32::from_rgb(120, 120, 60), 0.35);
+                        bg = bg.lerp_to_gamma(cursor_tint, 0.35);
                     }
 
                     let (resp, painter) = ui.allocate_painter(
@@ -390,7 +429,7 @@ impl Grid {
                         painter.rect_stroke(
                             resp.rect,
                             egui::CornerRadius::ZERO,
-                            egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(230, 230, 230)),
+                            egui::Stroke::new(1.5_f32, cursor_stroke_color),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -402,7 +441,7 @@ impl Grid {
                         egui::Align2::LEFT_CENTER,
                         format!("{row}"),
                         egui::FontId::monospace(10.0),
-                        egui::Color32::from_gray(150),
+                        gutter_color,
                     );
                     let body_left = resp.rect.left() + gutter_w;
                     let body_width = resp.rect.width() - gutter_w;
@@ -443,7 +482,7 @@ impl Grid {
                                 egui::Align2::LEFT_CENTER,
                                 txt,
                                 egui::FontId::monospace(11.0),
-                                egui::Color32::from_gray(225),
+                                cell_text_color,
                             );
                         }
                     }

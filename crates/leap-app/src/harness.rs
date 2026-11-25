@@ -71,6 +71,9 @@ pub enum HarnessStep {
     SwitchProfile {
         profile: String,
     },
+    SetTheme {
+        theme: String,
+    },
     ToggleHighContrast,
     SelectRows {
         rows: Vec<u64>,
@@ -326,6 +329,18 @@ impl HarnessApp {
                     self.fail(ctx, format!("unknown workspace profile {other:?}"));
                 }
             },
+            HarnessStep::SetTheme { theme } => {
+                use crate::workspace::ThemeMode;
+                match theme.to_lowercase().as_str() {
+                    "system" => self.app.workspace_mut().set_theme(ThemeMode::System),
+                    "light" => self.app.workspace_mut().set_theme(ThemeMode::Light),
+                    "dark" => self.app.workspace_mut().set_theme(ThemeMode::Dark),
+                    "high_contrast" | "highcontrast" | "hc" => {
+                        self.app.workspace_mut().set_theme(ThemeMode::HighContrast);
+                    }
+                    other => self.fail(ctx, format!("unknown theme mode {other:?}")),
+                }
+            }
             HarnessStep::ToggleHighContrast => {
                 self.app.workspace_mut().toggle_high_contrast();
             }

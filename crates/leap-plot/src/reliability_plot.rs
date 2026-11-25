@@ -15,9 +15,10 @@
 //! All renderers return deterministic SVG strings (no timestamps, no
 //! randomness).
 
-use leap_core::Units;
 use plotters::chart::ChartBuilder;
 use plotters::element::{Circle, Polygon, Text};
+#[cfg(test)]
+use leap_core::Units;
 use plotters::prelude::*;
 use plotters::series::{DashedLineSeries, LineSeries, PointSeries};
 use plotters::style::{FontStyle, RGBColor, ShapeStyle};
