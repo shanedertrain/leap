@@ -26,7 +26,7 @@ Prototype artifacts (all under research/results/R05/):
 - synthetic_generator.py — deterministic generator; 1000-row run prints `{"schema":"r05-synthetic-v1","generator_version":1,"seed":20261123,"row_count":1000,"sha256":"15cd0be7ea76cf329cf96076e923642925abd5d6eaeff28efcf3281fb37a429d"}`.
 - prototype.py — pure-stdlib implementation of snapshots/patch/undo/redo/atomic save/reopen.
 - test_prototype.py — 11 unittest tests, all passing (`Ran 11 tests ... OK`): snapshot immutability after edit, sort stability of row IDs, undo/redo + redo-invalidation, stale base rejection, row-id monotonicity after delete, cell delete (explicit missing) with undo restore, versioned metadata edit with undo restore, metadata + cell-delete persistence, save/reopen roundtrip, orphan tmp cleanup, checksum mismatch detection.
-- .gitignore — local ignore for `__pycache__/` and `*.py[cod]`; compiled bytecode is no longer tracked.
+- .gitignore — local ignore for `__pycache__/` and `*.py[cod]`. A .gitignore rule does not untrack files already in the index, so the two previously committed `.pyc` files were removed from the index (`git rm --cached`); no compiled bytecode is tracked from that commit onward, and future bytecode is ignored.
 
 Raw test output (abbreviated): `test_save_reopen_roundtrip ... ok` ... `Ran 11 tests in 0.004s — OK`.
 
