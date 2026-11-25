@@ -605,18 +605,23 @@ fn draw_panel(
         (0.0, 1.0)
     };
 
-    // For histogram panels, compute bins/counts first to set y range.
-    let hist_bins: Option<Vec<u64>> = if histogram_layer {
+    // For histogram panels, compute one facet-filtered binning (xs, lo, hi,
+    // counts) shared by the y-range and the bar drawing — never the global set.
+    let hist_data: Option<(Vec<f64>, f64, f64, Vec<u64>)> = if histogram_layer {
         let xs: Vec<f64> = plan
             .x_numeric
             .as_ref()
-            .map(|v| rows.iter().filter_map(|&i| {
-                let val = v[i];
-                if val.is_finite() { Some(val) } else { None }
-            }).collect())
+            .map(|v| {
+                rows.iter()
+                    .filter_map(|&i| {
+                        let val = v[i];
+                        if val.is_finite() { Some(val) } else { None }
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         if xs.is_empty() {
-            Some(Vec::new())
+            Some((Vec::new(), 0.0, 1.0, Vec::new()))
         } else {
             let (lo, hi) = range_of(&xs, 0.0, 0.5);
             let n_bins = 10usize;
@@ -627,13 +632,13 @@ fn draw_panel(
                 let idx = idx.min(n_bins - 1);
                 counts[idx] += 1;
             }
-            Some(counts)
+            Some((xs, lo, hi, counts))
         }
     } else {
         None
     };
 
-    let (y_min, y_max) = if let Some(ref counts) = hist_bins {
+    let (y_min, y_max) = if let Some((_, _, _, counts)) = hist_data.as_ref() {
         let max_count = counts.iter().copied().max().unwrap_or(0) as f64;
         (0.0, (max_count.ceil() * 1.1).max(1.0))
     } else {
@@ -673,28 +678,22 @@ fn draw_panel(
     let violin_layer = spec.layers.contains(&GraphLayer::Violin);
 
     if histogram_layer {
-        // Histogram bars (single bar layer).
-        if let Some(counts) = hist_bins {
-            let xs: Vec<f64> = plan
-                .x_numeric
-                .as_ref()
-                .unwrap()
-                .iter()
-                .copied()
-                .filter(|v| v.is_finite())
-                .collect();
-            let (lo, hi) = range_of(&xs, 0.0, 0.5);
+        // Histogram bars (single bar layer), drawn from the same facet-filtered
+        // xs/range used to compute the counts.
+        if let Some((_, lo, hi, counts)) = hist_data.as_ref() {
             let n_bins = counts.len();
-            let bin_width = (hi - lo) / n_bins as f64;
-            for (i, &count) in counts.iter().enumerate() {
-                if count == 0 {
-                    continue;
+            if n_bins > 0 {
+                let bin_width = (hi - lo) / n_bins as f64;
+                for (i, &count) in counts.iter().enumerate() {
+                    if count == 0 {
+                        continue;
+                    }
+                    let x0 = lo + i as f64 * bin_width;
+                    let x1 = x0 + bin_width;
+                    let style = palette_color(0).mix(0.7).filled();
+                    let rect = Rectangle::new([(x0, 0.0), (x1, count as f64)], style);
+                    chart.plotting_area().draw(&rect).map_err(backend_err)?;
                 }
-                let x0 = lo + i as f64 * bin_width;
-                let x1 = x0 + bin_width;
-                let style = palette_color(0).mix(0.7).filled();
-                let rect = Rectangle::new([(x0, 0.0), (x1, count as f64)], style);
-                chart.plotting_area().draw(&rect).map_err(backend_err)?;
             }
         }
     }
@@ -735,17 +734,17 @@ fn draw_panel(
                 groups.entry(overlay_of(i).cloned()).or_default().push((x, y, i));
             }
             for (group_label, grp) in groups {
-                let color = if let Some(labels) = &plan.color {
-                    // per-row color encoding (palette by stable sorted label order)
-                    let _ = labels;
-                    None
+                // Per-row colors (from the color column) always win; only when
+                // no color column is bound do points fall back to their overlay
+                // group's palette color (or the default green otherwise).
+                let default_color = if plan.color.is_some() {
+                    palette_color(0)
                 } else {
                     group_label.as_ref().map(|label| {
                         let idx = overlay_groups.get(label.as_str()).copied().unwrap_or(0);
                         palette_color(idx)
-                    })
+                    }).unwrap_or(palette_color(0))
                 };
-                let default_color = color.unwrap_or(palette_color(0));
 
                 for &(x, y, i) in &grp {
                     let per_row = plan.color.as_ref().map(|c| {
@@ -1225,6 +1224,28 @@ mod tests {
         spec.layers = vec![GraphLayer::Bar];
         let svg = render_graph_svg(&spec, &data, &GraphExportOptions::default()).unwrap();
         assert!(svg.contains("<svg"));
+    }
+
+    #[test]
+    fn svg_faceted_histogram_is_deterministic_and_draws_both_panels() {
+        // Facets with different ranges must draw bars from the facet's own
+        // range, not the global data set.
+        let mut xs: Vec<f64> = (0..10).map(|i| i as f64).collect();
+        xs.extend((100..110).map(|i| i as f64));
+        let data = GraphData::new()
+            .numeric("x", xs)
+            .categorical(
+                "wrap",
+                (0..10).map(|_| "low".into()).chain((0..10).map(|_| "high".into())).collect(),
+            );
+        let mut spec = GraphSpec::new("H", "x");
+        spec.layers = vec![GraphLayer::Histogram];
+        spec.wrap = Some("wrap".into());
+        let svg = render_graph_svg(&spec, &data, &GraphExportOptions::default()).unwrap();
+        let svg2 = render_graph_svg(&spec, &data, &GraphExportOptions::default()).unwrap();
+        assert_eq!(svg, svg2);
+        assert!(svg.contains("low"));
+        assert!(svg.contains("high"));
     }
 
     #[test]
