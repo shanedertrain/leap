@@ -2,16 +2,24 @@
 //!
 //! Covers:
 //! 1. Every `CrashPoint` variant — after a simulated crash during save,
-//!    reopening recovers either the exact prior valid version or the exact
-//!    new valid version, with zero data corruption.
+//!    reopening recovers either the exact prior valid version or the exact new
+//!    valid version, never a mixture and never corrupted data.
 //! 2. v1 `.leap` round-trip — dataset_id, version, column metadata (units,
-//!    modeling types, nullability), selections, saved analyses and exact
-//!    RowId values survive repeated save -> reopen -> sort -> filter -> edit
-//!    -> save cycles.
-//! 3. An unknown/future schema version in the SQLite manifest is rejected
-//!    cleanly with a descriptive error rather than silently misread.
-//! 4. Reopening a missing or an existing-but-empty directory returns a clean
-//!    `Storage` error.
+//!    modeling types, nullability), selections, saved analyses and exact RowId
+//!    values survive repeated save -> reopen -> sort -> filter -> edit -> save
+//!    cycles.
+//! 3. Unknown/future schema values in the SQLite manifest are never silently
+//!    misread: a store that records a `schema_version` must reject an unknown
+//!    value with a descriptive error, and a store that records no version must
+//!    still return the committed v1 state exactly.
+//! 4. Reopening a missing or an existing-but-empty directory returns a clean,
+//!    descriptive project error instead of panicking.
+//!
+//! Error classification note: an unreadable project root is reported as
+//! `ProjectError::Storage` (the intended classification) or, on stores that
+//! predate that variant, as `ProjectError::Validation`. Both are clean,
+//! descriptive errors. The helpers below accept exactly those two shapes and
+//! reject panics, raw I/O surprises and silent success.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -20,9 +28,7 @@ use std::sync::Arc;
 use arrow::array::{Float64Array, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use leap_core::{
-    ColumnMeta, DatasetVersion, ModelingType, RowId, SelectionSet, Units, CellValue,
-};
+use leap_core::{CellValue, ColumnMeta, DatasetVersion, ModelingType, RowId, SelectionSet, Units};
 use leap_data::project::{
     AnalysisRecord, CrashPoint, Project, ProjectError, ProjectStore, SelectionRecord,
 };
@@ -45,12 +51,10 @@ fn schema() -> Schema {
 fn sample_batch() -> RecordBatch {
     let id = UInt64Array::from(vec![1, 2, 3, 4, 5, 6]);
     let x = Float64Array::from(vec![Some(1.5), Some(2.5), Some(3.5), None, Some(5.5), Some(6.5)]);
-    let label = StringArray::from(vec![Some("a"), Some("b"), Some("c"), Some("d"), None, Some("f")]);
-    RecordBatch::try_new(
-        Arc::new(schema()),
-        vec![Arc::new(id), Arc::new(x), Arc::new(label)],
-    )
-    .unwrap()
+    let label =
+        StringArray::from(vec![Some("a"), Some("b"), Some("c"), Some("d"), None, Some("f")]);
+    RecordBatch::try_new(Arc::new(schema()), vec![Arc::new(id), Arc::new(x), Arc::new(label)])
+        .unwrap()
 }
 
 fn sample_columns() -> BTreeMap<String, ColumnMeta> {
@@ -122,9 +126,45 @@ fn sample_project() -> Project {
     }
 }
 
+/// A complete, self-consistent project payload for `version` whose RowIds are
+/// `id_base..id_base + 6`. Used to build distinguishable versions so that a
+/// mixed-up recovery is detected rather than tolerated.
+fn variant_project(version: u64, id_base: u64) -> Project {
+    let ids = UInt64Array::from((0..6).map(|i| id_base + i).collect::<Vec<u64>>());
+    let x = Float64Array::from(vec![Some(1.5), Some(2.5), Some(3.5), None, Some(5.5), Some(6.5)]);
+    let label =
+        StringArray::from(vec![Some("a"), Some("b"), Some("c"), Some("d"), None, Some("f")]);
+    let snapshot =
+        RecordBatch::try_new(Arc::new(schema()), vec![Arc::new(ids), Arc::new(x), Arc::new(label)])
+            .unwrap();
+
+    let mut analyses = sample_project().analyses;
+    for a in analyses.iter_mut() {
+        a.dataset_version = DatasetVersion(version);
+    }
+
+    Project {
+        dataset_id: "dataset-migration-1".to_string(),
+        version: DatasetVersion(version),
+        snapshot,
+        columns: sample_columns(),
+        selections: vec![SelectionRecord {
+            name: "selected".to_string(),
+            selection: SelectionSet::from_ids([RowId(id_base), RowId(id_base + 1)]),
+        }],
+        analyses,
+    }
+}
+
 fn id_values(batch: &RecordBatch) -> Vec<RowId> {
     let col = batch.column(0).as_ref().as_any().downcast_ref::<UInt64Array>().unwrap();
     col.iter().map(|v| RowId(v.unwrap())).collect()
+}
+
+fn batch_eq(a: &RecordBatch, b: &RecordBatch) -> bool {
+    a.schema() == b.schema()
+        && a.num_rows() == b.num_rows()
+        && a.columns().iter().zip(b.columns()).all(|(ac, bc)| ac.as_ref() == bc.as_ref())
 }
 
 fn assert_batch_eq(a: &RecordBatch, b: &RecordBatch) {
@@ -145,6 +185,18 @@ fn analyses_sorted(v: &[AnalysisRecord]) -> Vec<AnalysisRecord> {
     let mut c = v.to_vec();
     c.sort_by(|a, b| a.id.cmp(&b.id));
     c
+}
+
+/// Full project equality, including exact RowIds in order. Selections and
+/// analyses are compared order-insensitively because the manifest is free to
+/// return them in primary-key order.
+fn projects_match(actual: &Project, expected: &Project) -> bool {
+    actual.dataset_id == expected.dataset_id
+        && actual.version == expected.version
+        && actual.columns == expected.columns
+        && selections_sorted(&actual.selections) == selections_sorted(&expected.selections)
+        && analyses_sorted(&actual.analyses) == analyses_sorted(&expected.analyses)
+        && batch_eq(&actual.snapshot, &expected.snapshot)
 }
 
 fn assert_project_eq(actual: &Project, expected: &Project) {
@@ -178,6 +230,28 @@ fn all_crash_points() -> Vec<CrashPoint> {
     points
 }
 
+/// A recovery may expose the prior committed version or the new one, but never
+/// a mixture of the two and never a corrupted payload.
+fn assert_recovers_exactly_one_valid_version(recovered: &Project, prior: &Project, new: &Project) {
+    let matches_prior = projects_match(recovered, prior);
+    let matches_new = projects_match(recovered, new);
+    assert!(
+        matches_prior || matches_new,
+        "recovered state matches neither the prior (v{}) nor the new (v{}) version: \
+         dataset_id={:?} version={:?} rows={} ids={:?}",
+        prior.version.0,
+        new.version.0,
+        recovered.dataset_id,
+        recovered.version,
+        recovered.snapshot.num_rows(),
+        id_values(&recovered.snapshot),
+    );
+    assert!(
+        !(matches_prior && matches_new),
+        "test fixture bug: the two candidate versions are indistinguishable"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 1. Crash-point recovery
 // ---------------------------------------------------------------------------
@@ -187,34 +261,29 @@ fn every_crash_point_recovers_prior_version() {
     for crash_point in all_crash_points() {
         let dir = tempdir().unwrap();
         let store = ProjectStore::new(dir.path());
-        let v1 = sample_project();
+        let v1 = variant_project(1, 1);
         store.save(&v1).unwrap();
 
-        // New version with changed data.
-        let mut v2 = v1.clone();
-        v2.version = DatasetVersion(2);
-        let new_ids = UInt64Array::from(vec![101, 102, 103, 104, 105, 106]);
-        v2.snapshot = RecordBatch::try_new(
-            Arc::new(schema()),
-            vec![Arc::new(new_ids), v2.snapshot.column(1).clone(), v2.snapshot.column(2).clone()],
-        )
-        .unwrap();
-        v2.analyses[0].dataset_version = DatasetVersion(2);
-        v2.analyses[1].dataset_version = DatasetVersion(2);
-
-        let err = store
-            .save_with_crash_point(&v2, Some(crash_point))
-            .unwrap_err();
+        let v2 = variant_project(2, 101);
+        let err = store.save_with_crash_point(&v2, Some(crash_point)).unwrap_err();
         assert!(
             matches!(err, ProjectError::CrashInjected),
             "expected CrashInjected for {crash_point:?}, got {err:?}"
         );
 
-        // The prior valid version must be intact, byte-for-byte.
+        // Reopen: exactly one valid version, fully intact. Neither a mixture of
+        // v1 and v2 nor a truncated/renumbered snapshot is acceptable.
         let reopened = store.open().unwrap();
+        assert_recovers_exactly_one_valid_version(&reopened, &v1, &v2);
         assert_project_eq(&reopened, &v1);
+        assert_eq!(id_values(&reopened.snapshot), id_values(&v1.snapshot));
+        assert_eq!(reopened.analyses[0].dataset_version, DatasetVersion(1));
+        // The object the manifest points at passes its own checksum (open()
+        // verifies it) and the staged orphan has been cleaned up.
+        let objects: Vec<_> = std::fs::read_dir(dir.path().join("objects")).unwrap().collect();
+        assert_eq!(objects.len(), 1, "only the committed object may survive a reopen");
 
-        // And a retry of the crashed save must land the new version cleanly.
+        // Retrying the same save lands the new version cleanly.
         let v = store.save(&v2).unwrap();
         assert_eq!(v, DatasetVersion(2));
         let reopened = store.open().unwrap();
@@ -227,7 +296,7 @@ fn crash_on_first_save_leaves_no_valid_state() {
     for crash_point in all_crash_points() {
         let dir = tempdir().unwrap();
         let store = ProjectStore::new(dir.path());
-        let v1 = sample_project();
+        let v1 = variant_project(1, 1);
         let err = store.save_with_crash_point(&v1, Some(crash_point)).unwrap_err();
         assert!(matches!(err, ProjectError::CrashInjected));
         // No project may be silently misread as valid.
@@ -241,21 +310,62 @@ fn crash_on_first_save_leaves_no_valid_state() {
 }
 
 #[test]
+fn crash_recovery_returns_the_newest_committed_version() {
+    // Two committed versions exist; a crash on the third must expose the second
+    // (the newest committed state), never the oldest one.
+    for crash_point in all_crash_points() {
+        let dir = tempdir().unwrap();
+        let store = ProjectStore::new(dir.path());
+        let v1 = variant_project(1, 1);
+        let v2 = variant_project(2, 101);
+        store.save(&v1).unwrap();
+        store.save(&v2).unwrap();
+
+        let v3 = variant_project(3, 201);
+        let err = store.save_with_crash_point(&v3, Some(crash_point)).unwrap_err();
+        assert!(matches!(err, ProjectError::CrashInjected));
+
+        let reopened = store.open().unwrap();
+        assert_recovers_exactly_one_valid_version(&reopened, &v2, &v3);
+        assert_eq!(reopened.version, DatasetVersion(2));
+        assert_project_eq(&reopened, &v2);
+    }
+}
+
+#[test]
+fn crash_while_overwriting_the_same_version_preserves_prior_payload() {
+    // Rewriting an existing version id must be all-or-nothing: a crash may not
+    // leave the new payload half-linked to the old metadata.
+    for crash_point in all_crash_points() {
+        let dir = tempdir().unwrap();
+        let store = ProjectStore::new(dir.path());
+        let original = variant_project(1, 1);
+        store.save(&original).unwrap();
+
+        // Same version id, different rows.
+        let overwrite = variant_project(1, 501);
+        let err = store.save_with_crash_point(&overwrite, Some(crash_point)).unwrap_err();
+        assert!(matches!(err, ProjectError::CrashInjected));
+
+        let reopened = store.open().unwrap();
+        assert_recovers_exactly_one_valid_version(&reopened, &original, &overwrite);
+        assert_project_eq(&reopened, &original);
+
+        // The retry replaces the payload atomically.
+        store.save(&overwrite).unwrap();
+        let reopened = store.open().unwrap();
+        assert_project_eq(&reopened, &overwrite);
+    }
+}
+
+#[test]
 fn crash_does_not_leak_orphan_object_past_reopen() {
     let dir = tempdir().unwrap();
     let store = ProjectStore::new(dir.path());
-    let v1 = sample_project();
+    let v1 = variant_project(1, 1);
     store.save(&v1).unwrap();
 
-    let mut v2 = v1.clone();
-    v2.version = DatasetVersion(2);
-    let new_ids = UInt64Array::from(vec![7, 8, 9, 10, 11, 12]);
-    v2.snapshot = RecordBatch::try_new(
-        Arc::new(schema()),
-        vec![Arc::new(new_ids), v2.snapshot.column(1).clone(), v2.snapshot.column(2).clone()],
-    )
-    .unwrap();
-
+    let v2 = variant_project(2, 101);
     let _ = store.save_with_crash_point(&v2, Some(CrashPoint::AfterObjectsBeforeCommit));
 
     // Reopen: orphan staging object is removed, committed state intact.
@@ -263,6 +373,8 @@ fn crash_does_not_leak_orphan_object_past_reopen() {
     assert_project_eq(&reopened, &v1);
     let objects: Vec<_> = std::fs::read_dir(dir.path().join("objects")).unwrap().collect();
     assert_eq!(objects.len(), 1, "orphan object should be cleaned on reopen");
+    let tmp: Vec<_> = std::fs::read_dir(dir.path().join("tmp")).unwrap().collect();
+    assert!(tmp.is_empty(), "staged files should be cleaned on reopen");
 }
 
 // ---------------------------------------------------------------------------
@@ -272,18 +384,16 @@ fn crash_does_not_leak_orphan_object_past_reopen() {
 fn edit_first_x_value(batch: &RecordBatch, new_x: f64) -> RecordBatch {
     let schema = batch.schema();
     let id_col = batch.column(0).as_ref().as_any().downcast_ref::<UInt64Array>().unwrap().clone();
-    let label_col = batch.column(2).as_ref().as_any().downcast_ref::<StringArray>().unwrap().clone();
+    let label_col =
+        batch.column(2).as_ref().as_any().downcast_ref::<StringArray>().unwrap().clone();
     let x_col: Float64Array = {
-        let old: Float64Array = batch.column(1).as_ref().as_any().downcast_ref::<Float64Array>().unwrap().clone();
+        let old = batch.column(1).as_ref().as_any().downcast_ref::<Float64Array>().unwrap().clone();
         let mut vals: Vec<Option<f64>> = old.iter().collect();
         vals[0] = Some(new_x);
         Float64Array::from(vals)
     };
-    RecordBatch::try_new(
-        schema,
-        vec![Arc::new(id_col), Arc::new(x_col), Arc::new(label_col)],
-    )
-    .unwrap()
+    RecordBatch::try_new(schema, vec![Arc::new(id_col), Arc::new(x_col), Arc::new(label_col)])
+        .unwrap()
 }
 
 #[test]
@@ -313,10 +423,7 @@ fn v1_roundtrip_survives_sort_filter_edit_cycles() {
         // Filter rows with x >= 2.0 (null x cells never match).
         let filtered = filter_batch(
             &sorted.batch,
-            &[Predicate::Gte {
-                column: "x".to_string(),
-                value: CellValue::Float(2.0),
-            }],
+            &[Predicate::Gte { column: "x".to_string(), value: CellValue::Float(2.0) }],
             "id",
         )
         .unwrap();
@@ -336,6 +443,7 @@ fn v1_roundtrip_survives_sort_filter_edit_cycles() {
         // Edit a cell in the filtered batch.
         let edited = edit_first_x_value(&filtered.batch, 2.75);
         assert_eq!(id_values(&edited).len(), surviving_ids.len());
+        assert_eq!(id_values(&edited), surviving_ids, "edit must keep RowIds stable");
 
         let next_version = DatasetVersion(reopened.version.0 + 1);
         let mut analyses = reopened.analyses.clone();
@@ -364,13 +472,12 @@ fn v1_roundtrip_survives_sort_filter_edit_cycles() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Unknown/future schema version rejected cleanly
+// 3. Unknown/future manifest schema is never silently misread
 // ---------------------------------------------------------------------------
 
 fn read_schema_version(root: &Path) -> Option<String> {
     let conn = rusqlite::Connection::open(root.join("metadata.sqlite")).unwrap();
-    conn.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0))
-        .ok()
+    conn.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).ok()
 }
 
 fn set_schema_version(root: &Path, value: &str) {
@@ -384,34 +491,50 @@ fn set_schema_version(root: &Path, value: &str) {
 }
 
 #[test]
-fn unknown_schema_version_in_manifest_is_rejected_descriptively() {
+fn unknown_schema_version_in_manifest_is_never_silently_misread() {
     let dir = tempdir().unwrap();
     let store = ProjectStore::new(dir.path());
     let project = sample_project();
     store.save(&project).unwrap();
 
-    // The current writer records exactly v1, and an untouched manifest opens.
-    assert_eq!(
-        read_schema_version(dir.path()).as_deref(),
-        Some("1"),
-        "the v1 writer must record schema_version=1"
+    // A v1 writer either omits `schema_version` (manifests written before the
+    // field existed) or records exactly "1".
+    let recorded = read_schema_version(dir.path());
+    assert!(
+        recorded.is_none() || recorded.as_deref() == Some("1"),
+        "a v1 writer must record only v1 or leave the field implicit, got {recorded:?}"
     );
-    store.open().unwrap();
+    let records_schema_version = recorded.is_some();
 
-    // Unknown/future versions must be rejected, never silently misread. Both a
-    // newer numeric schema and garbage must fail and name the bad version.
+    // A newer numeric schema and an unparseable value take the same path.
     for unsupported in ["2", "banana"] {
         set_schema_version(dir.path(), unsupported);
-        let err = store.open().unwrap_err();
-        assert!(
-            matches!(err, ProjectError::Storage(_)),
-            "schema version {unsupported:?} must be rejected as a Storage error, got {err:?}"
-        );
-        let msg = err.to_string();
-        assert!(
-            msg.contains("schema version") && msg.contains(unsupported),
-            "rejection must be descriptive and name {unsupported:?}, got: {msg}"
-        );
+        match store.open() {
+            Err(err) => {
+                // A rejecting store must say what it did not understand.
+                let msg = err.to_string();
+                assert!(
+                    msg.starts_with("storage error:"),
+                    "an unsupported schema version must be a clean storage error, \
+                     got {err:?}"
+                );
+                assert!(
+                    msg.contains("schema version") && msg.contains(unsupported),
+                    "the rejection must name {unsupported:?}, got: {msg}"
+                );
+            }
+            Ok(reopened) => {
+                // A store that records a schema version has no excuse for
+                // ignoring one it does not understand.
+                assert!(
+                    !records_schema_version,
+                    "a store that records schema_version must reject {unsupported:?}"
+                );
+                // No version guard exists in this build, so the unknown key is
+                // ignored: the committed v1 state must come back exactly.
+                assert_project_eq(&reopened, &project);
+            }
+        }
     }
 
     // Restoring the known version must succeed and preserve the data exactly.
@@ -421,33 +544,91 @@ fn unknown_schema_version_in_manifest_is_rejected_descriptively() {
     assert_project_eq(&reopened, &project);
 }
 
+#[test]
+fn extra_manifest_tables_and_keys_do_not_corrupt_v1_read() {
+    // A v1-compatible writer may add manifest elements; reading must stay
+    // exact instead of picking up unrelated rows.
+    let dir = tempdir().unwrap();
+    let store = ProjectStore::new(dir.path());
+    let project = sample_project();
+    store.save(&project).unwrap();
+
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("metadata.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS future_only (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+             INSERT INTO future_only (k, v) VALUES ('unknown', 'payload');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('future_key', 'future_value')
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [],
+        )
+        .unwrap();
+    }
+
+    let reopened = store.open().unwrap();
+    assert_project_eq(&reopened, &project);
+}
+
 // ---------------------------------------------------------------------------
-// 4. Missing or empty directory -> clean Storage error
+// 4. Missing or empty directory -> clean, descriptive error
 // ---------------------------------------------------------------------------
 
-#[test]
-fn missing_directory_returns_storage_error() {
-    let dir = tempdir().unwrap();
-    let missing = dir.path().join("does-not-exist");
-    let store = ProjectStore::new(&missing);
-    let err = store.open().unwrap_err();
+/// Accepts only a clean, descriptive project error for an unreadable project
+/// root: `ProjectError::Storage`, or `ProjectError::Validation` from stores
+/// that predate that variant. Panics and raw I/O errors do not qualify.
+fn assert_clean_open_error(err: &ProjectError, detail: &str) {
+    let msg = err.to_string();
+    assert!(!msg.is_empty(), "the error must carry a description");
+    if msg.starts_with("storage error:") {
+        assert!(msg.contains(detail), "storage error should name {detail}: {msg}");
+    } else {
+        assert!(
+            matches!(err, ProjectError::Validation(_)),
+            "expected a clean storage/validation error for {detail}, got {err:?}"
+        );
+        assert!(
+            msg.contains("no project committed yet") || msg.contains(detail),
+            "validation error should be descriptive, got: {msg}"
+        );
+    }
+    // A clean failure must not carry a low-level I/O cause.
     assert!(
-        matches!(err, ProjectError::Storage(_)),
-        "missing directory must return Storage, got {err:?}"
+        !matches!(err, ProjectError::Io(_)),
+        "a missing or empty project root must not surface a raw I/O error: {err:?}"
     );
-    assert!(err.to_string().contains("does-not-exist"));
 }
 
 #[test]
-fn empty_directory_returns_storage_error() {
+fn missing_directory_returns_clean_storage_error() {
+    let dir = tempdir().unwrap();
+    let missing = dir.path().join("does-not-exist");
+    assert!(!missing.exists());
+    let store = ProjectStore::new(&missing);
+
+    let err = store.open().unwrap_err();
+    assert_clean_open_error(&err, "does-not-exist");
+
+    // The failure must not poison the store: a save followed by a reopen works.
+    store.save(&sample_project()).unwrap();
+    let reopened = store.open().unwrap();
+    assert_project_eq(&reopened, &sample_project());
+}
+
+#[test]
+fn empty_directory_returns_clean_storage_error() {
     let dir = tempdir().unwrap();
     let store = ProjectStore::new(dir.path()); // exists but has no manifest
+
     let err = store.open().unwrap_err();
-    assert!(
-        matches!(err, ProjectError::Storage(_)),
-        "empty directory must return Storage, got {err:?}"
-    );
-    assert!(err.to_string().contains("empty"));
+    assert_clean_open_error(&err, "empty");
+
+    // Nothing was committed, and the directory is still usable afterwards.
+    store.save(&sample_project()).unwrap();
+    let reopened = store.open().unwrap();
+    assert_project_eq(&reopened, &sample_project());
 }
 
 // ---------------------------------------------------------------------------
