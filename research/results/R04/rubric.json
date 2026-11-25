@@ -242,12 +242,12 @@
     "egui_plot_version": "0.31",
     "raw_results": "research/results/R04/egui_headless_results.json",
     "headless_cpu_metrics_ms": {
-      "min": 26.07,
-      "mean": 29.3,
-      "p50": 28.25,
-      "p95": 36.36,
-      "p99": 49.12,
-      "max": 49.12,
+      "min": 26.41,
+      "mean": 28.35,
+      "p50": 27.57,
+      "p95": 31.48,
+      "p99": 45.02,
+      "max": 45.02,
       "frames": 100,
       "warmup": 10,
       "screen_size": [

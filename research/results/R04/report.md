@@ -41,21 +41,21 @@ Coverage implemented in the prototype:
 - Linked scatter + histogram (egui_plot) sharing an explicit row-ID selection set; plots render the selected rows without implicitly excluding anything (unselected points stay visible).
 - Keyboard navigation state (arrows/Home/End, Enter to edit, Escape to cancel, Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y) and accessibility labels on the status/model/selection/grid/plots affordances (egui `WidgetInfo::labeled`).
 
-Raw results in `research/results/R04/egui_headless_results.json` (100 measured frames after 10 warmup frames; 1280x800, Linux x86_64, `egui 0.31`; **headless CPU / nonrepresentative of GPU wgpu frame pacing**):
+Raw results in `research/results/R04/egui_headless_results.json` (100 measured frames after 10 warmup frames; 1280x800, Linux x86_64, `egui 0.31`; **headless CPU / nonrepresentative of GPU wgpu frame pacing**) — table values are re-read directly from that committed JSON at commit time:
 
 | metric | value (ms) |
 |---|---|
-| min | 26.07 |
-| mean | 29.30 |
-| p50 | 28.25 |
-| p95 | 36.36 |
-| p99 | 49.12 |
-| max | 49.12 |
+| min | 26.41 |
+| mean | 28.35 |
+| p50 | 27.57 |
+| p95 | 31.48 |
+| p99 | 45.02 |
+| max | 45.02 |
 
 The 100k-point scatter is rendered every frame (no decimation); the latency above
 therefore includes that full-set draw cost, which is not sustainable per frame on
-a target machine. `accessibility_labels_present_in_output` verifies the label
-pass runs; it does **not** verify screen-reader behavior (requires a display and assistive tech — still deferred).
+a target machine. `accessibility_labels_present_in_output` verifies that accessibility labels were actually registered during the pass (it enables egui's
+debug widget-info capture and asserts the expected labels exist in the pass output); it does **not** verify screen-reader behavior (requires a display and assistive tech — still deferred).
 
 Tests (`prototypes/r04-desktop-ui/tests/headless_frames.rs`): multi-frame headless passes, bounded virtualization window, edit/undo/redo stale indicator, injected-event keyboard navigation, Ctrl+Z/Ctrl+Shift+Z, explicit-selection linking, and the 100-frame latency run that writes the JSON artifact.
 

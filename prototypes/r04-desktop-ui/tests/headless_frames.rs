@@ -135,11 +135,67 @@ fn linked_scatter_histogram_render_selected_rows_without_exclusion() {
 
 #[test]
 fn accessibility_labels_present_in_output() {
-    // Accessibility labels are recorded by the egui pass; in headless mode we
-    // verify the app runs with the labels configured and doesn't panic.
+    // Verify that accessibility labels were actually registered by the egui
+    // pass: enable egui's debug widget-info capture and collect every
+    // `WidgetInfo` label produced during the frame, then check that the
+    // expected accessibility labels are present (egui stores these only in
+    // debug builds, where widget_info() is meaningful).
     let ctx = egui::Context::default();
+    ctx.style_mut(|style| style.debug.show_interactive_widgets = true);
     let mut app = App::new(500);
-    headless_frame(&ctx, &mut app, screen(), 0.0);
+
+    let mut labels: Vec<String> = Vec::new();
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), screen())),
+        time: Some(0.0),
+        ..Default::default()
+    };
+    let _ = ctx.run(raw, |ctx| {
+        app.ui(ctx);
+        ctx.viewport(|vp| {
+            for (_layer, rects) in vp.this_pass.widgets.layers() {
+                for w in rects {
+                    if let Some(info) = vp.this_pass.widgets.info(w.id)
+                        && let Some(label) = &info.label
+                    {
+                        labels.push(label.clone());
+                    }
+                }
+            }
+        });
+    });
+
+    // The labels our app explicitly asks egui to register.
+    let expected = [
+        "Model status:",
+        "Refit the linear model",
+        "Selected rows:",
+        "Keyboard cursor position",
+        "Undo availability",
+        "Redo availability",
+        "Virtualized data grid",
+        "Linked plots",
+        "Selection model: explicit row-ID set",
+    ];
+    for needle in expected {
+        assert!(
+            labels.iter().any(|l| l.contains(needle)),
+            "expected accessibility label containing {needle:?}; got labels: {labels:?}"
+        );
+    }
+    // The column-header widgets are also accessibility-labeled.
+    assert!(
+        labels.iter().any(|l| l.contains("Column ")),
+        "expected column header label; got labels: {labels:?}"
+    );
+
+    // Labeling headless output is deterministic enough to bound: at least 10
+    // labeled widgets were produced in a single frame.
+    assert!(
+        labels.len() >= 10,
+        "expected >= 10 labeled widgets; got {} ({labels:?})",
+        labels.len()
+    );
 }
 
 #[test]
