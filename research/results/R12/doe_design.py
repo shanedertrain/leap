@@ -3,8 +3,8 @@
 
 Scope (G1 research R12): classical designs only (full/fractional factorial,
 central composite), coded units, seeded randomization, alias structure,
-rank/estimability and relative D-efficiency verification. Not a production
-library; findings feed R11 synthesis.
+rank/estimability, column-orthogonality and relative D-efficiency verification.
+Not a production library; findings feed R11 synthesis.
 
 Conventions (documented, not invented):
   - Coded units: factors in {-1, +1} for factorial; axial/center points may use
@@ -12,6 +12,13 @@ Conventions (documented, not invented):
   - Fractional factorial: defining relation I = product of generator words; a
     run satisfies the relation iff the product of signs over each generator word
     is +1. (Principal fraction.)
+  - Orthogonality: two model columns are orthogonal when their raw inner
+    product is zero. We report the normalised Gram matrix
+    C_ij = (x_i'x_j) / (||x_i|| ||x_j||); a design is called orthogonal for a
+    stated term set when every off-diagonal |C_ij| is below the declared
+    tolerance. This is the cosine of the columns, not a centred Pearson
+    correlation; aliased columns have |C_ij| = 1 and unbalanced columns leak
+    through the intercept column.
   - Relative D-efficiency: [det(X_cand'X_cand) / det(X_ref'X_ref)]^(1/p),
     p = number of model columns. Factorial designs with identical term sets have
     efficiency 1.0 relative to themselves by construction.
@@ -117,9 +124,10 @@ def model_matrix(rows: list[list[float]], k: int, terms: list[str]) -> list[list
         elif len(t) == 1:
             j = ord(t) - ord("A")
             cols.append([r[j] for r in rows])
-        elif len(t) == 2:
-            j, m = ord(t[0]) - ord("A"), ord(t[1]) - ord("A")
-            cols.append([r[j] * r[m] for r in rows])
+        elif t.isalpha() and t.isupper():
+            # Product word: two-factor interaction or higher-order term.
+            js = [ord(c) - ord("A") for c in t]
+            cols.append([math.prod(r[j] for j in js) for r in rows])
         else:
             raise ValueError(f"unsupported term {t!r}")
     n = len(rows)
@@ -158,6 +166,55 @@ def gram_matrix(X: list[list[float]]) -> list[list[float]]:
             G[i][j] = _vec_dot([X[r][i] for r in range(len(X))],
                                [X[r][j] for r in range(len(X))])
     return G
+
+
+def column_norm_gram(X: list[list[float]], tol: float = 1e-12) -> list[list[float]]:
+    """Normalised Gram matrix C_ij = (x_i'x_j) / (||x_i|| ||x_j||).
+
+    Distinct orthogonal model columns have C_ij = 0. Raises ValueError when a
+    column has zero norm, because its cosine with any column is undefined.
+    """
+    if not X or not X[0]:
+        raise ValueError("empty design matrix")
+    gram = gram_matrix(X)
+    p = len(gram)
+    norms = [math.sqrt(max(gram[i][i], 0.0)) for i in range(p)]
+    zero = [i for i, n in enumerate(norms) if n <= tol]
+    if zero:
+        raise ValueError(f"zero-norm model column(s) at index {zero}; orthogonality undefined")
+    return [[gram[i][j] / (norms[i] * norms[j]) for j in range(p)] for i in range(p)]
+
+
+def orthogonality_report(X: list[list[float]], tol: float = 1e-9) -> dict:
+    """Check X'X off-diagonal column-normalised entries against `tol`.
+
+    Returns the verdict, the largest absolute off-diagonal entry, its column
+    pair, the tolerance and the number of model columns. A full factorial with
+    every main effect and interaction term is orthogonal; aliased terms or an
+    unbalanced run set are not.
+    """
+    C = column_norm_gram(X)
+    p = len(C)
+    worst = 0.0
+    worst_pair = None
+    for i in range(p):
+        for j in range(i + 1, p):
+            value = abs(C[i][j])
+            if value > worst:
+                worst = value
+                worst_pair = (i, j)
+    return {
+        "orthogonal": worst <= tol,
+        "max_abs_offdiagonal": worst,
+        "worst_pair": worst_pair,
+        "tolerance": tol,
+        "p": p,
+    }
+
+
+def is_orthogonal(X: list[list[float]], tol: float = 1e-9) -> bool:
+    """True iff every distinct pair of model columns is orthogonal within `tol`."""
+    return orthogonality_report(X, tol)["orthogonal"]
 
 
 def relative_d_efficiency(X_cand: list[list[float]], X_ref: list[list[float]]) -> float:

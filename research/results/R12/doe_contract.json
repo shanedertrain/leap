@@ -22,13 +22,21 @@
   "model_contract": {
     "terms": ["intercept", "main_effects", "two_factor_interactions", "quadratics", "three_factor_interactions"],
     "estimability": "rank of factor-term matrix must be full; deficiency reported, not silently discarded",
-    "design_evaluation": ["rank/estimability", "alias_matrix", "confounding", "degrees_of_freedom", "efficiency_relative_to_reference", "prediction_variance", "leverage", "space_filling", "constraint_feasibility"],
+    "design_evaluation": ["rank/estimability", "alias_matrix", "orthogonality", "confounding", "degrees_of_freedom", "efficiency_relative_to_reference", "prediction_variance", "leverage", "space_filling", "constraint_feasibility"],
     "assumptions": "stated coded model and weighting domain must be recorded with every efficiency/power claim"
   },
   "alias_structure": {
     "fractional_factorial": "defining relation from generators; a term's aliases are its products with all defining words",
     "full_factorial": "no aliases among isolated two-level terms; interactions aliased with defining relation only",
     "resolution": "resolution = shortest word in the defining relation; must be reported with fractional designs"
+  },
+  "orthogonality_check": {
+    "definition": "column-normalised Gram C_ij=(x_i'x_j)/(||x_i||||x_j||); a design is orthogonal for the stated term set iff every off-diagonal |C_ij| <= tolerance",
+    "tolerance": 1e-09,
+    "scope": "stated coded term set; cosine of model columns, not a centred Pearson correlation",
+    "interpretation": "|C_ij| near 1 indicates aliasing; non-zero intercept column entries reveal unbalanced runs; quadratic columns are not orthogonal to the intercept on a two-level factorial",
+    "implementation": "research/results/R12/doe_design.py::orthogonality_report",
+    "status": "prototype_tested-internal-consistency"
   },
   "profiler_contract": {
     "inputs": ["feasible_region", "explicit_desirability_weights", "response_model", "uncertainty_estimates"],

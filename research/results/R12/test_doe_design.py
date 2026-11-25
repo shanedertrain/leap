@@ -66,6 +66,42 @@ class TestCCD(unittest.TestCase):
         self.assertTrue(doe.is_estimable(X))
 
 
+class TestOrthogonality(unittest.TestCase):
+    def test_full_factorial_main_and_interactions_orthogonal(self):
+        rows = doe.full_factorial(3)
+        terms = ["I", "A", "B", "C", "AB", "AC", "BC", "ABC"]
+        X = doe.model_matrix(rows, 3, terms)
+        rep = doe.orthogonality_report(X)
+        self.assertTrue(rep["orthogonal"], rep)
+        self.assertLessEqual(rep["max_abs_offdiagonal"], 1e-12)
+
+    def test_ccd_main_effects_orthogonal(self):
+        rows, _ = doe.ccd(3, center_points=6)
+        X = doe.model_matrix(rows, 3, ["I", "A", "B", "C"])
+        self.assertTrue(doe.is_orthogonal(X))
+
+    def test_fractional_aliased_terms_not_orthogonal(self):
+        # Under I=ABC the principal fraction has A = BC, so those columns match.
+        rows = doe.fractional_factorial(3, ["ABC"])
+        X = doe.model_matrix(rows, 3, ["I", "A", "BC"])
+        rep = doe.orthogonality_report(X)
+        self.assertFalse(rep["orthogonal"])
+        self.assertAlmostEqual(rep["max_abs_offdiagonal"], 1.0, places=9)
+
+    def test_unbalanced_runs_break_intercept_orthogonality(self):
+        rows = doe.full_factorial(2)
+        rows.append([1.0, 1.0])  # extra corner unbalances intercept vs A/B
+        X = doe.model_matrix(rows, 2, ["I", "A", "B"])
+        self.assertFalse(doe.is_orthogonal(X))
+
+    def test_zero_norm_column_is_reported(self):
+        rows = doe.full_factorial(2)
+        X = doe.model_matrix(rows, 2, ["I", "A"])
+        X = [[0.0] + row for row in X]  # prepend an all-zero model column
+        with self.assertRaises(ValueError):
+            doe.orthogonality_report(X)
+
+
 class TestEfficiency(unittest.TestCase):
     def test_design_is_100pct_relative_to_itself(self):
         rows = doe.full_factorial(3)
