@@ -29,8 +29,6 @@
 use leap_core::LeapError;
 use statrs::distribution::{ChiSquared, ContinuousCDF, Empirical, LogNormal, Normal, Weibull};
 
-const Z_975: f64 = 1.959_963_984_540_054; // Phi^{-1}(0.975)
-
 /// Specification limits. One or both must be present.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpecLimits {
@@ -177,7 +175,7 @@ fn within_sigma(
     Ok((sigma, k, n, k as f64))
 }
 
-/// Outcome of a normal-theory capability calculation.
+/// Outcome of within-subgroup (Cp-family) normal-theory capability calculation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NormalCapability {
     /// Grand mean of all observations.
@@ -194,10 +192,33 @@ pub struct NormalCapability {
     pub cpk: Option<f64>,
     /// Taguchi Cpm (requires both specs and a target).
     pub cpm: Option<f64>,
-    /// Exact chi-square CI for Cp (95%), if Cp is defined.
+    /// Exact chi-square CI for Cp (95%), if Cp is defined; `df = k*(n-1)`.
     pub cp_exact_ci: Option<(f64, f64)>,
     /// Bissell-style approximate CI for Cpk (95%), if Cpk is defined.
     pub cpk_approx_ci: Option<(f64, f64)>,
+}
+
+/// Outcome of overall (overall-sigma / Pp-family) normal-theory capability calculation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverallCapability {
+    /// Grand mean of all observations.
+    pub mean: f64,
+    /// Estimated overall (sample) sigma used for the index.
+    pub sigma: f64,
+    /// Two-sided index Pp = (USL - LSL)/(6*sigma).
+    pub pp: Option<f64>,
+    /// Upper index Ppu = (USL - mean)/(3*sigma).
+    pub ppu: Option<f64>,
+    /// Lower index Ppl = (mean - LSL)/(3*sigma).
+    pub ppl: Option<f64>,
+    /// Ppk = min(available indices).
+    pub ppk: Option<f64>,
+    /// Taguchi Ppm (requires both specs and a target).
+    pub ppm: Option<f64>,
+    /// Exact chi-square CI for Pp (95%), if Pp is defined; `df = n - 1`.
+    pub pp_exact_ci: Option<(f64, f64)>,
+    /// Bissell-style approximate CI for Ppk (95%), if Ppk is defined.
+    pub ppk_approx_ci: Option<(f64, f64)>,
 }
 
 fn indices(mean: f64, sigma: f64, spec: &SpecLimits, target: Option<f64>) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
@@ -246,28 +267,40 @@ fn bissell_approx_ci(
     df: f64,
     alpha: f64,
 ) -> Option<(f64, f64)> {
-    let z = if alpha == 0.05 { Z_975 } else { Z_975 };
     if spec_dist <= 0.0 || index <= 0.0 || df < 1.0 {
         return None;
     }
+    let z = Normal::new(0.0, 1.0)
+        .unwrap()
+        .inverse_cdf(1.0 - alpha / 2.0);
     let var_ln = (sigma * sigma / n_eff) / (spec_dist * spec_dist)
         + (sigma * sigma / (2.0 * df)) / (sigma * sigma);
     let half = z * var_ln.sqrt();
     Some((index * (-half).exp(), index * half.exp()))
 }
 
-fn capability_common(
+struct CapabilityCore {
+    two_sided: Option<f64>,
+    upper: Option<f64>,
+    lower: Option<f64>,
+    min_index: Option<f64>,
+    cpm: Option<f64>,
+    exact_ci: Option<(f64, f64)>,
+    approx_ci: Option<(f64, f64)>,
+}
+
+fn capability_core(
     mean: f64,
     sigma: f64,
     spec: &SpecLimits,
     target: Option<f64>,
     df: f64,
     n_eff: f64,
-) -> NormalCapability {
-    let (cp, cpu, cpl, cpk, cpm) = indices(mean, sigma, spec, target);
+) -> CapabilityCore {
+    let (two_sided, upper, lower, min_index, cpm) = indices(mean, sigma, spec, target);
     let alpha = 0.05;
-    let cp_exact_ci = cp.map(|c| chi_square_ci_bounds(c, df, alpha));
-    let cpk_approx_ci = cpk.and_then(|k| {
+    let exact_ci = two_sided.map(|c| chi_square_ci_bounds(c, df, alpha));
+    let approx_ci = min_index.and_then(|k| {
         // spec_dist = distance from mean to the binding spec (the one used by min())
         let dist_usl = spec.usl.map(|u| (u - mean).abs());
         let dist_lsl = spec.lsl.map(|l| (mean - l).abs());
@@ -278,20 +311,66 @@ fn capability_common(
         };
         bissell_approx_ci(k, mean, sigma, d, n_eff, df, alpha)
     });
+    CapabilityCore {
+        two_sided,
+        upper,
+        lower,
+        min_index,
+        cpm,
+        exact_ci,
+        approx_ci,
+    }
+}
+
+fn capability_common(
+    mean: f64,
+    sigma: f64,
+    spec: &SpecLimits,
+    target: Option<f64>,
+    df: f64,
+    n_eff: f64,
+) -> NormalCapability {
+    let core = capability_core(mean, sigma, spec, target, df, n_eff);
     NormalCapability {
         mean,
         sigma,
-        cp,
-        cpu,
-        cpl,
-        cpk,
-        cpm,
-        cp_exact_ci,
-        cpk_approx_ci,
+        cp: core.two_sided,
+        cpu: core.upper,
+        cpl: core.lower,
+        cpk: core.min_index,
+        cpm: core.cpm,
+        cp_exact_ci: core.exact_ci,
+        cpk_approx_ci: core.approx_ci,
+    }
+}
+
+fn overall_common(
+    mean: f64,
+    sigma: f64,
+    spec: &SpecLimits,
+    target: Option<f64>,
+    df: f64,
+    n_eff: f64,
+) -> OverallCapability {
+    let core = capability_core(mean, sigma, spec, target, df, n_eff);
+    OverallCapability {
+        mean,
+        sigma,
+        pp: core.two_sided,
+        ppu: core.upper,
+        ppl: core.lower,
+        ppk: core.min_index,
+        ppm: core.cpm,
+        pp_exact_ci: core.exact_ci,
+        ppk_approx_ci: core.approx_ci,
     }
 }
 
 /// Within-subgroup capability analysis.
+///
+/// Indices are labeled Cp/Cpu/Cpl/Cpk/Cpm; the exact CI for Cp uses
+/// `df = k*(n-1)` (k subgroups of size n) and the Bissell CI for Cpk uses
+/// `n_eff = total observations`.
 ///
 /// Errors: `InvalidInput` for empty/unequal/non-finite subgroups, out-of-range
 /// subgroup size for moving-range method, or zero sigma.
@@ -310,11 +389,14 @@ pub fn within_subgroup_capability(
 }
 
 /// Overall capability analysis using sample sigma from raw data.
+///
+/// Indices are labeled Pp/Ppu/Ppl/Ppk/Ppm; the exact CI for Pp uses
+/// `df = n - 1` and the Bissell CI for Ppk uses `n_eff = n`.
 pub fn overall_capability(
     data: &[f64],
     spec: &SpecLimits,
     target: Option<f64>,
-) -> Result<NormalCapability, LeapError> {
+) -> Result<OverallCapability, LeapError> {
     if data.is_empty() {
         return Err(LeapError::InvalidInput("at least one data point required".into()));
     }
@@ -329,7 +411,7 @@ pub fn overall_capability(
     let (mean, sd) = mean_sd(data);
     let df = (data.len() - 1) as f64;
     let n_eff = data.len() as f64;
-    Ok(capability_common(mean, sd, spec, target, df, n_eff))
+    Ok(overall_common(mean, sd, spec, target, df, n_eff))
 }
 
 /// Expected and observed PPM outside specification limits.
@@ -482,6 +564,19 @@ fn fit_lognormal(data: &[f64]) -> Result<(f64, f64), LeapError> {
     Ok((mu, var.sqrt()))
 }
 
+/// Pure ISO-22514 index terms from fixed quantiles.
+fn iso_terms(spec: &SpecLimits, q00135: f64, q50: f64, q99865: f64) -> (Option<f64>, Option<f64>, Option<f64>) {
+    let upu = spec.usl.map(|u| (u - q50) / (q99865 - q50));
+    let ppl = spec.lsl.map(|l| (q50 - l) / (q50 - q00135));
+    let ppk = match (upu, ppl) {
+        (Some(u), Some(l)) => Some(u.min(l)),
+        (Some(u), None) => Some(u),
+        (None, Some(l)) => Some(l),
+        (None, None) => None,
+    };
+    (upu, ppl, ppk)
+}
+
 /// Non-normal (ISO 22514) percentile capability.
 ///
 /// `data` must be strictly positive for Weibull/Lognormal fits;
@@ -533,14 +628,7 @@ pub fn non_normal_capability(
         }
     };
     let (q00135, q50, q99865) = (quantiles[0], quantiles[1], quantiles[2]);
-    let upu = spec.usl.map(|u| (u - q50) / (q99865 - q50));
-    let ppl = spec.lsl.map(|l| (q50 - l) / (q50 - q00135));
-    let ppk = match (upu, ppl) {
-        (Some(u), Some(l)) => Some(u.min(l)),
-        (Some(u), None) => Some(u),
-        (None, Some(l)) => Some(l),
-        (None, None) => None,
-    };
+    let (upu, ppl, ppk) = iso_terms(spec, q00135, q50, q99865);
     Ok(NonNormalCapability { q00135, q50, q99865, ppk, upu, ppl })
 }
 
@@ -586,11 +674,119 @@ mod tests {
         let (mean, sd) = mean_sd(&data);
         assert!((nc.mean - mean).abs() < 1e-12);
         assert!((nc.sigma - sd).abs() < 1e-12);
-        assert!(nc.cp.is_some());
-        assert!(nc.cp_exact_ci.is_some());
-        let ci = nc.cp_exact_ci.unwrap();
-        assert!(ci.0 < nc.cp.unwrap() && nc.cp.unwrap() < ci.1);
+        assert!(nc.pp.is_some());
+        assert!(nc.pp_exact_ci.is_some());
+        let ci = nc.pp_exact_ci.unwrap();
+        assert!(ci.0 < nc.pp.unwrap() && nc.pp.unwrap() < ci.1);
     }
+
+    #[test]
+    fn overall_pp_exact_values() {
+        // data [1,2,3]: mean=2, sample sd=1, df=2, spec LSL=0 USL=8
+        let data = vec![1.0, 2.0, 3.0];
+        let spec = SpecLimits::new(Some(0.0), Some(8.0)).unwrap();
+        let nc = overall_capability(&data, &spec, None).unwrap();
+        assert!((nc.mean - 2.0).abs() < 1e-12);
+        assert!((nc.sigma - 1.0).abs() < 1e-12);
+        assert!((nc.pp.unwrap() - 8.0 / 6.0).abs() < 1e-12);
+        assert!((nc.ppu.unwrap() - 2.0).abs() < 1e-12);
+        assert!((nc.ppl.unwrap() - 2.0 / 3.0).abs() < 1e-12);
+        assert!((nc.ppk.unwrap() - 2.0 / 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn overall_pp_exact_ci_uses_df_n_minus_1() {
+        // data [1,2,3]: df = 2; known chi-square quantiles (df=2):
+        // chi2(0.025) = 0.050635615968579795, chi2(0.975) = 7.3777589082278725 (analytic: -2*ln(1-p) for df=2)
+        let data = vec![1.0, 2.0, 3.0];
+        let spec = SpecLimits::new(Some(0.0), Some(8.0)).unwrap();
+        let nc = overall_capability(&data, &spec, None).unwrap();
+        let pp = nc.pp.unwrap();
+        let lower = pp * (0.050635615968579795_f64 / 2.0).sqrt();
+        let upper = pp * (7.377758908227873_f64 / 2.0).sqrt();
+        let (lo, hi) = nc.pp_exact_ci.unwrap();
+        assert!((lo - lower).abs() < 1e-10);
+        assert!((hi - upper).abs() < 1e-10);
+    }
+
+    #[test]
+    fn cp_exact_ci_uses_df_k_times_n_minus_1() {
+        // Two subgroups of size 4: df = 2*3 = 6
+        let subgroups = vec![vec![10.0, 11.0, 12.0, 13.0], vec![10.5, 11.5, 12.5, 13.5]];
+        let spec = SpecLimits::new(Some(0.0), Some(20.0)).unwrap();
+        let nc = within_subgroup_capability(&subgroups, SigmaMethod::StdDev, &spec, None).unwrap();
+        let cp = nc.cp.unwrap();
+        // compute bounds directly via statrs
+        let chi = ChiSquared::new(6.0).unwrap();
+        let lower = cp * (chi.inverse_cdf(0.025) / 6.0).sqrt();
+        let upper = cp * (chi.inverse_cdf(0.975) / 6.0).sqrt();
+        let (lo, hi) = nc.cp_exact_ci.unwrap();
+        assert!((lo - lower).abs() < 1e-12);
+        assert!((hi - upper).abs() < 1e-12);
+    }
+
+    #[test]
+    fn bissell_approx_ci_exact_bounds() {
+        // mean=100, sigma=2, spec_dist=5 (mean 5 below USL=105), n_eff=10, df=9, alpha=0.05
+        let (lower, upper) = bissell_approx_ci(1.5, 100.0, 2.0, 5.0, 10.0, 9.0, 0.05).unwrap();
+        let z = 1.959_963_984_540_054_f64;
+        let var_ln: f64 = (4.0 / 10.0) / 25.0 + 1.0 / 18.0;
+        let half = z * var_ln.sqrt();
+        assert!((lower - 1.5 * (-half).exp()).abs() < 1e-12);
+        assert!((upper - 1.5 * half.exp()).abs() < 1e-12);
+        // non-0.05 alpha is honoured (uses inverse normal CDF at 1 - alpha/2)
+        let (l2, u2) = bissell_approx_ci(1.5, 100.0, 2.0, 5.0, 10.0, 9.0, 0.10).unwrap();
+        let z2 = 1.644_853_626_951_472_2_f64; // Phi^{-1}(0.95)
+        let half2 = z2 * var_ln.sqrt();
+        assert!((l2 - 1.5 * (-half2).exp()).abs() < 1e-12);
+        assert!((u2 - 1.5 * half2.exp()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn ppm_exact_expected_normal_values() {
+        // mean=100, sigma=2, LSL=92, USL=108 -> z=-4 both sides
+        let data = vec![100.0; 3];
+        let spec = SpecLimits::new(Some(92.0), Some(108.0)).unwrap();
+        let p = ppm(&data, 100.0, 2.0, &spec).unwrap();
+        // Phi(-4) = 0.000031671...
+        let expected = 0.000031671_f64 * 1_000_000.0;
+        assert!((p.expected_below.unwrap() - expected).abs() < 0.01);
+        assert!((p.expected_above.unwrap() - expected).abs() < 0.01);
+        assert!((p.expected_total.unwrap() - 2.0 * expected).abs() < 0.05);
+    }
+
+    #[test]
+    fn iso_terms_fixed_quantiles_exact() {
+        let spec = SpecLimits::new(Some(95.0), Some(105.0)).unwrap();
+        let (upu, ppl, ppk) = iso_terms(&spec, 90.0, 100.0, 110.0);
+        assert!((upu.unwrap() - 0.5).abs() < 1e-12);
+        assert!((ppl.unwrap() - 0.5).abs() < 1e-12);
+        assert!((ppk.unwrap() - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn iso_terms_one_sided_exact() {
+        let spec = SpecLimits::new(None, Some(105.0)).unwrap();
+        let (upu, ppl, ppk) = iso_terms(&spec, 90.0, 100.0, 110.0);
+        assert!((upu.unwrap() - 0.5).abs() < 1e-12);
+        assert!(ppl.is_none());
+        assert!((ppk.unwrap() - 0.5).abs() < 1e-12);
+        let spec2 = SpecLimits::new(Some(95.0), None).unwrap();
+        let (upu2, ppl2, ppk2) = iso_terms(&spec2, 90.0, 100.0, 110.0);
+        assert!(upu2.is_none());
+        assert!((ppl2.unwrap() - 0.5).abs() < 1e-12);
+        assert!((ppk2.unwrap() - 0.5).abs() < 1e-12);
+    }
+
+#[test]
+fn dbg_chi() {
+    let chi = ChiSquared::new(2.0).unwrap();
+    println!("lo={:.17} hi={:.17}", chi.inverse_cdf(0.025), chi.inverse_cdf(0.975));
+    let data = vec![1.0, 2.0, 3.0];
+    let spec = SpecLimits::new(Some(0.0), Some(8.0)).unwrap();
+    let nc = overall_capability(&data, &spec, None).unwrap();
+    println!("ci={:?} pp={}", nc.pp_exact_ci, nc.pp.unwrap());
+}
 
     #[test]
     fn subgroup_sigma_range() {
