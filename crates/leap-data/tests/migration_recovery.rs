@@ -8,18 +8,15 @@
 //!    modeling types, nullability), selections, saved analyses and exact RowId
 //!    values survive repeated save -> reopen -> sort -> filter -> edit -> save
 //!    cycles.
-//! 3. Unknown/future schema values in the SQLite manifest are never silently
-//!    misread: a store that records a `schema_version` must reject an unknown
-//!    value with a descriptive error, and a store that records no version must
-//!    still return the committed v1 state exactly.
+//! 3. Unknown/future schema values in the SQLite manifest are rejected cleanly
+//!    with a descriptive `Storage` error rather than silently misread; a
+//!    manifest that predates the `schema_version` key still opens as v1.
 //! 4. Reopening a missing or an existing-but-empty directory returns a clean,
-//!    descriptive project error instead of panicking.
+//!    descriptive `Storage` error instead of panicking.
 //!
-//! Error classification note: an unreadable project root is reported as
-//! `ProjectError::Storage` (the intended classification) or, on stores that
-//! predate that variant, as `ProjectError::Validation`. Both are clean,
-//! descriptive errors. The helpers below accept exactly those two shapes and
-//! reject panics, raw I/O surprises and silent success.
+//! Error classification: an unreadable project root and an unsupported schema
+//! version are `ProjectError::Storage`. These tests require that exact shape;
+//! a silent success or a raw I/O error does not satisfy the contract.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -490,6 +487,11 @@ fn set_schema_version(root: &Path, value: &str) {
     .unwrap();
 }
 
+fn delete_schema_version(root: &Path) {
+    let conn = rusqlite::Connection::open(root.join("metadata.sqlite")).unwrap();
+    conn.execute("DELETE FROM meta WHERE key='schema_version'", []).unwrap();
+}
+
 #[test]
 fn unknown_schema_version_in_manifest_is_never_silently_misread() {
     let dir = tempdir().unwrap();
@@ -497,45 +499,46 @@ fn unknown_schema_version_in_manifest_is_never_silently_misread() {
     let project = sample_project();
     store.save(&project).unwrap();
 
-    // A v1 writer either omits `schema_version` (manifests written before the
-    // field existed) or records exactly "1".
-    let recorded = read_schema_version(dir.path());
-    assert!(
-        recorded.is_none() || recorded.as_deref() == Some("1"),
-        "a v1 writer must record only v1 or leave the field implicit, got {recorded:?}"
+    // A v1 writer records exactly "1" so readers can detect future schemas.
+    assert_eq!(
+        read_schema_version(dir.path()).as_deref(),
+        Some("1"),
+        "a v1 writer must record schema_version=1"
     );
-    let records_schema_version = recorded.is_some();
 
-    // A newer numeric schema and an unparseable value take the same path.
-    for unsupported in ["2", "banana"] {
+    // A newer schema, an unparseable value and a non-canonical number are all
+    // unsupported: each must be rejected, never silently read as v1.
+    for unsupported in ["2", "3", "banana", "1.0", "0"] {
         set_schema_version(dir.path(), unsupported);
-        match store.open() {
-            Err(err) => {
-                // A rejecting store must say what it did not understand.
-                let msg = err.to_string();
-                assert!(
-                    msg.starts_with("storage error:"),
-                    "an unsupported schema version must be a clean storage error, \
-                     got {err:?}"
-                );
-                assert!(
-                    msg.contains("schema version") && msg.contains(unsupported),
-                    "the rejection must name {unsupported:?}, got: {msg}"
-                );
-            }
-            Ok(reopened) => {
-                // A store that records a schema version has no excuse for
-                // ignoring one it does not understand.
-                assert!(
-                    !records_schema_version,
-                    "a store that records schema_version must reject {unsupported:?}"
-                );
-                // No version guard exists in this build, so the unknown key is
-                // ignored: the committed v1 state must come back exactly.
-                assert_project_eq(&reopened, &project);
-            }
-        }
+        let err = match store.open() {
+            Ok(reopened) => panic!(
+                "schema_version {unsupported:?} was silently accepted as v{}; \
+                 an unknown/future manifest must be rejected (dataset_id={:?})",
+                reopened.version.0, reopened.dataset_id
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, ProjectError::Storage(_)),
+            "unsupported schema_version {unsupported:?} must be ProjectError::Storage, \
+             got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("storage error:"),
+            "an unsupported schema version must be a clean storage error, got: {msg}"
+        );
+        assert!(
+            msg.contains("schema version") && msg.contains(unsupported),
+            "the rejection must name {unsupported:?}, got: {msg}"
+        );
     }
+
+    // A manifest that predates the version key is still a valid v1 project.
+    delete_schema_version(dir.path());
+    assert_eq!(read_schema_version(dir.path()), None);
+    let reopened = store.open().unwrap();
+    assert_project_eq(&reopened, &project);
 
     // Restoring the known version must succeed and preserve the data exactly.
     set_schema_version(dir.path(), "1");
@@ -576,29 +579,17 @@ fn extra_manifest_tables_and_keys_do_not_corrupt_v1_read() {
 // 4. Missing or empty directory -> clean, descriptive error
 // ---------------------------------------------------------------------------
 
-/// Accepts only a clean, descriptive project error for an unreadable project
-/// root: `ProjectError::Storage`, or `ProjectError::Validation` from stores
-/// that predate that variant. Panics and raw I/O errors do not qualify.
-fn assert_clean_open_error(err: &ProjectError, detail: &str) {
-    let msg = err.to_string();
-    assert!(!msg.is_empty(), "the error must carry a description");
-    if msg.starts_with("storage error:") {
-        assert!(msg.contains(detail), "storage error should name {detail}: {msg}");
-    } else {
-        assert!(
-            matches!(err, ProjectError::Validation(_)),
-            "expected a clean storage/validation error for {detail}, got {err:?}"
-        );
-        assert!(
-            msg.contains("no project committed yet") || msg.contains(detail),
-            "validation error should be descriptive, got: {msg}"
-        );
-    }
-    // A clean failure must not carry a low-level I/O cause.
+/// Requires exactly a clean, descriptive `ProjectError::Storage` for an
+/// unreadable project root. Panics, `Validation`, and raw I/O errors do not
+/// satisfy the contract.
+fn assert_storage_open_error(err: &ProjectError, detail: &str) {
     assert!(
-        !matches!(err, ProjectError::Io(_)),
-        "a missing or empty project root must not surface a raw I/O error: {err:?}"
+        matches!(err, ProjectError::Storage(_)),
+        "a missing or empty project root must be ProjectError::Storage, got {err:?}"
     );
+    let msg = err.to_string();
+    assert!(msg.starts_with("storage error:"), "the error must be a storage error: {msg}");
+    assert!(msg.contains(detail), "storage error should name {detail}: {msg}");
 }
 
 #[test]
@@ -609,7 +600,7 @@ fn missing_directory_returns_clean_storage_error() {
     let store = ProjectStore::new(&missing);
 
     let err = store.open().unwrap_err();
-    assert_clean_open_error(&err, "does-not-exist");
+    assert_storage_open_error(&err, "does-not-exist");
 
     // The failure must not poison the store: a save followed by a reopen works.
     store.save(&sample_project()).unwrap();
@@ -623,7 +614,7 @@ fn empty_directory_returns_clean_storage_error() {
     let store = ProjectStore::new(dir.path()); // exists but has no manifest
 
     let err = store.open().unwrap_err();
-    assert_clean_open_error(&err, "empty");
+    assert_storage_open_error(&err, "metadata.sqlite");
 
     // Nothing was committed, and the directory is still usable afterwards.
     store.save(&sample_project()).unwrap();
