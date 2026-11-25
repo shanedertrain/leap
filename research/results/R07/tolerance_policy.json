@@ -1,11 +1,11 @@
 {
   "policy_id": "R07/tolerance_policy",
-  "version": 1,
+  "version": 2,
   "status": "proposed",
   "scope": "NIST StRD-style OLS & summary-stats fixtures (prototype; not a release baseline)",
   "formula": "abs(actual - expected) <= atol + rtol * abs(expected)",
   "exact_exact": {
-    "note": "Counts, IDs, row scopes must match exactly; never tolerance-checked.",
+    "note": "Counts, IDs, row scopes must match exactly; never tolerance-checked. rank is computed by the harness numerical rank check on the centered predictors plus the intercept; it is not assumed from the requested predictor count.",
     "fields": ["n", "rank", "included/excluded counts", "IDs", "row scope"]
   },
   "tolerances": {
@@ -20,7 +20,7 @@
     "ols.coefficients.extreme_scale_offset": {"atol": 1e-6, "rtol": 1e-9, "note": "offset >= 1e12; normal-equations centering required; NOT valid for uncentered implementations"}
   },
   "edge_cases": {
-    "collinearity": {"behavior": "not_estimable", "error": "NotEstimable", "note": "rank-deficient design must never return a numeric coefficient"},
+    "collinearity": {"behavior": "not_estimable", "error": "NotEstimable", "note": "rank-deficient design must never return a numeric coefficient; the numerical rank pre-check rejects it before the solve"},
     "nan_inf": {"behavior": "invalid_input", "error": "InvalidInput", "note": "any NaN/Inf in x or y rejects the whole request"},
     "constant_columns": {"behavior": "not_estimable", "error": "NotEstimable", "note": "zero-variance predictor rejected before fitting"},
     "empty_dataset": {"behavior": "not_estimable", "error": "NotEstimable"},

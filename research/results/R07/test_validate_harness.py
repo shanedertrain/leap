@@ -84,6 +84,21 @@ class TestOLS(unittest.TestCase):
         self.assertAlmostEqual(res.coefficients[1], 2.0, places=6)
         self.assertAlmostEqual(res.r_squared, 1.0, places=6)
 
+    def test_extreme_scale_naive_uncentered_demo(self):
+        # Raw artifact for report.md/evidence: uncentered normal equations on the
+        # same 1e12-offset data. The demo is not used for harness estimates.
+        coef = vh.uncentered_ols_demo(
+            [[1e12 + 1.0], [1e12 + 2.0], [1e12 + 3.0]],
+            [2.0, 4.0, 6.0],
+        )
+        self.assertGreater(abs(coef[1] - 2.0), 1.0)
+
+    def test_rank_computed_for_full_rank_design(self):
+        x = [[1.0, 0.0], [2.0, 1.0], [3.0, 0.0], [4.0, 1.0]]
+        y = [1.0, 2.0, 3.0, 4.5]
+        res = vh.ols_fit(x, y)
+        self.assertEqual(res.rank, 3)  # intercept + two independent predictors
+
     def test_more_predictors_than_rows(self):
         with self.assertRaises(vh.NotEstimable):
             vh.ols_fit([[1.0, 2.0], [3.0, 4.0]], [1.0, 2.0])

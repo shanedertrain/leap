@@ -16,7 +16,7 @@ and are explicitly DEFERRED (see report.md).
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Sequence
 
 
@@ -79,6 +79,44 @@ def summary_stats(values: Sequence[float]) -> SummaryStats:
     )
 
 
+def _numerical_rank(matrix: Sequence[Sequence[float]], rel_tol: float = 1e-10) -> int:
+    """Prototype numerical rank (Gaussian elimination, partial pivoting).
+
+    Columns are normalized to unit maximum magnitude so the answer is not
+    dominated by column scale. A pivot is treated as zero at or below
+    rel_tol * max(rows, cols). This is a harness heuristic, not a production
+    rank-revealing decomposition; it is used only to reject numerically rank-
+    deficient designs before the normal-equation solve.
+    """
+    rows = len(matrix)
+    if rows == 0 or not matrix[0]:
+        return 0
+    cols = len(matrix[0])
+    a = [list(row) for row in matrix]
+    for col in range(cols):
+        scale = max(abs(a[r][col]) for r in range(rows))
+        if scale == 0.0:
+            continue
+        for r in range(rows):
+            a[r][col] /= scale
+    rank = 0
+    tol = rel_tol * max(rows, cols)
+    for col in range(cols):
+        if rank == rows:
+            break
+        pivot = max(range(rank, rows), key=lambda r: abs(a[r][col]))
+        if abs(a[pivot][col]) <= tol:
+            continue
+        a[rank], a[pivot] = a[pivot], a[rank]
+        for r in range(rank + 1, rows):
+            factor = a[r][col] / a[rank][col]
+            if factor != 0.0:
+                for c in range(col, cols):
+                    a[r][c] -= factor * a[rank][c]
+        rank += 1
+    return rank
+
+
 def _solve_linear(a: list[list[float]], b: list[float]) -> list[float]:
     """Gaussian elimination with partial pivoting. Raises NotEstimable on singular."""
     n = len(a)
@@ -131,11 +169,9 @@ def ols_fit(x: Sequence[Sequence[float]], y: Sequence[float]) -> OLSResult:
         _check_finite_scalars(row, "x")
     if n <= k:
         raise NotEstimable("not enough rows for predictors")
-    # constant/zero-variance predictor columns make normal equations singular
+    # Constant/zero-variance predictor columns make normal equations singular.
     for j in range(k):
         col = [row[j] for row in x]
-        if math.fsum(col) == 0.0 and math.fsum(c * c for c in col) == 0.0:
-            pass  # zero column; singular check below will catch it
         if max(col) == min(col):
             raise NotEstimable(f"constant predictor column {j}")
     # Stable centering: fit on demeaned predictors (documented convention;
@@ -144,6 +180,9 @@ def ols_fit(x: Sequence[Sequence[float]], y: Sequence[float]) -> OLSResult:
     y_mean = math.fsum(y) / n
     xc = [[row[j] - col_means[j] for j in range(k)] for row in x]
     yc = [v - y_mean for v in y]
+    rank_predictors = _numerical_rank(xc)
+    if rank_predictors < k:
+        raise NotEstimable("rank-deficient design matrix")
     xtx = [[0.0] * k for _ in range(k)]
     xty = [0.0] * k
     for i in range(n):
@@ -158,12 +197,43 @@ def ols_fit(x: Sequence[Sequence[float]], y: Sequence[float]) -> OLSResult:
     ss_tot = math.fsum((v - y_mean) ** 2 for v in y)
     ss_res = math.fsum(r * r for r in residuals)
     r_squared = 1.0 - ss_res / ss_tot if ss_tot > 0 else 1.0
-    return OLSResult(coefficients=coef, residuals=residuals, r_squared=r_squared, n=n, rank=k + 1)
+    return OLSResult(
+        coefficients=coef,
+        residuals=residuals,
+        r_squared=r_squared,
+        n=n,
+        rank=rank_predictors + 1,  # intercept plus computed predictor rank
+    )
+
+
+def uncentered_ols_demo(x: Sequence[Sequence[float]], y: Sequence[float]) -> list[float]:
+    """Demonstration only: uncentered normal-equation fit for one predictor.
+
+    Returns ``[intercept, slope]``. This exists so the extreme-scale precision
+    loss recorded in report.md and evidence/extreme_scale_naive.txt has a
+    reproducible raw artifact. It is NOT used for harness estimates; ols_fit
+    always demeans first.
+    """
+    if len(x) != len(y) or len(y) == 0:
+        raise InvalidInput("x and y length mismatch or empty")
+    if any(len(row) != 1 for row in x):
+        raise InvalidInput("expects exactly one predictor column")
+    xv = [row[0] for row in x]
+    _check_finite_scalars(xv, "x")
+    _check_finite_scalars(y, "y")
+    n = len(y)
+    sx = math.fsum(xv)
+    sy = math.fsum(y)
+    sxx = math.fsum(v * v for v in xv)
+    sxy = math.fsum(a * b for a, b in zip(xv, y))
+    return _solve_linear([[float(n), sx], [sx, sxx]], [sy, sxy])
 
 
 # ------------------------- embedded fixtures -------------------------
 # Analytic expectations were hand-derived from closed-form definitions; they are
-# documented analytic values, not NIST StRD certified numbers.
+# documented analytic values, not NIST StRD certified numbers. The Longley
+# fixture is a classic public dataset embedded as a prototype_tested regression
+# check (R-squared only); it is not an independent certified-value comparison.
 
 FIXTURES = [
     {
@@ -197,6 +267,41 @@ FIXTURES = [
         "rtol": 1e-9,
     },
     {
+        # Classic Longley (1967) public dataset (16 observations, 6 predictors;
+        # standard tabulation, response in the 60.323-unit scale). This is a
+        # regression fixture, not an independent NIST certification: public
+        # transcriptions are rounded and the model is ill-conditioned, so only
+        # R-squared is asserted. NIST certified coefficients are deferred.
+        "name": "longley_1967_classic_r2",
+        "provenance": "prototype_tested",
+        "kind": "ols",
+        "x": [
+            [83.0, 234.289, 235.6, 159.0, 107.608, 1947],
+            [88.5, 259.426, 232.5, 145.6, 108.632, 1948],
+            [88.2, 258.054, 368.2, 161.6, 109.773, 1949],
+            [89.5, 284.599, 335.1, 165.0, 110.929, 1950],
+            [96.2, 328.975, 209.9, 309.9, 112.075, 1951],
+            [98.1, 346.999, 193.2, 359.4, 113.270, 1952],
+            [99.0, 365.385, 187.0, 354.7, 115.094, 1953],
+            [100.0, 363.112, 357.8, 335.0, 116.219, 1954],
+            [101.2, 397.469, 290.4, 304.8, 117.388, 1955],
+            [104.6, 419.180, 282.2, 285.7, 118.734, 1956],
+            [108.4, 442.769, 293.6, 279.8, 120.445, 1957],
+            [110.8, 444.546, 468.1, 263.7, 121.950, 1958],
+            [112.6, 482.704, 381.3, 255.2, 123.366, 1959],
+            [114.2, 502.601, 393.1, 251.4, 125.235, 1960],
+            [115.7, 518.173, 480.6, 257.2, 126.512, 1961],
+            [116.9, 554.894, 400.7, 282.7, 128.004, 1962],
+        ],
+        "y": [
+            60.323, 61.122, 60.171, 61.187, 63.221, 63.639, 64.989, 63.761,
+            66.019, 67.857, 68.169, 66.513, 68.655, 69.564, 69.331, 70.551,
+        ],
+        "expected": {"r_squared": 0.9954803975824451},
+        "atol": 1e-12,
+        "rtol": 1e-9,
+    },
+    {
         "name": "summary_stats_1_to_5",
         "provenance": "analytic_documented",
         "kind": "summary",
@@ -224,13 +329,16 @@ def run_fixture(fixture: dict) -> dict:
     if fixture["kind"] == "ols":
         res = ols_fit(fixture["x"], fixture["y"])
         exp = fixture["expected"]
-        for i, (a, e) in enumerate(zip(res.coefficients, exp["coefficients"])):
+        for i, e in enumerate(exp.get("coefficients", [])):
+            a = res.coefficients[i]
             passed = within(a, e, atol, rtol)
             details[f"coefficients[{i}]"] = {"actual": a, "expected": e, "passed": passed}
             ok = ok and passed
-        passed = within(res.r_squared, exp["r_squared"], atol, rtol)
-        details["r_squared"] = {"actual": res.r_squared, "expected": exp["r_squared"], "passed": passed}
-        ok = ok and passed
+        if "r_squared" in exp:
+            e = exp["r_squared"]
+            passed = within(res.r_squared, e, atol, rtol)
+            details["r_squared"] = {"actual": res.r_squared, "expected": e, "passed": passed}
+            ok = ok and passed
     elif fixture["kind"] == "summary":
         res = summary_stats(fixture["values"])
         exp = fixture["expected"]
