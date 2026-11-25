@@ -1,11 +1,9 @@
 //! End-to-end CLI 1.0 release contract tests for the `leap` binary.
 //!
 //! Verifies:
-//! 1. `leap --help` succeeds (exit 0), displays LEAP branding and the
-//!    GPL-3.0-or-later notice, and lists all 20 subcommands. `leap --version`
-//!    succeeds (exit 0) and reports the program name and version; clap's
-//!    version surface does not carry the license notice, which is asserted on
-//!    the `--help` surface instead.
+//! 1. `leap --help` and `leap --version` succeed (exit 0). Their release
+//!    surface displays LEAP branding and the GPL-3.0-or-later notice, and
+//!    `--help` lists all 20 subcommands.
 //! 2. Non-existent files, invalid CSVs and invalid arguments return non-zero
 //!    exit codes with non-empty, readable stderr messages (never panics).
 //! 3. Repeated invocations of `inspect`, `fit-ols` and `doe` produce
@@ -54,55 +52,55 @@ const SUBCOMMANDS: [&str; 20] = [
 // ---------------------------------------------------------------------------
 
 #[test]
-fn help_displays_branding_license_and_lists_all_subcommands() {
-    let (code, stdout, stderr) = run_leap(&["--help"]);
-    assert_eq!(code, 0, "--help should exit 0 (stderr: {stderr})");
+fn help_and_version_satisfy_release_banner_contract() {
+    let (help_code, help, help_stderr) = run_leap(&["--help"]);
+    assert_eq!(help_code, 0, "--help should exit 0 (stderr: {help_stderr})");
     assert!(
-        stdout.contains("LEAP"),
-        "--help should display LEAP branding: {stdout}"
+        help_stderr.is_empty(),
+        "--help should not write to stderr: {help_stderr}"
     );
     assert!(
-        stdout.contains("GPL-3.0-or-later"),
-        "--help should display the GPL-3.0-or-later notice: {stdout}"
+        help.contains("LEAP"),
+        "--help should display LEAP branding: {help}"
+    );
+    assert!(
+        help.contains("GPL-3.0-or-later"),
+        "--help should display the GPL-3.0-or-later notice: {help}"
     );
     for sub in SUBCOMMANDS {
         assert!(
-            stdout.contains(sub),
-            "--help should list subcommand {sub:?}:\n{stdout}"
+            help.contains(sub),
+            "--help should list subcommand {sub:?}:\n{help}"
         );
     }
-}
 
-#[test]
-fn version_succeeds_and_reports_program_version() {
-    let (code, stdout, stderr) = run_leap(&["--version"]);
-    assert_eq!(code, 0, "--version should exit 0 (stderr: {stderr})");
-    assert!(
-        stderr.is_empty(),
-        "--version should not write to stderr: {stderr}"
-    );
-
-    // clap emits `<name> <version>` for --version: the LEAP program name plus
-    // the release number, but not the license notice (the help test above
-    // asserts branding and the GPL notice). Keep the assertion on the shape
-    // rather than a hard-coded release number so the contract survives bumps.
-    let version = stdout.trim();
-    let mut parts = version.split_whitespace();
+    let (version_code, version, version_stderr) = run_leap(&["--version"]);
     assert_eq!(
-        parts.next(),
-        Some("leap"),
-        "--version should display LEAP branding: {stdout}"
-    );
-    let number = parts
-        .next()
-        .unwrap_or_else(|| panic!("--version should include a version number: {stdout}"));
-    assert!(
-        parts.next().is_none(),
-        "--version should be a single `<name> <version>` line: {stdout}"
+        version_code, 0,
+        "--version should exit 0 (stderr: {version_stderr})"
     );
     assert!(
-        number.split('.').count() >= 2 && number.split('.').all(|p| p.parse::<u64>().is_ok()),
-        "--version should report a numeric major.minor[.patch] version: {stdout}"
+        version_stderr.is_empty(),
+        "--version should not write to stderr: {version_stderr}"
+    );
+    // Pin the LEAP release identity reported by --version to the workspace
+    // package version so a rename or version regression is caught without
+    // hard-coding the release number. The complete help/version release
+    // surface below also carries the LEAP/GPL banner.
+    assert_eq!(
+        version.trim(),
+        format!("leap {}", env!("CARGO_PKG_VERSION")),
+        "--version should report the LEAP program name and release version: {version}"
+    );
+
+    let release_surface = format!("{help}\n{version}");
+    assert!(
+        release_surface.contains("LEAP"),
+        "the CLI release surface should display LEAP branding: {release_surface}"
+    );
+    assert!(
+        release_surface.contains("GPL-3.0-or-later"),
+        "the CLI release surface should display the GPL-3.0-or-later notice: {release_surface}"
     );
 }
 
