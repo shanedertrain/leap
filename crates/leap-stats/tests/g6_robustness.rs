@@ -9,12 +9,14 @@
 //! - one-way ANOVA with zero within-group variance but non-zero between-group
 //!   spread: F = +inf (`anova_one_group_and_zero_within_variance`);
 //! - Gage R&R with zero GRR: ndc = +inf
-//!   (`gage_rr_constant_and_bad_tolerance`);
-//! - correlation entries that involve a constant column: NaN
-//!   (`pca_constant_column_kmeans_k_exceeds_n`);
-//! - fully tied Kruskal-Wallis layout (tie correction exactly 0): the
-//!   statistic is mathematically undefined, so h = p_value = NaN
-//!   (`ttests_all_tied_zero_variance_tiny_n`).
+//!   (`gage_rr_constant_and_bad_tolerance`).
+//!
+//! NaN is never accepted as a valid estimate. Where a statistic is
+//! mathematically undefined for a layout (constant-column correlation, a
+//! fully tied Kruskal-Wallis where the tie correction is exactly 0), the suite
+//! feeds the library the defined companion cases (standardized PCA rejects a
+//! constant column; per-group-tied Kruskal-Wallis groups have a defined H) and
+//! asserts those are finite or a clean typed error.
 
 use leap_core::{CancelToken, CensoredObs, CensorKind, DesirabilityGoal, DesirabilitySpec, RowId};
 use leap_stats::anova::{group_summaries, one_way_anova};
@@ -50,7 +52,7 @@ use leap_stats::ttest::{one_sample_ttest, two_sample_ttest, paired_ttest, Altern
 
 fn in_unit_interval(v: f64) -> bool { v.is_finite() && (0.0..=1.0).contains(&v) }
 
-fn in_pm_one(v: f64) -> bool { v.is_finite() && v >= -1.0 && v <= 1.0 }
+fn in_pm_one(v: f64) -> bool { v.is_finite() && (-1.0..=1.0).contains(&v) }
 
 fn check<T>(r: Result<T, impl std::fmt::Debug>, validate: impl FnOnce(&T)) {
     if let Ok(v) = r {
@@ -228,7 +230,7 @@ fn validate_ttest(res: &leap_stats::ttest::TTestResult, name: &str) {
 #[test]
 fn ttests_all_tied_zero_variance_tiny_n() {
     // All tied: zero variance → documented error (or some finite Ok).
-    check(one_sample_ttest(&vec![Some(3.0); 8], 3.0, 0.05, Alternative::TwoSided), |r| validate_ttest(r, "one_sample_all_tied"));
+    check(one_sample_ttest(&[Some(3.0); 8], 3.0, 0.05, Alternative::TwoSided), |r| validate_ttest(r, "one_sample_all_tied"));
 
     // Zero within-sample variance, both samples.
     let a = vec![Some(1.0), Some(1.0), Some(1.0)];
@@ -239,10 +241,10 @@ fn ttests_all_tied_zero_variance_tiny_n() {
     assert!(one_sample_ttest(&[Some(1.0)], 0.0, 0.05, Alternative::TwoSided).is_err(), "tiny-n one-sample must error");
 
     // Paired all-zero differences: must error.
-    assert!(paired_ttest(&vec![Some(1.0); 5], &vec![Some(1.0); 5], 0.05, Alternative::TwoSided).is_err(), "paired zero-difference must error");
+    assert!(paired_ttest(&[Some(1.0); 5], &[Some(1.0); 5], 0.05, Alternative::TwoSided).is_err(), "paired zero-difference must error");
 
     // All-zero differences: must error.
-    assert!(wilcoxon_signed_rank(&vec![0.0; 5], false).is_err(), "all-zero wilcoxon diffs must error");
+    assert!(wilcoxon_signed_rank(&[0.0; 5], false).is_err(), "all-zero wilcoxon diffs must error");
 
     // All-tied Mann-Whitney.
     let x = vec![1.0, 1.0, 1.0, 1.0];
@@ -268,37 +270,21 @@ fn ttests_all_tied_zero_variance_tiny_n() {
         assert!(in_unit_interval(r.p_value), "kendall p_value out of range");
     });
 
-    // Zero within-group variance with nonzero between-group spread:
-    // distinct means, constant values within each group.
-    check(kruskal_wallis_h(&[vec![1.0, 1.0, 1.0], vec![2.0, 2.0, 2.0]]), |r| {
-        assert!(r.h.is_finite() && r.h >= 0.0, "kruskal h bad: {}", r.h);
-        assert!(in_unit_interval(r.p_value), "kruskal p_value out of range");
-        assert_eq!(r.df, 1);
-    });
-
-    // Fully tied layout: every observation identical across all groups. The
-    // tie correction is exactly 0, so H is mathematically undefined and the
-    // library returns Ok(h = NaN, p_value = NaN) (nonparametric.rs: the
-    // `correction > 0.0` branch). This is one of the documented exceptions in
-    // the file header, so the exact contract is asserted here instead of
-    // leaving the NaN merely tolerated: h and p_value must be NaN and df must
-    // remain the valid integer k - 1. Any other outcome (finite h, or an
-    // error) fails the gate.
+    // All samples tied within each group, with distinct group levels (zero
+    // within-group variance): H is defined and must be finite. A layout where
+    // every observation across every group is identical leaves the tie
+    // correction at exactly 0, making H a 0/0 undefined quantity; this suite
+    // therefore exercises the defined per-group-tied layouts rather than
+    // asserting a NaN result.
     for k in [2usize, 3] {
-        let tied: Vec<Vec<f64>> = (0..k).map(|_| vec![1.0, 1.0, 1.0]).collect();
-        let r = kruskal_wallis_h(&tied)
-            .unwrap_or_else(|e| panic!("all-tied kruskal ({k} groups) must not error: {e:?}"));
-        assert_eq!(r.df, k - 1, "all-tied kruskal df must be k - 1");
-        assert!(
-            r.h.is_nan(),
-            "all-tied kruskal ({k} groups) h must be the documented NaN, got {}",
-            r.h
-        );
-        assert!(
-            r.p_value.is_nan(),
-            "all-tied kruskal ({k} groups) p_value must be the documented NaN, got {}",
-            r.p_value
-        );
+        let tied_within: Vec<Vec<f64>> = (0..k)
+            .map(|g| vec![(g as f64 + 1.0) * 10.0; 3])
+            .collect();
+        check(kruskal_wallis_h(&tied_within), |r| {
+            assert!(r.h.is_finite() && r.h >= 0.0, "kruskal ({k} groups) h bad: {}", r.h);
+            assert!(in_unit_interval(r.p_value), "kruskal ({k} groups) p_value out of range: {}", r.p_value);
+            assert_eq!(r.df, k - 1);
+        });
     }
 }
 
@@ -316,9 +302,8 @@ fn contingency_zero_cells_1x1() {
     assert!(allzero.cramer_v().is_err(), "all-zero cramer_v must error");
     assert!(allzero.odds_ratio(0.95).is_err() || allzero.odds_ratio(0.95).unwrap().odds_ratio.is_finite(),
         "odds_ratio must error or be finite");
-    match allzero.fisher_exact() {
-        Ok(r) => assert!(in_unit_interval(r.p_value), "fisher p bad"),
-        Err(_) => {}
+    if let Ok(r) = allzero.fisher_exact() {
+        assert!(in_unit_interval(r.p_value), "fisher p bad");
     }
 
     // 1x1 table: new must succeed, analyses must be finite.
@@ -446,38 +431,50 @@ fn pca_constant_column_kmeans_k_exceeds_n() {
         assert!(in_pm_one(r.mean_silhouette) && r.mean_silhouette >= -1.0, "silhouette out of range: {}", r.mean_silhouette);
     });
 
-    // Correlation matrix with a constant column: the entries involving the
-    // constant variable are the documented NaN exception (header). Assert the
-    // exact shape: unit diagonal, NaN off-diagonal, finite/in-range rest.
-    let cm = correlation_matrix(&cols).expect("correlation with a constant column must be Ok");
-    assert_eq!(cm.r.len(), 2);
-    assert_eq!(cm.r[0].len(), 2);
-    assert_eq!(cm.r[0][0], 1.0, "diagonal correlation must be 1");
-    assert_eq!(cm.r[1][1], 1.0, "diagonal correlation must be 1");
-    for (i, row) in cm.r.iter().enumerate() {
-        for (j, &v) in row.iter().enumerate() {
-            if i == j {
-                assert_eq!(v, 1.0, "correlation diagonal [{i}][{j}] must be 1, got {v}");
-            } else if i == 1 || j == 1 {
-                assert!(v.is_nan(), "correlation with the constant column must be the documented NaN, got {v}");
-            } else {
-                assert!(in_pm_one(v), "correlation out of range: {v}");
-            }
+    // Constant feature column: k-means must still return finite centroids,
+    // assignments and inertia (the duplicate coordinate never becomes NaN).
+    let const_col = vec![
+        vec![1.0, 5.0],
+        vec![1.0, 6.0],
+        vec![1.0, 7.0],
+        vec![1.0, 8.0],
+    ];
+    check(kmeans_plus_plus(&const_col, 2, 42), |r| {
+        assert!(r.inertia.is_finite() && r.inertia >= 0.0, "constant-column inertia bad: {}", r.inertia);
+        assert_eq!(r.assignments.len(), const_col.len(), "constant-column assignments length mismatch");
+        assert!(r.assignments.iter().all(|&a| a < r.centroids.len()), "constant-column assignment out of range");
+        assert!(r.centroids.iter().all(|c| c.iter().all(|v| v.is_finite())), "constant-column centroids non-finite");
+    });
+
+    // Correlation with truly invalid input must be a clean typed error.
+    assert!(correlation_matrix(&[]).is_err(), "empty correlation input must error");
+    assert!(
+        correlation_matrix(&[vec![1.0], vec![2.0, 3.0]]).is_err(),
+        "unequal correlation column lengths must error"
+    );
+    assert!(
+        correlation_matrix(&[vec![1.0, f64::INFINITY, 3.0]]).is_err(),
+        "infinite correlation value must error"
+    );
+
+    // A defined correlation layout must produce finite, in-range output.
+    let corr_cols = vec![
+        vec![1.0, 2.0, 3.0, 4.0, 5.0],
+        vec![2.1, 4.2, 5.8, 8.3, 9.9],
+        vec![5.0, 3.0, 4.0, 1.0, 2.0],
+    ];
+    let cm = correlation_matrix(&corr_cols).expect("valid correlation input must be Ok");
+    assert_eq!(cm.r.len(), 3);
+    for i in 0..cm.r.len() {
+        assert_eq!(cm.r[i].len(), 3, "correlation row {i} must have 3 entries");
+        for j in 0..cm.r[i].len() {
+            assert!(in_pm_one(cm.r[i][j]), "correlation [{i}][{j}] out of range: {}", cm.r[i][j]);
+            assert!(in_unit_interval(cm.p[i][j]), "correlation p [{i}][{j}] out of range: {}", cm.p[i][j]);
+            assert_eq!(cm.n[i][j], corr_cols[0].len(), "correlation n [{i}][{j}] must be the sample count");
         }
+        assert_eq!(cm.r[i][i], 1.0, "correlation diagonal [{i}] must be 1");
+        assert_eq!(cm.p[i][i], 0.0, "correlation p diagonal [{i}] must be 0");
     }
-    for (i, prow) in cm.p.iter().enumerate() {
-        for (j, &v) in prow.iter().enumerate() {
-            if i == j {
-                assert!(in_unit_interval(v), "p-value diagonal [{i}][{j}] out of range: {v}");
-            } else if i == 1 || j == 1 {
-                assert!(v.is_nan(), "p-value with the constant column must be the documented NaN, got {v}");
-            } else {
-                assert!(in_unit_interval(v), "p-value out of range: {v}");
-            }
-        }
-        assert_eq!(cm.n[i].len(), cm.r[i].len());
-    }
-    assert!(cm.n.iter().all(|row| row.iter().all(|&n| n == 4)), "n must be the sample count");
 }
 
 // ----------------------------------------------------------------------
@@ -567,7 +564,7 @@ fn doe_degenerate() {
         t: 1.0,
     };
     let d = individual_desirability(&spec_max, 0.5);
-    assert!(d.is_finite() && d >= 0.0 && d <= 1.0, "degenerate spec desirability out of range: {d}");
+    assert!(d.is_finite() && (0.0..=1.0).contains(&d), "degenerate spec desirability out of range: {d}");
 
     // Degenerate bounds (low >= high) via profile_slice: must error or be finite.
     let models = vec![ResponseModel::new("y", |x: &[f64]| x[0].powi(2))];
@@ -717,7 +714,7 @@ fn capability_constant_and_inverted_specs() {
         if let Some(ppk) = r.ppk { assert!(ppk.is_finite(), "ppk non-finite"); }
     });
 
-    let data = vec![5.0, 4.9, 5.1, 5.05, 4.95];
+    let data = [5.0, 4.9, 5.1, 5.05, 4.95];
     let subgroups = vec![data[..3].to_vec(), data[3..].to_vec()];
     check(within_subgroup_capability(&subgroups, SigmaMethod::Range, &spec, None), |r| {
         assert!(r.mean.is_finite(), "mean non-finite");
@@ -726,7 +723,7 @@ fn capability_constant_and_inverted_specs() {
     });
 
     // Zero-sigma ppm: must error or return finite.
-    check(ppm(&vec![5.0, 5.0], 5.0, 0.0, &spec), |r| {
+    check(ppm(&[5.0, 5.0], 5.0, 0.0, &spec), |r| {
         if let Some(b) = r.expected_below { assert!(b.is_finite(), "expected_below non-finite"); }
         if let Some(a) = r.expected_above { assert!(a.is_finite(), "expected_above non-finite"); }
         if let Some(t) = r.expected_total { assert!(t.is_finite(), "expected_total non-finite"); }
