@@ -357,21 +357,24 @@ fn crash_while_overwriting_the_same_version_preserves_prior_payload() {
 
 #[test]
 fn crash_does_not_leak_orphan_object_past_reopen() {
-    let dir = tempdir().unwrap();
-    let store = ProjectStore::new(dir.path());
-    let v1 = variant_project(1, 1);
-    store.save(&v1).unwrap();
+    for crash_point in all_crash_points() {
+        let dir = tempdir().unwrap();
+        let store = ProjectStore::new(dir.path());
+        let v1 = variant_project(1, 1);
+        store.save(&v1).unwrap();
 
-    let v2 = variant_project(2, 101);
-    let _ = store.save_with_crash_point(&v2, Some(CrashPoint::AfterObjectsBeforeCommit));
+        let v2 = variant_project(2, 101);
+        let err = store.save_with_crash_point(&v2, Some(crash_point)).unwrap_err();
+        assert!(matches!(err, ProjectError::CrashInjected));
 
-    // Reopen: orphan staging object is removed, committed state intact.
-    let reopened = store.open().unwrap();
-    assert_project_eq(&reopened, &v1);
-    let objects: Vec<_> = std::fs::read_dir(dir.path().join("objects")).unwrap().collect();
-    assert_eq!(objects.len(), 1, "orphan object should be cleaned on reopen");
-    let tmp: Vec<_> = std::fs::read_dir(dir.path().join("tmp")).unwrap().collect();
-    assert!(tmp.is_empty(), "staged files should be cleaned on reopen");
+        // Reopen: orphan staging object is removed, committed state intact.
+        let reopened = store.open().unwrap();
+        assert_project_eq(&reopened, &v1);
+        let objects: Vec<_> = std::fs::read_dir(dir.path().join("objects")).unwrap().collect();
+        assert_eq!(objects.len(), 1, "orphan object should be cleaned on reopen ({crash_point:?})");
+        let tmp: Vec<_> = std::fs::read_dir(dir.path().join("tmp")).unwrap().collect();
+        assert!(tmp.is_empty(), "staged files should be cleaned on reopen ({crash_point:?})");
+    }
 }
 
 // ---------------------------------------------------------------------------
