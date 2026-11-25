@@ -19,10 +19,11 @@
 //!   covariate entry is finite; rows that fail are rejected outright (no
 //!   silent selection). There is no intercept column in the Cox design.
 //! - Distinct event times are tied groups. Breslow uses a single shared
-//!   risk-set denominator per tie group. Efron uses the expected log-likelihood
-//!   over uniformly random orderings of the tied event set (the classic Efron
-//!   approximation), computed exactly by subset enumeration; tie groups of
-//!   more than 12 events are rejected.
+//!   risk-set denominator per tie group. Efron uses the ordering-average tie
+//!   approximation: for each `m = 1..=d` every size-`m` subset of the tied
+//!   events is removed from the risk set with weight `1 / C(d, m)`, computed
+//!   exactly by subset enumeration; tie groups with more than 16 events are
+//!   rejected.
 //! - The Breslow baseline cumulative hazard uses the standard increment
 //!   `d_t / sum_{l in riskset(t)} exp(x_l' beta)` at each distinct event time.
 //! - The concordance C-index is the concordance probability averaged over
@@ -305,45 +306,40 @@ fn cox_terms(
                     )));
                 }
                 let total = 1usize << d;
-                for mask in 0..total {
+                // Masks with 1 <= popcount <= d: every size-m subset of the
+                // tied events, m = 1..=d, weighted by 1 / C(d, m). Mask 0
+                // (the full risk set) is not an ordering step here.
+                for mask in 1..total {
                     let m = mask.count_ones() as usize;
-                    if m == d {
-                        continue; // no sequential step corresponds to S = D
-                    }
                     let p_sub = 1.0 / (factorial(d) / (factorial(m) * factorial(d - m)));
                     // subset of risk members removed (those in events flagged in mask)
+                    let mut removed = vec![false; x.len()];
+                    for j in 0..d {
+                        if mask & (1 << j) != 0 {
+                            removed[rs.events[j]] = true;
+                        }
+                    }
                     let mut sum_w_s = 0.0;
                     for &l in &rs.risk {
-                        let mut removed = false;
-                        for j in 0..d {
-                            if mask & (1 << j) != 0 && rs.events[j] == l {
-                                removed = true;
-                                break;
-                            }
-                        }
-                        if !removed {
+                        if !removed[l] {
                             sum_w_s += w[l];
                         }
                     }
                     if sum_w_s <= 0.0 {
-                        return Err(LeapError::Numerical(format!(
-                            "efron: empty risk set for subset of {} tied events",
-                            d
-                        )));
+                        // Degenerate m = d case where the tied events are the
+                        // whole risk set: the last event is still at risk just
+                        // before it fails, so retain the full risk denominator.
+                        for &l in &rs.risk {
+                            removed[l] = false;
+                        }
+                        sum_w_s = sum_w;
                     }
                     let log_denom_s = max_eta + sum_w_s.ln();
                     ll -= p_sub * log_denom_s;
 
                     let mut mu_s = vec![0.0; p];
                     for &l in &rs.risk {
-                        let mut removed = false;
-                        for j in 0..d {
-                            if mask & (1 << j) != 0 && rs.events[j] == l {
-                                removed = true;
-                                break;
-                            }
-                        }
-                        if removed {
+                        if removed[l] {
                             continue;
                         }
                         let c = w[l] / sum_w_s;
@@ -355,14 +351,7 @@ fn cox_terms(
                         grad[j] -= p_sub * mu_s[j];
                     }
                     for &l in &rs.risk {
-                        let mut removed = false;
-                        for j in 0..d {
-                            if mask & (1 << j) != 0 && rs.events[j] == l {
-                                removed = true;
-                                break;
-                            }
-                        }
-                        if removed {
+                        if removed[l] {
                             continue;
                         }
                         let c = w[l] / sum_w_s;
@@ -1233,6 +1222,69 @@ mod tests {
     }
 
     #[test]
+    fn cox_efron_tie_terms_match_permutation_average() {
+        // Two tied events plus two later-censored risk members. The Efron
+        // denominator is the average over the 2! orderings of the tied events
+        // of sum_{m=1..=2} -ln(sum of w over risk members not yet removed),
+        // where at step m the first m events of the ordering are removed.
+        // This pins the m = 1..=d enumeration (the old m = 0..d-1 variant
+        // gives a different value here).
+        let time = vec![1.0, 1.0, 2.0, 2.0];
+        let event = vec![true, true, false, false];
+        let x = vec![vec![0.2], vec![-0.5], vec![0.7], vec![-0.1]];
+        let beta = vec![0.4];
+        let rs = risk_sets(&time, &event);
+        let (ll, grad, info) = cox_terms(&x, &rs, &beta, TieHandling::Efron).unwrap();
+
+        let w: Vec<f64> = x.iter().map(|xi| dot(xi, &beta).exp()).collect();
+        let events = [0usize, 1usize];
+        let risk = [0usize, 1usize, 2usize, 3usize];
+        let mut expected_den = 0.0;
+        for perm in [[0usize, 1usize], [1usize, 0usize]] {
+            for m in 1..=2usize {
+                let removed = &perm[..m];
+                let s: f64 = risk
+                    .iter()
+                    .filter(|l| !removed.contains(l))
+                    .map(|&l| w[l])
+                    .sum();
+                expected_den += -s.ln();
+            }
+        }
+        expected_den /= 2.0; // d! orderings
+        let numerator: f64 = events.iter().map(|&i| dot(&x[i], &beta)).sum();
+        assert!(
+            approx(ll, numerator + expected_den, 1e-12),
+            "efron ll {ll} vs expected {}",
+            numerator + expected_den
+        );
+
+        // The analytic gradient and observed information must be consistent
+        // with this same log-likelihood (finite-difference check).
+        let h = 1e-5;
+        let mut bp = beta.clone();
+        bp[0] += h;
+        let mut bm = beta.clone();
+        bm[0] -= h;
+        let (lp, _, _) = cox_terms(&x, &rs, &bp, TieHandling::Efron).unwrap();
+        let (lm, _, _) = cox_terms(&x, &rs, &bm, TieHandling::Efron).unwrap();
+        let num_grad = (lp - lm) / (2.0 * h);
+        let num_info = -(lp - 2.0 * ll + lm) / (h * h);
+        assert!(
+            approx(grad[0], num_grad, 1e-5),
+            "grad {} vs {}",
+            grad[0],
+            num_grad
+        );
+        assert!(
+            approx(info[0][0], num_info, 1e-4),
+            "info {} vs {}",
+            info[0][0],
+            num_info
+        );
+    }
+
+    #[test]
     fn cox_error_cases() {
         // time not > 0
         let time = vec![0.0];
@@ -1313,7 +1365,7 @@ mod tests {
             tol: 1e-10,
         };
         let r = fit_alt(&spec).unwrap();
-assert!(approx(r.b0, b0_true, 0.15), "b0={:?}", r.b0);
+        assert!(approx(r.b0, b0_true, 0.15), "b0={:?}", r.b0);
         assert!(approx(r.b1, b1_true, 0.08), "b1={:?}", r.b1);
         assert!(approx(r.shape, sigma, 0.12), "shape={:?}", r.shape);
         assert_eq!(r.activation_energy_ev, Some(r.b1));
