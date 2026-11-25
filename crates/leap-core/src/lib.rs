@@ -579,6 +579,16 @@ pub enum AnalysisPlatform {
     Multivariate,
     Contingency,
     GraphBuilder,
+    /// Design of Experiments (G5 Engineering Beta).
+    DoeDesigner,
+    /// Statistical Process Control: control charts (G5 Engineering Beta).
+    SpcControlChart,
+    /// Process capability analysis (G5 Engineering Beta).
+    ProcessCapability,
+    /// Gage R&R (repeatability & reproducibility) (G5 Engineering Beta).
+    GageRr,
+    /// Reliability / survival analysis (G5 Engineering Beta).
+    ReliabilitySurvival,
 }
 
 /// Role of a column in a role-based launch dialog (ADR-0006).
@@ -607,6 +617,91 @@ pub enum GraphLayer {
     Bar,
     Histogram,
     Violin,
+}
+
+// ---------------------------------------------------------------------------
+// G5 Engineering Beta: DOE, desirability, reliability censoring
+// ---------------------------------------------------------------------------
+
+/// DOE factor type (continuous range or categorical levels).
+///
+/// Wire format matches the other contract enums in this crate (`snake_case`
+/// variant names).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FactorType {
+    Continuous { low: f64, high: f64 },
+    Categorical { levels: Vec<String> },
+}
+
+/// A DOE factor specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesignFactor {
+    pub name: String,
+    pub units: Units,
+    pub factor_type: FactorType,
+}
+
+/// One run of a DOE design.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesignRun {
+    pub run_order: usize,
+    pub std_order: usize,
+    pub block: usize,
+    pub is_center_point: bool,
+    pub coded: Vec<f64>,
+    pub natural: Vec<CellValue>,
+}
+
+/// A complete DOE design.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesignTable {
+    pub design_name: String,
+    pub factors: Vec<DesignFactor>,
+    pub runs: Vec<DesignRun>,
+    pub seed: u64,
+}
+
+/// Desirability optimization goal.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesirabilityGoal {
+    Maximize,
+    Minimize,
+    Target { target: f64 },
+}
+
+/// Desirability specification for a single response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesirabilitySpec {
+    pub response_name: String,
+    pub goal: DesirabilityGoal,
+    pub low: f64,
+    pub high: f64,
+    pub weight: f64,
+    /// Lower indifference point (raw units).
+    pub s: f64,
+    /// Upper indifference point (raw units).
+    pub t: f64,
+}
+
+/// Censoring kind for a single reliability observation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CensorKind {
+    Uncensored,
+    RightCensored,
+    LeftCensored,
+    IntervalCensored { lower: f64, upper: f64 },
+}
+
+/// One reliability observation with censoring information.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CensoredObs {
+    pub time: f64,
+    pub censor: CensorKind,
+    pub weight: f64,
+    pub group: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -993,5 +1088,130 @@ mod tests {
     fn leap_error_g4_variants_display() {
         assert!(LeapError::FormulaError("bad formula".to_string()).to_string().contains("formula"));
         assert!(LeapError::ConvergenceFailure("did not converge".to_string()).to_string().contains("convergence"));
+    }
+
+    #[test]
+    fn g5_doe_types_serde_roundtrip() {
+        let factors = vec![
+            DesignFactor {
+                name: "temperature".to_string(),
+                units: Units::new("°C"),
+                factor_type: FactorType::Continuous { low: 20.0, high: 80.0 },
+            },
+            DesignFactor {
+                name: "agitation".to_string(),
+                units: Units::none(),
+                factor_type: FactorType::Categorical { levels: vec!["low".to_string(), "high".to_string()] },
+            },
+        ];
+        let runs = vec![
+            DesignRun {
+                run_order: 1,
+                std_order: 1,
+                block: 1,
+                is_center_point: false,
+                coded: vec![-1.0, 1.0],
+                natural: vec![CellValue::Float(20.0), CellValue::Text("low".to_string())],
+            },
+            DesignRun {
+                run_order: 5,
+                std_order: 2,
+                block: 1,
+                is_center_point: true,
+                coded: vec![0.0, 0.0],
+                natural: vec![CellValue::Float(50.0), CellValue::Text("high".to_string())],
+            },
+        ];
+        let table = DesignTable {
+            design_name: "2^2 factorial".to_string(),
+            factors,
+            runs,
+            seed: 42,
+        };
+        roundtrip(&table);
+        // Wire format checks.
+        assert_eq!(to_string(&FactorType::Continuous { low: 1.0, high: 2.0 }).unwrap(), "{\"continuous\":{\"low\":1.0,\"high\":2.0}}");
+        assert_eq!(to_string(&FactorType::Categorical { levels: vec!["a".to_string()] }).unwrap(), "{\"categorical\":{\"levels\":[\"a\"]}}");
+    }
+
+    #[test]
+    fn g5_desirability_types_serde_roundtrip() {
+        for goal in [
+            DesirabilityGoal::Maximize,
+            DesirabilityGoal::Minimize,
+            DesirabilityGoal::Target { target: 5.0 },
+        ] {
+            roundtrip(&goal);
+        }
+        assert_eq!(to_string(&DesirabilityGoal::Maximize).unwrap(), "\"maximize\"");
+        assert_eq!(to_string(&DesirabilityGoal::Target { target: 5.0 }).unwrap(), "{\"target\":{\"target\":5.0}}");
+        let spec = DesirabilitySpec {
+            response_name: "yield".to_string(),
+            goal: DesirabilityGoal::Target { target: 95.0 },
+            low: 80.0,
+            high: 110.0,
+            weight: 2.0,
+            s: 85.0,
+            t: 105.0,
+        };
+        roundtrip(&spec);
+    }
+
+    #[test]
+    fn g5_censoring_types_serde_roundtrip() {
+        for censor in [
+            CensorKind::Uncensored,
+            CensorKind::RightCensored,
+            CensorKind::LeftCensored,
+            CensorKind::IntervalCensored { lower: 10.0, upper: 20.0 },
+        ] {
+            roundtrip(&censor);
+        }
+        assert_eq!(to_string(&CensorKind::RightCensored).unwrap(), "\"right_censored\"");
+        assert_eq!(to_string(&CensorKind::IntervalCensored { lower: 1.0, upper: 2.0 }).unwrap(), "{\"interval_censored\":{\"lower\":1.0,\"upper\":2.0}}");
+        let obs = CensoredObs {
+            time: 12.5,
+            censor: CensorKind::RightCensored,
+            weight: 1.0,
+            group: Some("batch-A".to_string()),
+        };
+        roundtrip(&obs);
+        let obs2 = CensoredObs { time: 3.0, censor: CensorKind::Uncensored, weight: 2.5, group: None };
+        roundtrip(&obs2);
+    }
+
+    #[test]
+    fn analysis_platform_g5_variants_exhaustive() {
+        let all = [
+            AnalysisPlatform::Distribution,
+            AnalysisPlatform::FitYByX,
+            AnalysisPlatform::FitModel,
+            AnalysisPlatform::Multivariate,
+            AnalysisPlatform::Contingency,
+            AnalysisPlatform::GraphBuilder,
+            AnalysisPlatform::DoeDesigner,
+            AnalysisPlatform::SpcControlChart,
+            AnalysisPlatform::ProcessCapability,
+            AnalysisPlatform::GageRr,
+            AnalysisPlatform::ReliabilitySurvival,
+        ];
+        // Exhaustive match: any new variant must be handled here.
+        let names: Vec<&'static str> = all.iter().map(|p| match p {
+            AnalysisPlatform::Distribution => "distribution",
+            AnalysisPlatform::FitYByX => "fit_y_by_x",
+            AnalysisPlatform::FitModel => "fit_model",
+            AnalysisPlatform::Multivariate => "multivariate",
+            AnalysisPlatform::Contingency => "contingency",
+            AnalysisPlatform::GraphBuilder => "graph_builder",
+            AnalysisPlatform::DoeDesigner => "doe_designer",
+            AnalysisPlatform::SpcControlChart => "spc_control_chart",
+            AnalysisPlatform::ProcessCapability => "process_capability",
+            AnalysisPlatform::GageRr => "gage_rr",
+            AnalysisPlatform::ReliabilitySurvival => "reliability_survival",
+        }).collect();
+        for (p, n) in all.iter().zip(names.iter()) {
+            roundtrip(p);
+            assert_eq!(to_string(p).unwrap(), format!("\"{n}\""));
+        }
     }
 }
