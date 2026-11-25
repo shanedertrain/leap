@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -153,6 +155,38 @@ class CrashRecoveryTests(unittest.TestCase):
             obj.write_text(obj.read_text().replace("1.0", "2.0", 1))
             with self.assertRaises(ValueError):
                 proto.load_project(proj)
+
+
+class RepositoryHygieneTests(unittest.TestCase):
+    """Guard the defect the gate reported: compiled bytecode tracked in git.
+
+    scripts/check.sh runs ``python3 -m py_compile`` on every .py file, which
+    recreates ``__pycache__/*.pyc`` on disk on every check. Deleting bytecode
+    from disk is therefore not durable; .gitignore only affects untracked
+    paths and cannot untrack committed files. The durable invariant is that
+    no bytecode path is tracked, which this test asserts.
+    """
+
+    def test_no_compiled_bytecode_is_tracked(self):
+        root = Path(__file__).resolve().parent
+        while not (root / ".git").exists():
+            if root == root.parent:
+                self.skipTest("not inside a git work tree")
+            root = root.parent
+        if shutil.which("git") is None:
+            self.skipTest("git executable not available")
+        out = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "--", "research/results/R05"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        tracked = [
+            line
+            for line in out.stdout.splitlines()
+            if "__pycache__" in line or line.endswith((".pyc", ".pyo"))
+        ]
+        self.assertEqual(tracked, [], f"compiled bytecode must never be tracked: {tracked}")
 
 
 if __name__ == "__main__":
