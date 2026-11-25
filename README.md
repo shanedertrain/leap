@@ -1,8 +1,8 @@
-# Open Statistics — project planning package
+# LEAP — Linked Exploratory Analysis & Plotting
 
-**Status:** proposed charter and execution plan, version 0.1.0 (2026-11-23). “Open Statistics” is a working label, not a cleared product name.
+**License:** `GPL-3.0-or-later` · **Status:** G3 Offline Vertical Slice approved (2026-11-25); G4 Core Statistics & Exploration Alpha in progress.
 
-**Objective:** build a free, open-source, Rust-first, native desktop statistical engineering application that can eventually compete with JMP and JMP Pro in analytical capabilities. Reuse compatible open-source code and design patterns with full attribution. All core functionality must work offline on ordinary workstations; our agent fleet and servers are development tools only.
+**Objective:** build a free, open-source, Rust-first, native desktop statistical engineering application for interactive data exploration, regression, DOE, quality, and reliability. Reuse compatible open-source code and clean-room design patterns with full attribution. All core functionality works 100% offline on ordinary workstations with zero subscription fees, accounts, or cloud dependencies.
 
 ## Start here
 

@@ -39,7 +39,11 @@ use leap_data::query::SortOrder;
 
 pub mod analysis;
 pub mod grid;
+pub mod launch;
 pub mod plots;
+pub mod report;
+pub mod sidebar;
+pub mod workspace;
 
 pub use analysis::AnalysisState;
 pub use grid::Grid;
