@@ -137,7 +137,8 @@ fn draw_panel<DB: DrawingBackend>(
     area: &DrawingArea<DB, plotters::coord::Shift>,
     panel_title: &str,
     x_label: &str,
-    series: &[f64],
+    points: &[(usize, f64)],
+    orig_len: usize,
     center: f64,
     ucl: Option<f64>,
     lcl: Option<f64>,
@@ -145,10 +146,10 @@ fn draw_panel<DB: DrawingBackend>(
     lcl_steps: Option<&[f64]>,
     violations: Option<&[&NelsonViolation]>,
 ) -> Result<(), SvgError> {
-    let n = series.len();
-    let (y_lo, y_hi) = panel_range(series, Some(center), ucl, lcl, ucl_steps, lcl_steps);
+    let values: Vec<f64> = points.iter().map(|&(_, v)| v).collect();
+    let (y_lo, y_hi) = panel_range(&values, Some(center), ucl, lcl, ucl_steps, lcl_steps);
     let x_min = -0.5;
-    let x_max = n as f64 - 0.5;
+    let x_max = orig_len as f64 - 0.5;
 
     let mut chart = ChartBuilder::on(area)
         .caption(panel_title, ("sans-serif", 11, FontStyle::Bold, &BLACK).into_text_style(area))
@@ -162,7 +163,7 @@ fn draw_panel<DB: DrawingBackend>(
         .configure_mesh()
         .x_desc(x_label)
         .y_labels(4)
-        .x_labels(n.min(10).max(1))
+        .x_labels(orig_len.min(10).max(1))
         .draw()
         .map_err(|e| SvgError::Backend(e.to_string()))?;
 
@@ -175,7 +176,10 @@ fn draw_panel<DB: DrawingBackend>(
     // Dashed UCL/LCL (per-point step limits for P/U charts take precedence).
     let dash_style = ShapeStyle::from(LIM_COLOR).stroke_width(2);
     if let Some(steps) = ucl_steps {
-        let pts: Vec<(f64, f64)> = steps.iter().enumerate().map(|(i, &v)| (i as f64, v)).collect();
+        let pts: Vec<(f64, f64)> = points
+            .iter()
+            .filter_map(|&(i, _)| steps.get(i).copied().map(|v| (i as f64, v)))
+            .collect();
         chart
             .draw_series(DashedLineSeries::new(pts, 6, 4, dash_style))
             .map_err(|e| SvgError::Backend(e.to_string()))?;
@@ -185,7 +189,10 @@ fn draw_panel<DB: DrawingBackend>(
             .map_err(|e| SvgError::Backend(e.to_string()))?;
     }
     if let Some(steps) = lcl_steps {
-        let pts: Vec<(f64, f64)> = steps.iter().enumerate().map(|(i, &v)| (i as f64, v)).collect();
+        let pts: Vec<(f64, f64)> = points
+            .iter()
+            .filter_map(|&(i, _)| steps.get(i).copied().map(|v| (i as f64, v)))
+            .collect();
         chart
             .draw_series(DashedLineSeries::new(pts, 6, 4, dash_style))
             .map_err(|e| SvgError::Backend(e.to_string()))?;
@@ -199,7 +206,7 @@ fn draw_panel<DB: DrawingBackend>(
     let style = ShapeStyle::from(SERIES_COLOR).stroke_width(2);
     chart
         .draw_series(LineSeries::new(
-            series.iter().enumerate().map(|(i, &v)| (i as f64, v)),
+            points.iter().map(|&(i, v)| (i as f64, v)),
             style,
         ))
         .map_err(|e| SvgError::Backend(e.to_string()))?;
@@ -208,10 +215,9 @@ fn draw_panel<DB: DrawingBackend>(
     if let Some(viols) = violations {
         for v in viols {
             let idx = v.index;
-            if idx >= series.len() {
+            let Some(&(_, y)) = points.iter().find(|&&(i, _)| i == idx) else {
                 continue;
-            }
-            let y = series[idx];
+            };
             let circle = Circle::new((idx as f64, y), 4.5, VIOL_COLOR.filled());
             chart.plotting_area().draw(&circle).map_err(|e| SvgError::Backend(e.to_string()))?;
             use plotters::style::IntoTextStyle;
@@ -234,29 +240,49 @@ pub fn render_control_chart_svg(
     if spec.spec_version < 1 {
         return Err(SvgError::InvalidSpec("spec_version must be >= 1".into()));
     }
-    let primary: Vec<f64> = data.primary.iter().copied().filter(|v| v.is_finite()).collect();
+    let orig_len = data.primary.len();
+    let primary: Vec<(usize, f64)> = data
+        .primary
+        .iter()
+        .enumerate()
+        .filter(|&(_, v)| v.is_finite())
+        .map(|(i, &v)| (i, v))
+        .collect();
     if primary.is_empty() {
         return Err(SvgError::EmptyData);
     }
-    let n = primary.len();
 
-    let violations: Vec<&NelsonViolation> = data.violations.iter().filter(|v| v.index < n).collect();
+    // Violation indices refer to the original `primary` ordering.
+    let violations: Vec<&NelsonViolation> = data
+        .violations
+        .iter()
+        .filter(|v| v.index < orig_len && data.primary[v.index].is_finite())
+        .collect();
 
-    let sec_vals: Vec<f64> = data
+    let sec_vals: Vec<(usize, f64)> = data
         .secondary
         .as_ref()
-        .map(|s| s.iter().copied().filter(|v| v.is_finite()).collect())
+        .map(|s| {
+            s.iter()
+                .enumerate()
+                .filter(|&(_, v)| v.is_finite())
+                .map(|(i, &v)| (i, v))
+                .collect()
+        })
         .unwrap_or_default();
+    let orig_sec_len = data.secondary.as_ref().map(|s| s.len()).unwrap_or(0);
     let has_secondary = !sec_vals.is_empty();
 
+    // Step-limit slices are indexed by original position, so validate the
+    // original length, not the filtered length.
     if let Some(u) = &data.ucl_steps {
-        if u.len() != n {
-            return Err(SvgError::InvalidSpec(format!("ucl_steps length {} != primary length {}", u.len(), n)));
+        if u.len() != orig_len {
+            return Err(SvgError::InvalidSpec(format!("ucl_steps length {} != primary length {}", u.len(), orig_len)));
         }
     }
     if let Some(l) = &data.lcl_steps {
-        if l.len() != n {
-            return Err(SvgError::InvalidSpec(format!("lcl_steps length {} != primary length {}", l.len(), n)));
+        if l.len() != orig_len {
+            return Err(SvgError::InvalidSpec(format!("lcl_steps length {} != primary length {}", l.len(), orig_len)));
         }
     }
 
@@ -291,6 +317,7 @@ pub fn render_control_chart_svg(
             &data.primary_title,
             &x_label,
             &primary,
+            orig_len,
             data.center_line,
             Some(data.ucl),
             Some(data.lcl),
@@ -303,13 +330,14 @@ pub fn render_control_chart_svg(
         if let Some(sec_area) = secondary_area {
             let sec_title = data.secondary_title.clone().unwrap_or_else(|| "R".to_string());
             let sec_center = data.secondary_center_line.unwrap_or(
-                sec_vals.iter().sum::<f64>() / sec_vals.len() as f64,
+                sec_vals.iter().map(|&(_, v)| v).sum::<f64>() / sec_vals.len() as f64,
             );
             draw_panel(
                 &sec_area,
                 &sec_title,
                 &x_label,
                 &sec_vals,
+                orig_sec_len,
                 sec_center,
                 data.secondary_ucl,
                 data.secondary_lcl,
@@ -756,6 +784,34 @@ mod tests {
         };
         let svg2 = render_capability_svg(&spec2, &cap, &SvgOptions::default()).unwrap();
         assert!(svg2.contains("<svg"));
+    }
+
+    #[test]
+    fn non_finite_primary_keeps_original_indexing() {
+        // NaN in primary: violation indices and step limits must still refer to
+        // the original positions, not to the filtered subset.
+        let spec = spc_spec();
+        let data = ControlChartData {
+            primary: vec![10.0, f64::NAN, 10.2, 10.1, 10.3],
+            secondary: None,
+            center_line: 10.1,
+            ucl: 11.0,
+            lcl: 9.0,
+            ucl_steps: Some(vec![10.9, 10.9, 10.9, 10.9, 10.9]),
+            lcl_steps: None,
+            secondary_center_line: None,
+            secondary_ucl: None,
+            secondary_lcl: None,
+            primary_title: "Xbar".into(),
+            secondary_title: None,
+            violations: vec![NelsonViolation { index: 4, rule: "R1" }, NelsonViolation { index: 1, rule: "R2" }],
+        };
+        let svg = render_control_chart_svg(&spec, &data, &SvgOptions::default()).unwrap();
+        assert!(svg.contains("<svg"));
+        // Rule tag for violation at index 4 (finite point) drawn; index-1 tag
+        // (NaN point) must be skipped.
+        assert!(svg.contains("R1"));
+        assert!(!svg.contains("R2"));
     }
 
     #[test]
