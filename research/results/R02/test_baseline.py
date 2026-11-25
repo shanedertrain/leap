@@ -1,7 +1,11 @@
 """Unittest baseline for R02 reference implementations (offline, stdlib)."""
 import math
+import os
 import random
+import sys
 import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from distributions import (
     normal_cdf, normal_pdf, chi_square_cdf, sample_mean_variance,
