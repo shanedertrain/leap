@@ -3,6 +3,12 @@
   "check": "bash scripts/check.sh",
   "rustToolchain": "1.98.0",
   "checkTimeoutMin": 20,
+  "reviewFirst": true,
+  "batch": {
+    "max": 8,
+    "retryOnFlaky": true,
+    "train": true
+  },
   "protected": [
     ".fleet/",
     "AGENTS.md",
