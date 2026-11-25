@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "id": "urn:r09:ipc-contract:1",
+  "version": 1,
+  "name": "subprocess-extension-ipc",
+  "description": "Typed, offline, versioned contract for local extension/automation subprocesses (R09). JSON-RPC-ish NDJSON over stdio; no network, no listening ports.",
+  "transport": {
+    "kind": "stdio",
+    "framing": "ndjson",
+    "max_line_bytes": 1048576,
+    "max_buffer_bytes": 16777216,
+    "encoding": "utf-8",
+    "nul_bytes_rejected": true
+  },
+  "envelope": {
+    "required": ["jsonrpc", "id", "method", "params"],
+    "jsonrpc": "2.0",
+    "id": {"type": ["string", "integer"]},
+    "method": "string",
+    "params": "object"
+  },
+  "handshake": {
+    "client_to_server_method": "handshake",
+    "server_to_client_method": "handshake_ack",
+    "min_major_version": 1,
+    "max_minor_version_compatible": 99,
+    "required_fields": {
+      "client": ["protocol_version", "client_name", "client_version", "capabilities"],
+      "server": ["protocol_version", "server_name", "server_version", "capabilities", "manifest_id", "manifest_version"]
+    },
+    "failure_mode": "fail_closed_clear_error"
+  },
+  "registry": {
+    "description": "Typed local plugin/tool registry entry (manifest). Declarative, no executable payload.",
+    "manifest_required": ["id", "version", "protocol_versions", "analysis_descriptors", "capabilities", "resource_estimates", "license", "provenance"],
+    "manifest_constraints": {
+      "id": {"pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"},
+      "version": {"pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$"},
+      "protocol_versions": {"type": "array", "items": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"}, "minItems": 1},
+      "analysis_descriptors": {"type": "array", "items": {"$ref": "#/$defs/analysis_descriptor"}},
+      "resource_estimates": {"type": "object", "properties": {"timeout_ms": {"type": "integer", "minimum": 1}, "memory_mb": {"type": "integer", "minimum": 1}}, "required": ["timeout_ms", "memory_mb"]},
+      "capabilities": {"type": "array", "items": {"enum": ["read_dataset", "write_result", "export", "no_network", "no_filesystem", "no_exec"]}}
+    }
+  },
+  "$defs": {
+    "analysis_descriptor": {
+      "type": "object",
+      "required": ["id", "label", "version", "input_schema", "output_schema"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"},
+        "label": {"type": "string", "maxLength": 128},
+        "version": {"type": "string"},
+        "input_schema": {"type": "object"},
+        "output_schema": {"type": "object"}
+      }
+    },
+    "error": {
+      "type": "object",
+      "required": ["code", "message"],
+      "properties": {
+        "code": {"enum": ["protocol_mismatch", "timeout", "cancelled", "crashed", "oversized_message", "invalid_message", "unauthorized", "internal"]},
+        "message": {"type": "string", "maxLength": 1024},
+        "request_id": {"type": ["string", "integer"]}
+      }
+    }
+  },
+  "methods": {
+    "handshake": {"direction": "client->server", "params": ["protocol_version", "client_name", "client_version", "capabilities"]},
+    "handshake_ack": {"direction": "server->client", "result": ["protocol_version", "server_name", "server_version", "capabilities", "manifest_id", "manifest_version"]},
+    "describe": {"direction": "client->server", "result": ["registry"]},
+    "run": {"direction": "client->server", "params": ["descriptor_id", "input", "timeout_ms", "cancellation"]},
+    "cancel": {"direction": "client->server", "params": ["request_id"]},
+    "ping": {"direction": "client->server", "result": ["pong"]}
+  },
+  "cancellation": {
+    "mechanism": ["explicit_cancel_message", "host_owned_kill"],
+    "timeout_enforcement": "host_kills_process_group",
+    "grace_period_ms": 500
+  },
+  "limits": {
+    "max_line_bytes": 1048576,
+    "max_total_bytes_per_call": 16777216,
+    "default_timeout_ms": 30000,
+    "max_timeout_ms": 300000,
+    "memory_mb_default": 256,
+    "max_memory_mb": 1024
+  },
+  "cli_contract": {
+    "description": "Offline headless CLI executing the same commands; machine-readable JSON output; nonzero exit on failure.",
+    "exit_codes": {
+      "0": "success",
+      "2": "usage_error",
+      "3": "plugin_handshake_failure",
+      "4": "plugin_timeout",
+      "5": "plugin_crash",
+      "6": "plugin_cancelled",
+      "7": "validation_or_security_failure"
+    },
+    "output": "json_object_on_stdout",
+    "stderr": "human_diagnostics_only",
+    "offline": true
+  },
+  "mcp_contract": {
+    "description": "Optional local MCP over stdio, explicit trust, no listening port by default.",
+    "transport": "stdio",
+    "transport_constraint": "no_socket",
+    "tool_registration": "explicit_user_enable_with_permissions_shown",
+    "arguments": "typed_json_schema_validated",
+    "results": "structured_json_never_executed",
+    "untrusted_content": "dataset_text_and_reports_treated_as_data",
+    "network_default": "disabled"
+  },
+  "trust_model": {
+    "builtin": "trusted_pinned_reviewed",
+    "third_party": "disabled_until_explicit_install_and_trust",
+    "filesystem_access": "none_by_default_explicit_preopen_only",
+    "network": "denied_by_default",
+    "isolation_claim_limit": "subprocess is not a security sandbox; OS-specific isolation only when actually enforced"
+  }
+}
