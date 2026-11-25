@@ -19,7 +19,7 @@ Consolidate all G1 workstream evidence (R01 feature audit, R02 numerical ecosyst
 | R06 | Versioned plot spec; exact full-data selection; f64-origin precision; 8 offline tests OK; renderer untested | prototype_tested, blocked |
 | R07 | Prototype validation harness; 19 tests OK; naive uncentered normal equations failed extreme scale (artifact recorded); NIST certified fixtures blocked | prototype_tested, blocked |
 | R08 | 9 journeys J1–J9, keyboard/accessibility requirements, terminology rules; G3/G4 acceptance criteria; no prototypes | documented |
-| R09 | NDJSON control-plane + subprocess handshake prototype; 9 tests OK (handshake, mismatch, timeout, cancel, crash, oversized); WASI/memory limits/SDK license blocked; hygiene defect: `research/results/R09/__pycache__/` (two .pyc files) committed in 9a90c2f with no .gitignore/guard test — noted, not fixed (out of R11 scope) | prototype_tested, blocked |
+| R09 | NDJSON control-plane + subprocess handshake prototype; 9 tests OK (handshake, mismatch, timeout, cancel, crash, oversized); WASI/memory limits/SDK license blocked; hygiene defect: `research/results/R09/__pycache__/` (two .pyc files) still tracked (verified via `git ls-files`) with no .gitignore/guard test — re-confirmed open after round-1; still not fixed (out of R11 scope) | prototype_tested, blocked |
 | R10 | Clean offline install matrix (Windows x86-64, Linux x86-64 AppImage, macOS arm64); threat model codified; GPL-3.0-or-later pending; SBOM via cargo-deny/about, blocked offline | documented, blocked |
 | R12 | DOE lifecycle contract; 17 tests OK (full/fractional 2^3, CCD, alias, D-efficiency, orthogonality self-consistency); PyDOE/AlgDesign not inspected; governance checklist | prototype_tested, blocked |
 
@@ -50,7 +50,7 @@ All items below require network, toolchain, hardware, or owner/legal action; non
 8. Plugin: Arrow IPC bulk framing/memory measurement, WASI/Wasmtime prototype, OS-level sandbox spike, Python SDK license audit (R09).
 9. Clean-machine install tests per target OS, graphics fallback performance, installer size/startup (R10, deferred to G3).
 10. Usability feedback from representative engineers (R08, deferred to G4).
-11. R09 tracked bytecode (`research/results/R09/__pycache__/host.cpython-314.pyc`, `test_ipc.cpython-314.pyc`) — index removal + disk deletion + .gitignore/guard test; OUT OF R11 SCOPE (requires R09 files; gate must hand back or widen scope).
+11. R09 tracked bytecode (`research/results/R09/__pycache__/host.cpython-314.pyc`, `test_ipc.cpython-314.pyc`) — OUT OF R11 SCOPE, STILL OPEN: the round-1 fix recorded but did not remove the blobs, add a .gitignore or add a guard test. Verified still tracked via `git ls-files research/results/R09/`. Requires research/results/R09/ files; must be handled in a follow-up workstream (index removal + disk deletion + .gitignore + tracked-bytecode guard test) or the gate must widen scope.
 12. GPL-3.0-or-later final legal decision (R10/R03, pending owner + legal review).
 13. Product name/trademark search (MASTER_PLAN unresolved).
 
@@ -76,7 +76,7 @@ No unilateral adoption. Owner must approve ADRs before production dependencies l
 | R07 NIST certified fixtures + V3 oracle | research/results/R07/ | Certified values recorded; V1/V3 evidence |
 | R12 external DOE validation | research/results/R12/ | Independent comparison values |
 | G2 owner review | architecture-decisions/ | ADR-0001..0005 approved or superseded with rationale |
-| R09 bytecode hygiene fix | research/results/R09/ | Remove tracked `__pycache__/*.pyc`, add `.gitignore` entry + tracked-bytecode guard test (out of R11 scope; must be done in a follow-up workstream) |
+| R09 bytecode hygiene fix | research/results/R09/ | Remove tracked `__pycache__/*.pyc`, add `.gitignore` entry + tracked-bytecode guard test (out of R11 scope; must be done in a follow-up workstream; currently still open) |
 
 ## Claim label summary
 
@@ -84,3 +84,8 @@ No unilateral adoption. Owner must approve ADRs before production dependencies l
 - source_inspected: R01 registry/graph checks; R05/R07/R09/R12 offline prototype runs.
 - prototype_tested: R02 stdlib baseline, R05 12 tests, R06 8 tests, R07 19 tests, R09 9 tests, R12 17 tests.
 - independently_verified: none across all workstreams; the gate verifies on merge.
+
+## Round-2 gate-fix note
+
+- `architecture-decisions/README.md` register realigned: previously listed 14 candidate rows (001–014) that do not exist and title-mismatched titles; now lists only the 5 existing ADRs (0001–0005) with matching titles, plus a note that the remaining topics remain open sub-decisions inside those ADRs.
+- R09 tracked bytecode remains OPEN; round-1 fix recorded it but did not remove the blobs. Not fixed here because research/results/R09/ is outside this task's allowed paths.
