@@ -1,0 +1,35 @@
+{
+  "policy_id": "R07/tolerance_policy",
+  "version": 1,
+  "status": "proposed",
+  "scope": "NIST StRD-style OLS & summary-stats fixtures (prototype; not a release baseline)",
+  "formula": "abs(actual - expected) <= atol + rtol * abs(expected)",
+  "exact_exact": {
+    "note": "Counts, IDs, row scopes must match exactly; never tolerance-checked.",
+    "fields": ["n", "rank", "included/excluded counts", "IDs", "row scope"]
+  },
+  "tolerances": {
+    "summary_stats.mean": {"atol": 1e-12, "rtol": 1e-9},
+    "summary_stats.variance_population": {"atol": 1e-12, "rtol": 1e-9},
+    "summary_stats.variance_sample": {"atol": 1e-12, "rtol": 1e-9},
+    "summary_stats.median": {"atol": 1e-15, "rtol": 1e-12},
+    "summary_stats.min_max": {"atol": 0.0, "rtol": 0.0},
+    "ols.coefficients": {"atol": 1e-9, "rtol": 1e-9},
+    "ols.residuals": {"atol": 1e-9, "rtol": 1e-6},
+    "ols.r_squared": {"atol": 1e-9, "rtol": 1e-6},
+    "ols.coefficients.extreme_scale_offset": {"atol": 1e-6, "rtol": 1e-9, "note": "offset >= 1e12; normal-equations centering required; NOT valid for uncentered implementations"}
+  },
+  "edge_cases": {
+    "collinearity": {"behavior": "not_estimable", "error": "NotEstimable", "note": "rank-deficient design must never return a numeric coefficient"},
+    "nan_inf": {"behavior": "invalid_input", "error": "InvalidInput", "note": "any NaN/Inf in x or y rejects the whole request"},
+    "constant_columns": {"behavior": "not_estimable", "error": "NotEstimable", "note": "zero-variance predictor rejected before fitting"},
+    "empty_dataset": {"behavior": "not_estimable", "error": "NotEstimable"},
+    "singleton": {"behavior": "partial_not_estimable", "note": "mean/median/min/max defined; sample variance/std are not estimable (NaN), reported explicitly"},
+    "more_predictors_than_rows": {"behavior": "not_estimable"},
+    "extreme_scales": {"behavior": "stable_centering_required", "note": "demean predictors and responses before normal-equation solve; bitwise equality never required"},
+    "near_zero_values": {"behavior": "separate_absolute_bounds", "note": "tail/near-zero ratios require explicit atol; relative-only bounds are forbidden"},
+    "extreme_tails": {"behavior": "log_probability_relative_error", "note": "log-probabilities and relative errors in tails, not raw probability bounds"}
+  },
+  "failure_policy": "Tolerances are preregistered; failures must not be fixed by widening tolerances without recorded scientific justification and re-review.",
+  "provenance_labels": ["documented", "source_inspected", "prototype_tested", "independently_verified"]
+}

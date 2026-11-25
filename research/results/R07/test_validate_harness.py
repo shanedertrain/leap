@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Unittest suite for the R07 offline validation harness."""
+import math
+import unittest
+
+import validate_harness as vh
+
+
+class TestTolerance(unittest.TestCase):
+    def test_within_abs(self):
+        self.assertTrue(vh.within(1.0, 1.0 + 1e-12, 1e-9, 0.0))
+        self.assertFalse(vh.within(1.0, 2.0, 1e-9, 0.0))
+
+    def test_within_nan_fails(self):
+        self.assertFalse(vh.within(float("nan"), 1.0, 1.0, 1.0))
+
+
+class TestSummaryStats(unittest.TestCase):
+    def test_known_values(self):
+        s = vh.summary_stats([1.0, 2.0, 3.0, 4.0, 5.0])
+        self.assertEqual(s.n, 5)
+        self.assertAlmostEqual(s.mean, 3.0, places=12)
+        self.assertAlmostEqual(s.variance_population, 2.0, places=12)
+        self.assertAlmostEqual(s.variance_sample, 2.5, places=12)
+        self.assertEqual(s.median, 3.0)
+
+    def test_empty_raises(self):
+        with self.assertRaises(vh.NotEstimable):
+            vh.summary_stats([])
+
+    def test_nan_raises(self):
+        with self.assertRaises(vh.InvalidInput):
+            vh.summary_stats([1.0, float("nan")])
+
+    def test_inf_raises(self):
+        with self.assertRaises(vh.InvalidInput):
+            vh.summary_stats([1.0, math.inf])
+
+
+class TestOLS(unittest.TestCase):
+    def test_exact_line(self):
+        res = vh.ols_fit([[1.0], [2.0], [3.0]], [2.0, 4.0, 6.0])
+        self.assertAlmostEqual(res.coefficients[0], 0.0, places=9)
+        self.assertAlmostEqual(res.coefficients[1], 2.0, places=9)
+        self.assertAlmostEqual(res.r_squared, 1.0, places=9)
+
+    def test_collinear_columns_not_estimable(self):
+        x = [[1.0, 2.0], [2.0, 4.0], [3.0, 6.0], [4.0, 8.0]]
+        y = [1.0, 2.0, 3.0, 4.0]
+        with self.assertRaises(vh.NotEstimable):
+            vh.ols_fit(x, y)
+
+    def test_constant_column_not_estimable(self):
+        x = [[1.0, 5.0], [2.0, 5.0], [3.0, 5.0], [4.0, 5.0]]
+        y = [1.0, 2.0, 3.0, 4.0]
+        with self.assertRaises(vh.NotEstimable):
+            vh.ols_fit(x, y)
+
+    def test_nan_y_raises(self):
+        with self.assertRaises(vh.InvalidInput):
+            vh.ols_fit([[1.0], [2.0], [3.0]], [1.0, float("nan"), 3.0])
+
+    def test_inf_x_raises(self):
+        with self.assertRaises(vh.InvalidInput):
+            vh.ols_fit([[1.0], [math.inf], [3.0]], [1.0, 2.0, 3.0])
+
+    def test_shape_mismatch_raises(self):
+        with self.assertRaises(vh.InvalidInput):
+            vh.ols_fit([[1.0], [2.0]], [1.0, 2.0, 3.0])
+
+    def test_empty_raises(self):
+        with self.assertRaises(vh.NotEstimable):
+            vh.ols_fit([], [])
+
+    def test_extreme_scale_offset(self):
+        res = vh.ols_fit(
+            [[1e12 + 1.0], [1e12 + 2.0], [1e12 + 3.0]],
+            [2.0, 4.0, 6.0],
+        )
+        self.assertAlmostEqual(res.coefficients[1], 2.0, places=6)
+        self.assertAlmostEqual(res.r_squared, 1.0, places=6)
+
+    def test_more_predictors_than_rows(self):
+        with self.assertRaises(vh.NotEstimable):
+            vh.ols_fit([[1.0, 2.0], [3.0, 4.0]], [1.0, 2.0])
+
+
+class TestFixtures(unittest.TestCase):
+    def test_all_fixtures_pass(self):
+        for r in vh.run_all():
+            self.assertTrue(r["passed"], f"fixture {r['name']} failed: {r['details']}")
+
+
+if __name__ == "__main__":
+    unittest.main()
