@@ -1,0 +1,133 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/r06/plot_spec_schema.json",
+  "title": "Declarative plot specification with linked brushing/selection contract",
+  "version": 1,
+  "description": "Backend-neutral, versioned plot specification. Drives on-screen rendering and publication export (SVG/PDF). Selection contract operates on stable row IDs with dataset version.",
+  "type": "object",
+  "required": ["spec_version", "dataset", "scope", "layers", "scales", "selection_contract", "precision", "export"],
+  "additionalProperties": false,
+  "properties": {
+    "spec_version": { "type": "integer", "minimum": 1 },
+    "dataset": {
+      "type": "object",
+      "required": ["dataset_id", "version"],
+      "additionalProperties": false,
+      "properties": {
+        "dataset_id": { "type": "string", "minLength": 1 },
+        "version": { "type": "integer", "minimum": 0 },
+        "fingerprint": { "type": "string", "description": "Hash of encoded data; required for reproducibility." }
+      }
+    },
+    "scope": {
+      "type": "object",
+      "required": ["row_ids"],
+      "additionalProperties": false,
+      "properties": {
+        "row_ids": { "type": "array", "items": { "type": "string" }, "description": "Stable logical IDs in display order; never positional." },
+        "row_count_total": { "type": "integer", "minimum": 0 },
+        "filter_description": { "type": "string" }
+      }
+    },
+    "layers": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "mark", "x", "y"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "mark": { "enum": ["scatter", "line", "bar", "histogram", "box", "ecdf", "qq", "residual", "other"] },
+          "x": { "$ref": "#/$defs/channel" },
+          "y": { "$ref": "#/$defs/channel" },
+          "color": { "$ref": "#/$defs/channel" },
+          "size": { "$ref": "#/$defs/channel" },
+          "facet": { "$ref": "#/$defs/channel" },
+          "fill": { "$ref": "#/$defs/channel" },
+          "uncertainty": {
+            "type": "object",
+            "properties": {
+              "kind": { "enum": ["band", "interval", "point"] },
+              "lower_column": { "type": "string" },
+              "upper_column": { "type": "string" }
+            }
+          },
+          "max_marks": { "type": "integer", "minimum": 1, "description": "Budget for display; beyond it an explicit decimation policy must apply." },
+          "decimation_policy": { "enum": ["none", "extrema_preserving", "uniform", "density"], "default": "none" }
+        }
+      }
+    },
+    "scales": {
+      "type": "object",
+      "required": ["x", "y"],
+      "additionalProperties": false,
+      "properties": {
+        "x": { "$ref": "#/$defs/scale" },
+        "y": { "$ref": "#/$defs/scale" }
+      }
+    },
+    "selection_contract": {
+      "type": "object",
+      "required": ["id_source", "origin", "semantics", "exact_against_full_data"],
+      "additionalProperties": false,
+      "properties": {
+        "id_source": { "type": "string", "description": "Stable row ID field; positional indices are forbidden." },
+        "origin": { "type": "object", "required": ["timestamp_origin_ns", "value_origin"], "additionalProperties": false, "properties": { "timestamp_origin_ns": { "type": ["integer", "null"] }, "value_origin": { "type": "number" } } },
+        "semantics": { "enum": ["replace", "additive", "subtractive"] },
+        "exact_against_full_data": { "const": true },
+        "dataset_version_bound": { "type": "boolean", "default": true },
+        "require_ack_for_expensive": { "type": "boolean", "default": true }
+      }
+    },
+    "precision": {
+      "type": "object",
+      "required": ["origin_subtraction", "retain_original"],
+      "additionalProperties": false,
+      "properties": {
+        "origin_subtraction": { "type": "boolean", "default": true, "description": "Subtract f64 origin before f32 conversion (e.g. (v - origin) to f32)." },
+        "retain_original": { "type": "boolean", "default": true, "description": "Tooltips/selection use original f64 coordinates." },
+        "selection_tolerance_f64": { "type": "number", "minimum": 0, "default": 1e-12 },
+        "timestamp_precision": { "enum": ["ns", "us", "ms"], "default": "ns" }
+      }
+    },
+    "export": {
+      "type": "object",
+      "required": ["formats", "dense_policy", "vector_text", "report_resolution"],
+      "additionalProperties": false,
+      "properties": {
+        "formats": { "type": "array", "items": { "enum": ["svg", "pdf", "png"] }, "minItems": 1 },
+        "dense_policy": { "enum": ["rasterize", "vector"], "default": "rasterize" },
+        "vector_text": { "type": "boolean", "default": true },
+        "report_resolution": { "type": "boolean", "default": true },
+        "include_legends_units_uncertainty": { "type": "boolean", "default": true },
+        "data_export": { "type": "array", "items": { "enum": ["csv", "tsv", "json"] }, "default": ["csv"] },
+        "accessible_labels": { "type": "boolean", "default": true }
+      }
+    }
+  },
+  "$defs": {
+    "channel": {
+      "type": "object",
+      "required": ["column"],
+      "additionalProperties": false,
+      "properties": {
+        "column": { "type": "string" },
+        "type": { "enum": ["continuous", "categorical", "temporal", "ordinal"], "default": "continuous" },
+        "aggregate": { "enum": ["mean", "median", "sum", "count", "min", "max", "first", "last", "none"], "default": "none" }
+      }
+    },
+    "scale": {
+      "type": "object",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "enum": ["linear", "log", "symlog", "time", "band", "point", "sqrt"] },
+        "domain": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+        "tick_count": { "type": "integer", "minimum": 2, "default": 5 },
+        "invert": { "type": "boolean", "default": false },
+        "units": { "type": "string" }
+      }
+    }
+  }
+}
