@@ -2,35 +2,57 @@
   "mission": "R04",
   "title": "Desktop prototypes",
   "date": "2026-11-23",
-  "evidence_policy": "No numeric scores are fabricated. Every score is null until a measured run exists; status reflects this sandbox (no network, no cargo/rustc). Weights follow TECHNOLOGY_SELECTION.md (correctness/fit 25%, performance/resource use 25%, maintenance/stability 15%, integration effort 15%, cross-platform UX 15%, build/package burden 5%).",
-  "candidates": ["egui/eframe+wgpu", "Densa", "GPUI"],
+  "evidence_policy": "No numeric scores are fabricated. Scores are null until a measured run on target hardware exists; statuses reflect this sandbox. The headless egui/egui_plot 0.31 prototype slice is `prototype_tested_headless_cpu` (see research/results/R04/egui_headless_results.json); it is NOT a GPU/wgpu measurement. Weights follow TECHNOLOGY_SELECTION.md (correctness/fit 25%, performance/resource use 25%, maintenance/stability 15%, integration effort 15%, cross-platform UX 15%, build/package burden 5%).",
+  "candidates": [
+    "egui/eframe+wgpu",
+    "Densa",
+    "GPUI"
+  ],
   "criteria": [
     {
       "id": "grid",
       "label": "Data grid (virtual rows/columns, headers, typed metadata, freeze panes, multi-cell paste)",
       "documented_notes": {
-        "egui/eframe+wgpu": "egui is an immediate-mode toolkit; grid/table is typically built on egui widgets or companion crates (e.g. rerun egui crates / egui_extras); not out of the box (documented, see repo UPSTREAM_REUSE.md).",
+        "egui/eframe+wgpu": "egui is an immediate-mode toolkit; grid/table is typically built on egui widgets or companion crates (e.g. rerun egui crates / egui_extras); not out of the box (documented, see repo UPSTREAM_REUSE.md). [prototype_tested_headless_cpu: headless slice (see headless_prototype); not a GPU/wgpu measurement]",
         "Densa": "Densa provides a paged grid with GridSource/GridModel and arrow adapters (documented in repo UPSTREAM_REUSE.md); distinct UI toolkit, inspect boundaries in R03.",
         "GPUI": "GPUI focuses on a GPU-rendered retained-mode UI with gpui-component docking/components; spreadsheet grid is not its primary feature (documented in repo UPSTREAM_REUSE.md)."
       },
       "scores": {
-        "egui/eframe+wgpu": {"score": null, "status": "not_measured_blocked_offline"},
-        "Densa": {"score": null, "status": "not_measured_blocked_offline"},
-        "GPUI": {"score": null, "status": "not_measured_blocked_offline"}
+        "egui/eframe+wgpu": {
+          "score": null,
+          "status": "prototype_tested_headless_cpu"
+        },
+        "Densa": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        },
+        "GPUI": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        }
       }
     },
     {
       "id": "editing",
       "label": "Cell editing / undo / clipboard TSV / atomic validation",
       "documented_notes": {
-        "egui/eframe+wgpu": "Requires custom edit handling; undo/redo not built in (documented).",
+        "egui/eframe+wgpu": "Requires custom edit handling; undo/redo not built in (documented). [prototype_tested_headless_cpu: headless slice (see headless_prototype); not a GPU/wgpu measurement]",
         "Densa": "Grid-oriented with incremental views; editing semantics to be verified in prototype (documented as unverified).",
         "GPUI": "Retained-mode editing possible via component crates; undo not built in (documented as unverified)."
       },
       "scores": {
-        "egui/eframe+wgpu": {"score": null, "status": "not_measured_blocked_offline"},
-        "Densa": {"score": null, "status": "not_measured_blocked_offline"},
-        "GPUI": {"score": null, "status": "not_measured_blocked_offline"}
+        "egui/eframe+wgpu": {
+          "score": null,
+          "status": "prototype_tested_headless_cpu"
+        },
+        "Densa": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        },
+        "GPUI": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        }
       }
     },
     {
@@ -42,51 +64,87 @@
         "GPUI": "gpui-component ships docking-style desktop components; verify current repo redirects (documented in repo UPSTREAM_REUSE.md)."
       },
       "scores": {
-        "egui/eframe+wgpu": {"score": null, "status": "not_measured_blocked_offline"},
-        "Densa": {"score": null, "status": "not_measured_blocked_offline"},
-        "GPUI": {"score": null, "status": "not_measured_blocked_offline"}
+        "egui/eframe+wgpu": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        },
+        "Densa": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        },
+        "GPUI": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        }
       }
     },
     {
       "id": "plots",
       "label": "Plots (scatter/line, rsplot/wgpu adapter, export SVG/PDF/PNG)",
       "documented_notes": {
-        "egui/eframe+wgpu": "Natural fit: rsplot/egui/wgpu is the leading candidate in TECHNOLOGY_SELECTION.md; export path needs a vector backend (documented).",
+        "egui/eframe+wgpu": "Natural fit: rsplot/egui/wgpu is the leading candidate in TECHNOLOGY_SELECTION.md; export path needs a vector backend (documented). [prototype_tested_headless_cpu: headless slice (see headless_prototype); not a GPU/wgpu measurement]",
         "Densa": "Plots/visualization not its primary role; would need adapter (documented).",
         "GPUI": "Requires custom plot rendering; wgpu-based rendering possible (documented as unverified)."
       },
       "scores": {
-        "egui/eframe+wgpu": {"score": null, "status": "not_measured_blocked_offline"},
-        "Densa": {"score": null, "status": "not_measured_blocked_offline"},
-        "GPUI": {"score": null, "status": "not_measured_blocked_offline"}
+        "egui/eframe+wgpu": {
+          "score": null,
+          "status": "prototype_tested_headless_cpu"
+        },
+        "Densa": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        },
+        "GPUI": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        }
       }
     },
     {
       "id": "linked_selection",
       "label": "Linked selection (grid<->plot region/brushing, cached <50ms p95)",
       "documented_notes": {
-        "egui/eframe+wgpu": "Requires custom selection state shared between grid and plot (documented).",
+        "egui/eframe+wgpu": "Requires custom selection state shared between grid and plot (documented). [prototype_tested_headless_cpu: headless slice (see headless_prototype); not a GPU/wgpu measurement]",
         "Densa": "Incremental views / frame handoff suggest data-driven updates; selection semantics unverified (documented).",
         "GPUI": "Retained-mode reactive state could support linking; unverified (documented)."
       },
       "scores": {
-        "egui/eframe+wgpu": {"score": null, "status": "not_measured_blocked_offline"},
-        "Densa": {"score": null, "status": "not_measured_blocked_offline"},
-        "GPUI": {"score": null, "status": "not_measured_blocked_offline"}
+        "egui/eframe+wgpu": {
+          "score": null,
+          "status": "prototype_tested_headless_cpu"
+        },
+        "Densa": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        },
+        "GPUI": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        }
       }
     },
     {
       "id": "accessibility",
       "label": "Accessibility (keyboard-first, screen readers, contrast, no color-only)",
       "documented_notes": {
-        "egui/eframe+wgpu": "Documented as supporting accessibility features; screen-reader coverage unverified for this context (repo docs).",
+        "egui/eframe+wgpu": "Documented as supporting accessibility features; screen-reader coverage unverified for this context (repo docs). [prototype_tested_headless_cpu: headless slice (see headless_prototype); not a GPU/wgpu measurement]",
         "Densa": "Accessibility support unverified for this context (repo docs).",
         "GPUI": "Accessibility/screen-reader support unverified for this context (repo docs)."
       },
       "scores": {
-        "egui/eframe+wgpu": {"score": null, "status": "not_measured_blocked_offline"},
-        "Densa": {"score": null, "status": "not_measured_blocked_offline"},
-        "GPUI": {"score": null, "status": "not_measured_blocked_offline"}
+        "egui/eframe+wgpu": {
+          "score": null,
+          "status": "prototype_tested_headless_cpu_labels_only"
+        },
+        "Densa": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        },
+        "GPUI": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        }
       }
     },
     {
@@ -98,9 +156,18 @@
         "GPUI": "DPI handling unverified for this context."
       },
       "scores": {
-        "egui/eframe+wgpu": {"score": null, "status": "not_measured_blocked_offline"},
-        "Densa": {"score": null, "status": "not_measured_blocked_offline"},
-        "GPUI": {"score": null, "status": "not_measured_blocked_offline"}
+        "egui/eframe+wgpu": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        },
+        "Densa": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        },
+        "GPUI": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        }
       }
     },
     {
@@ -112,9 +179,18 @@
         "GPUI": "Fallback path unverified."
       },
       "scores": {
-        "egui/eframe+wgpu": {"score": null, "status": "not_measured_blocked_offline"},
-        "Densa": {"score": null, "status": "not_measured_blocked_offline"},
-        "GPUI": {"score": null, "status": "not_measured_blocked_offline"}
+        "egui/eframe+wgpu": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        },
+        "Densa": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        },
+        "GPUI": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        }
       }
     },
     {
@@ -126,19 +202,28 @@
         "GPUI": "Offline build feasibility unverified; repo redirects/maturity unverified (documented)."
       },
       "scores": {
-        "egui/eframe+wgpu": {"score": null, "status": "not_measured_blocked_offline"},
-        "Densa": {"score": null, "status": "not_measured_blocked_offline"},
-        "GPUI": {"score": null, "status": "not_measured_blocked_offline"}
+        "egui/eframe+wgpu": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        },
+        "Densa": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        },
+        "GPUI": {
+          "score": null,
+          "status": "not_measured_blocked_offline"
+        }
       }
     }
   ],
   "mandatory_pass_fail": {
     "offline_operation": "not_verified_blocked_offline",
     "legal_compatibility": "not_verified_blocked_offline_license_audit_pending",
-    "no_data_loss": "not_verified_blocked_offline",
-    "correctness": "not_verified_blocked_offline",
+    "no_data_loss": "partially_prototype_tested_headless_cpu_undo_redo_restores_exact_values_no_full_validation",
+    "correctness": "partially_prototype_tested_headless_cpu_ols_synthetic_fixture_no_validation_study",
     "local_cpu_analytical_path": "not_verified_blocked_offline",
-    "accessible_basic_workflow": "not_verified_blocked_offline",
+    "accessible_basic_workflow": "partially_prototype_tested_headless_cpu_labels_and_keyboard_nav_no_screen_reader_no_display",
     "target_os_feasibility": "not_verified_blocked_offline",
     "replaceable_boundary": "not_verified_blocked_offline"
   },
@@ -147,5 +232,37 @@
     "Densa": null,
     "GPUI": null,
     "note": "Weights 25/25/15/15/15/5 per TECHNOLOGY_SELECTION.md; totals are null until measured. Do not interpret null as a zero or a win."
+  },
+  "headless_prototype": {
+    "candidate": "egui/eframe+wgpu",
+    "state": "prototype_tested_headless_cpu",
+    "crate": "prototypes/r04-desktop-ui",
+    "crate_version": "0.1.0",
+    "egui_version": "0.31",
+    "egui_plot_version": "0.31",
+    "raw_results": "research/results/R04/egui_headless_results.json",
+    "headless_cpu_metrics_ms": {
+      "min": 26.07,
+      "mean": 29.3,
+      "p50": 28.25,
+      "p95": 36.36,
+      "p99": 49.12,
+      "max": 49.12,
+      "frames": 100,
+      "warmup": 10,
+      "screen_size": [
+        1280.0,
+        800.0
+      ]
+    },
+    "scope": "100k-row virtualized grid (30 rows / 180 cells rendered per frame at 1280x800), cell edit + undo/redo with stale-model indicator, linked scatter + histogram sharing explicit row-ID selection, keyboard navigation state, accessibility labels (WidgetInfo::labeled). No windowing/GPU/display. Latency is headless CPU and is NOT representative of GPU wgpu frame pacing.",
+    "tests": "prototypes/r04-desktop-ui/tests/headless_frames.rs (8 tests, incl. 100-frame latency run)",
+    "note": "NOT a target-hardware GPU/wgpu measurement. No Densa or GPUI prototype was built. Not an offline-build proof. No screen-reader verification."
+  },
+  "summary": {
+    "egui/eframe+wgpu": "Headless prototype run executed (see headless_prototype). Scores remain null pending target-hardware GPU/wgpu measurement and harness spec execution.",
+    "Densa": "not_measured_blocked_offline",
+    "GPUI": "not_measured_blocked_offline",
+    "note": "Weights 25/25/15/15/15/5 per TECHNOLOGY_SELECTION.md; weighted totals remain null. Do not interpret null as a zero or a win."
   }
 }
