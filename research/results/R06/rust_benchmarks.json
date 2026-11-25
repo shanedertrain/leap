@@ -1,0 +1,71 @@
+{
+  "brush_100k": {
+    "exact_match": true,
+    "iterations": [
+      {
+        "elapsed_ms": 2.279474,
+        "selected": 10682
+      },
+      {
+        "elapsed_ms": 2.228098,
+        "selected": 10682
+      },
+      {
+        "elapsed_ms": 2.195817,
+        "selected": 10682
+      },
+      {
+        "elapsed_ms": 2.17942,
+        "selected": 10682
+      },
+      {
+        "elapsed_ms": 1.451851,
+        "selected": 10682
+      },
+      {
+        "elapsed_ms": 1.462389,
+        "selected": 10682
+      },
+      {
+        "elapsed_ms": 1.439999,
+        "selected": 10682
+      },
+      {
+        "elapsed_ms": 1.467396,
+        "selected": 10682
+      },
+      {
+        "elapsed_ms": 1.4888080000000001,
+        "selected": 10682
+      },
+      {
+        "elapsed_ms": 1.449546,
+        "selected": 10682
+      }
+    ],
+    "selected_rows": 10682
+  },
+  "dataset": {
+    "generator": "deterministic LCG (6364136223846793005, 1442695040888963407)",
+    "rows": 100000,
+    "x": "epoch_ns + i * 1_000_000 ns (1 ms steps), stored as f64",
+    "y": "value_origin + uniform(1e-6..3e-6) (i.e. 1e9 + 1e-6 .. 1e9 + 3e-6)"
+  },
+  "environment": "linux",
+  "svg_export": {
+    "bytes": 73080,
+    "deterministic_repeat": true,
+    "mark": "line",
+    "points": 1000,
+    "render_ms": 3.517067
+  },
+  "svg_export_scatter": {
+    "bytes": 157000,
+    "deterministic_repeat": true,
+    "mark": "scatter",
+    "points": 1000,
+    "render_ms": 5.528924
+  },
+  "toolchain": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
+  "profile": "dev (cargo run, unoptimized)"
+}
