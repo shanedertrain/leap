@@ -1,12 +1,22 @@
 //! LEAP (Linked Exploratory Analysis & Plotting) statistical engine crate (GPL-3.0-or-later).
 pub mod anova;
+pub mod capability;
 pub mod contingency;
 pub mod descriptives;
 pub mod diagnostics;
 pub mod distribution;
+pub mod doe_desirability;
+pub mod doe_factorial;
+pub mod doe_optimal;
+pub mod doe_rsm;
+pub mod gage_rr;
 pub mod glm;
+pub mod lifetest;
 pub mod multivariate;
 pub mod nonparametric;
 pub mod ols;
 pub mod profiler;
+pub mod reliability_models;
+pub mod spc;
+pub mod survival;
 pub mod ttest;

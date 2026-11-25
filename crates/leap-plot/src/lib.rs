@@ -3,5 +3,8 @@ pub mod boxplot;
 pub mod brush;
 pub mod builder;
 pub mod charts;
+pub mod doe_plot;
 pub mod matrix;
+pub mod reliability_plot;
+pub mod spc_plot;
 pub mod svg;
