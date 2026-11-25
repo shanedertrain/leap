@@ -30,6 +30,7 @@ use leap_data::project::{
     AnalysisRecord, CrashPoint, Project, ProjectError, ProjectStore, SelectionRecord,
 };
 use leap_data::query::{filter_batch, sort_batch, Predicate, SortOrder};
+use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 
 // ---------------------------------------------------------------------------
@@ -374,6 +375,49 @@ fn crash_does_not_leak_orphan_object_past_reopen() {
         assert_eq!(objects.len(), 1, "orphan object should be cleaned on reopen ({crash_point:?})");
         let tmp: Vec<_> = std::fs::read_dir(dir.path().join("tmp")).unwrap().collect();
         assert!(tmp.is_empty(), "staged files should be cleaned on reopen ({crash_point:?})");
+    }
+}
+
+#[test]
+fn crash_recovery_leaves_manifest_and_committed_object_intact() {
+    // "Zero data corruption" at rest: after a simulated crash the committed
+    // manifest must pass SQLite's own integrity check, and the object it
+    // references must still hash to the recorded parquet_hash. `open()` checks
+    // the checksum too; inspecting the bytes here additionally proves nothing
+    // was rewritten in place rather than replaced.
+    for crash_point in all_crash_points() {
+        let dir = tempdir().unwrap();
+        let store = ProjectStore::new(dir.path());
+        let v1 = variant_project(1, 1);
+        store.save(&v1).unwrap();
+
+        let v2 = variant_project(2, 101);
+        let err = store.save_with_crash_point(&v2, Some(crash_point)).unwrap_err();
+        assert!(matches!(err, ProjectError::CrashInjected));
+
+        // The manifest must not be torn or corrupted by an interrupted commit.
+        let conn = rusqlite::Connection::open(dir.path().join("metadata.sqlite")).unwrap();
+        let integrity: String =
+            conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(integrity, "ok", "manifest corrupted after crash at {crash_point:?}");
+
+        // The pointer still names the prior committed version and object.
+        let (hash, version): (String, i64) = conn
+            .query_row(
+                "SELECT parquet_hash, version_id FROM snapshots WHERE version_id = \
+                 (SELECT CAST(value AS INTEGER) FROM meta WHERE key='current_version')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(version, 1, "current version changed after crash at {crash_point:?}");
+
+        // The bytes on disk are exactly what the manifest committed.
+        let obj = dir.path().join("objects").join(format!("{hash}.parquet"));
+        assert!(obj.exists(), "committed object missing after crash at {crash_point:?}");
+        let bytes = std::fs::read(&obj).unwrap();
+        let actual = format!("{:x}", Sha256::digest(&bytes));
+        assert_eq!(actual, hash, "committed object bytes changed after crash at {crash_point:?}");
     }
 }
 
