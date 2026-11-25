@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=LEAP
+GenericName=Statistical Exploration
+Comment=Linked Exploratory Analysis & Plotting — offline statistical workbench
+Exec=leap
+Icon=leap
+Terminal=false
+Categories=Science;Math;DataVisualization;
+MimeType=text/csv;application/vnd.apache.parquet;
+Keywords=statistics;data;regression;plot;analysis;
+StartupNotify=true
