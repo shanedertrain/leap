@@ -1,0 +1,13 @@
+[package]
+name = "leap-stats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+leap-core.workspace = true
+faer.workspace = true
+statrs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

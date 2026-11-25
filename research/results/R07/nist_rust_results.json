@@ -53,11 +53,11 @@
         "max_abs_residual": 2.3523781286601206,
         "method": "svd_centered"
       },
-      "plain_qr_ms": 0.40354399999999996,
-      "plain_svd_ms": 0.769445,
-      "centered_qr_ms": 0.323848,
-      "centered_svd_ms": 0.677023,
-      "parser_ms": 1.439691,
+      "plain_qr_ms": 0.07732900000000001,
+      "plain_svd_ms": 0.155669,
+      "centered_qr_ms": 0.059059,
+      "centered_svd_ms": 0.12330899999999999,
+      "parser_ms": 0.25301799999999997,
       "note": "plain QR adequate for single-predictor polynomial model (coef rel err 4.719e-14); centering also works (coef rel err 2.639e-13)"
     },
     {
@@ -98,11 +98,11 @@
         "max_abs_residual": 0.00044684022556323866,
         "method": "svd_centered"
       },
-      "plain_qr_ms": 0.519251,
-      "plain_svd_ms": 1.151502,
-      "centered_qr_ms": 0.5596009999999999,
-      "centered_svd_ms": 1.1029799999999998,
-      "parser_ms": 1.363129,
+      "plain_qr_ms": 0.113189,
+      "plain_svd_ms": 0.227438,
+      "centered_qr_ms": 0.111069,
+      "centered_svd_ms": 0.209219,
+      "parser_ms": 0.252878,
       "note": "plain QR adequate for single-predictor polynomial model (coef rel err 1.054e-12); centering also works (coef rel err 6.368e-13)"
     },
     {
@@ -129,11 +129,11 @@
       },
       "centered_qr": null,
       "centered_svd": null,
-      "plain_qr_ms": 1.0997979999999998,
-      "plain_svd_ms": 3.093756,
+      "plain_qr_ms": 0.213138,
+      "plain_svd_ms": 0.669814,
       "centered_qr_ms": 0.0,
       "centered_svd_ms": 0.0,
-      "parser_ms": 1.145235,
+      "parser_ms": 0.22887800000000003,
       "note": "multi-predictor linear model; plain QR coef rel err 5.166e-14, plain SVD coef rel err 4.524e-10"
     },
     {
@@ -174,11 +174,11 @@
         "max_abs_residual": 0.00880438322542465,
         "method": "svd_centered"
       },
-      "plain_qr_ms": 3.6102130000000003,
-      "plain_svd_ms": 5.608826,
-      "centered_qr_ms": 3.5854939999999997,
-      "centered_svd_ms": 4.744345,
-      "parser_ms": 2.116258,
+      "plain_qr_ms": 0.794053,
+      "plain_svd_ms": 1.944515,
+      "centered_qr_ms": 1.19437,
+      "centered_svd_ms": 2.233232,
+      "parser_ms": 0.41650699999999996,
       "note": "Filip (degree 10, n=82): plain uncentered QR unacceptable (coef rel err 3.433e-8); plain uncentered SVD fails worse (coef rel err 1.074e0, rank-truncated); centering + QR is the stable path (coef rel err 3.212e-14); centering + SVD also works (coef rel err 2.237e-14)"
     },
     {
@@ -219,11 +219,11 @@
         "max_abs_residual": 1.6880221664905548e-9,
         "method": "svd_centered"
       },
-      "plain_qr_ms": 0.423866,
-      "plain_svd_ms": 1.143842,
-      "centered_qr_ms": 0.506161,
-      "centered_svd_ms": 1.176138,
-      "parser_ms": 0.426623,
+      "plain_qr_ms": 0.185389,
+      "plain_svd_ms": 0.527065,
+      "centered_qr_ms": 0.227868,
+      "centered_svd_ms": 0.537596,
+      "parser_ms": 0.186828,
       "note": "plain QR adequate for single-predictor polynomial model (coef rel err 3.584e-10); centering also works (coef rel err 6.112e-10)"
     }
   ],
@@ -234,8 +234,8 @@
       "rel_error_mean": 2.3503001315166055e-15,
       "rel_error_sd": 1.0841495908186853e-15,
       "rel_error_lag1": 1.6365348659874412e-14,
-      "wall_ms": 0.24241900000000002,
-      "parser_ms": 10.530626
+      "wall_ms": 0.132239,
+      "parser_ms": 5.4418560000000005
     },
     {
       "dataset": "Michelso",
@@ -243,8 +243,8 @@
       "rel_error_mean": 1.8957133196468668e-16,
       "rel_error_sd": 4.146972514263368e-13,
       "rel_error_lag1": 3.33979853584577e-14,
-      "wall_ms": 0.005130999999999999,
-      "parser_ms": 0.268569
+      "wall_ms": 0.0034300000000000003,
+      "parser_ms": 0.136408
     },
     {
       "dataset": "NumAcc1",
@@ -252,8 +252,8 @@
       "rel_error_mean": 0.0,
       "rel_error_sd": 0.0,
       "rel_error_lag1": 0.0,
-      "wall_ms": 0.000376,
-      "parser_ms": 0.094299
+      "wall_ms": 0.00013,
+      "parser_ms": 0.0484
     },
     {
       "dataset": "NumAcc4",
@@ -261,8 +261,8 @@
       "rel_error_mean": 1.8626451119780548e-16,
       "rel_error_sd": 5.589050194876322e-9,
       "rel_error_lag1": 1.864185593790767e-11,
-      "wall_ms": 0.046429,
-      "parser_ms": 2.381152
+      "wall_ms": 0.026109999999999998,
+      "parser_ms": 1.17739
     }
   ],
   "anova": [
@@ -274,8 +274,8 @@
       "rel_error_r_squared": 3.560288082920011e-13,
       "rel_error_residual_sd": 3.866939372964443e-14,
       "actual_p_value": 0.34944749340237413,
-      "wall_ms": 0.006291000000000001,
-      "parser_ms": 0.314228
+      "wall_ms": 0.0038399999999999997,
+      "parser_ms": 0.169349
     },
     {
       "dataset": "SmLs01",
@@ -285,8 +285,8 @@
       "rel_error_r_squared": 3.4496215407995945e-15,
       "rel_error_residual_sd": 0.0,
       "actual_p_value": 2.5832643372685834e-22,
-      "wall_ms": 0.01129,
-      "parser_ms": 1.251198
+      "wall_ms": 0.0088,
+      "parser_ms": 0.654154
     }
   ]
 }

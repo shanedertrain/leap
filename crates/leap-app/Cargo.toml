@@ -1,0 +1,23 @@
+[package]
+name = "leap-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "leap-desktop"
+path = "src/main.rs"
+
+[dependencies]
+leap-core.workspace = true
+leap-data.workspace = true
+leap-stats.workspace = true
+leap-plot.workspace = true
+egui.workspace = true
+egui_plot.workspace = true
+eframe.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

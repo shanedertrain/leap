@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
+  "crates/leap-core",
+  "crates/leap-data",
+  "crates/leap-stats",
+  "crates/leap-plot",
+  "crates/leap-cli",
+  "crates/leap-app",
   "prototypes/bench-fixtures",
   "prototypes/r02-numerics",
   "prototypes/r04-desktop-ui",
@@ -14,6 +20,10 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
+leap-core = { path = "crates/leap-core" }
+leap-data = { path = "crates/leap-data" }
+leap-stats = { path = "crates/leap-stats" }
+leap-plot = { path = "crates/leap-plot" }
 arrow = { version = "55", default-features = false, features = ["prettyprint", "ipc", "csv"] }
 parquet = { version = "55", default-features = false, features = ["arrow", "snap", "zstd"] }
 rusqlite = { version = "0.35", features = ["bundled"] }
@@ -21,7 +31,10 @@ faer = "0.21"
 statrs = "0.18"
 egui = "0.31"
 egui_plot = "0.31"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 plotters = { version = "0.3", default-features = false, features = ["svg_backend", "line_series", "point_series"] }
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 csv = "1"
