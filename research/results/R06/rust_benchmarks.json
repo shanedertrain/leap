@@ -3,43 +3,43 @@
     "exact_match": true,
     "iterations": [
       {
-        "elapsed_ms": 2.1459029999999997,
+        "elapsed_ms": 2.279474,
         "selected": 10682
       },
       {
-        "elapsed_ms": 1.6769930000000002,
+        "elapsed_ms": 2.228098,
         "selected": 10682
       },
       {
-        "elapsed_ms": 1.680028,
+        "elapsed_ms": 2.195817,
         "selected": 10682
       },
       {
-        "elapsed_ms": 1.6821430000000002,
+        "elapsed_ms": 2.17942,
         "selected": 10682
       },
       {
-        "elapsed_ms": 1.696831,
+        "elapsed_ms": 1.451851,
         "selected": 10682
       },
       {
-        "elapsed_ms": 1.652141,
+        "elapsed_ms": 1.462389,
         "selected": 10682
       },
       {
-        "elapsed_ms": 1.618613,
+        "elapsed_ms": 1.439999,
         "selected": 10682
       },
       {
-        "elapsed_ms": 1.439047,
+        "elapsed_ms": 1.467396,
         "selected": 10682
       },
       {
-        "elapsed_ms": 1.5380719999999999,
+        "elapsed_ms": 1.4888080000000001,
         "selected": 10682
       },
       {
-        "elapsed_ms": 1.50405,
+        "elapsed_ms": 1.449546,
         "selected": 10682
       }
     ],
@@ -55,7 +55,17 @@
   "svg_export": {
     "bytes": 73080,
     "deterministic_repeat": true,
+    "mark": "line",
     "points": 1000,
-    "render_ms": 3.616621
-  }
+    "render_ms": 3.517067
+  },
+  "svg_export_scatter": {
+    "bytes": 157000,
+    "deterministic_repeat": true,
+    "mark": "scatter",
+    "points": 1000,
+    "render_ms": 5.528924
+  },
+  "toolchain": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
+  "profile": "dev (cargo run, unoptimized)"
 }

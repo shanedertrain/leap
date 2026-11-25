@@ -309,14 +309,20 @@ impl PlotSpec {
             return Err(SpecError("export.formats must not be empty".into()));
         }
         if let Some([a, b]) = self.scales.x.domain
-            && a.partial_cmp(&b).is_none_or(|o| o != std::cmp::Ordering::Less)
+            && a.partial_cmp(&b)
+                .is_none_or(|o| o != std::cmp::Ordering::Less)
         {
-            return Err(SpecError("scales.x.domain must be [min, max] with min < max".into()));
+            return Err(SpecError(
+                "scales.x.domain must be [min, max] with min < max".into(),
+            ));
         }
         if let Some([a, b]) = self.scales.y.domain
-            && a.partial_cmp(&b).is_none_or(|o| o != std::cmp::Ordering::Less)
+            && a.partial_cmp(&b)
+                .is_none_or(|o| o != std::cmp::Ordering::Less)
         {
-            return Err(SpecError("scales.y.domain must be [min, max] with min < max".into()));
+            return Err(SpecError(
+                "scales.y.domain must be [min, max] with min < max".into(),
+            ));
         }
         Ok(())
     }
@@ -351,10 +357,7 @@ pub struct OriginTransform {
 
 impl OriginTransform {
     pub fn new(origin_x: f64, origin_y: f64) -> Self {
-        Self {
-            origin_x,
-            origin_y,
-        }
+        Self { origin_x, origin_y }
     }
 
     /// Build from a spec using its `selection_contract.origin` — the same
@@ -555,15 +558,38 @@ pub fn render_svg(
             .draw()
             .map_err(|e| SvgError::Backend(e.to_string()))?;
 
-        // Background series for all points.
-        let line_points: Vec<(f64, f64)> =
+        // Background geometry is drawn per layer according to its mark: an
+        // ordered line connects points in display order, while a scatter mark
+        // draws an unconnected point cloud (never a connecting line).
+        let background: Vec<(f64, f64)> =
             projected.iter().map(|&(px, py, _, _)| (px, py)).collect();
-        let line_style = ShapeStyle::from(RGBColor(0x33, 0x66, 0xbb)).stroke_width(1);
-        chart
-            .draw_series(LineSeries::new(line_points.clone(), line_style))
-            .map_err(|e| SvgError::Backend(e.to_string()))?;
+        const LINE_COLOR: RGBColor = RGBColor(0x33, 0x66, 0xbb);
+        const SCATTER_COLOR: RGBColor = RGBColor(0x22, 0x88, 0x44);
+        for layer in &spec.layers {
+            match layer.mark {
+                Mark::Line => {
+                    let style = ShapeStyle::from(LINE_COLOR).stroke_width(1);
+                    chart
+                        .draw_series(LineSeries::new(background.iter().copied(), style))
+                        .map_err(|e| SvgError::Backend(e.to_string()))?;
+                }
+                Mark::Scatter => {
+                    let style = SCATTER_COLOR.filled();
+                    chart
+                        .draw_series(PointSeries::of_element(
+                            background.iter().copied(),
+                            1,
+                            style,
+                            &|coord, size, style| Circle::new(coord, size, style),
+                        ))
+                        .map_err(|e| SvgError::Backend(e.to_string()))?;
+                }
+                // `validate` rejects other marks before rendering.
+                _ => {}
+            }
+        }
 
-        // Selection highlight: distinct color, drawn last.
+        // Selection highlight over any mark: distinct color, drawn last.
         let selected: Vec<(f64, f64)> = projected
             .iter()
             .filter(|&&(_, _, _, sel)| sel)
@@ -596,7 +622,9 @@ mod tests {
         // Deterministic LCG-derived synthetic data (no rand crate in scope).
         let mut state = 0x1234_5678_9abc_def0u64;
         let mut next = || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (state >> 11) as f64 / (1u64 << 53) as f64
         };
         (0..n)
@@ -840,6 +868,61 @@ mod tests {
         assert!(svg1.contains("x [ns]"));
         assert!(svg1.contains("y [mV]"));
         assert!(svg1.contains("R06 prototype"));
+    }
+
+    fn line_series_paths(svg: &str) -> usize {
+        svg.lines()
+            .filter(|line| line.contains("<polyline") && line.contains("stroke=\"#3366BB\""))
+            .count()
+    }
+
+    fn scatter_point_marks(svg: &str) -> usize {
+        svg.matches("fill=\"#228844\"").count()
+    }
+
+    #[test]
+    fn scatter_mark_draws_points_without_connecting_line() {
+        let points = synthetic_points(64, 1_700_000_000_000_000_000, 1e9);
+        let mut spec = base_spec();
+        spec.layers[0].mark = Mark::Scatter;
+        let selected = [points[10].row_id];
+        let opts = SvgRenderOptions {
+            width: 320,
+            height: 240,
+            title: "scatter",
+            selected: &selected,
+        };
+        let svg = render_svg(&spec, &points, &opts).unwrap();
+
+        // Every background point is drawn as an unconnected point mark, and no
+        // line-series path connects them.
+        assert_eq!(scatter_point_marks(&svg), points.len());
+        assert_eq!(
+            line_series_paths(&svg),
+            0,
+            "scatter mark must not emit a connecting line path"
+        );
+        // The selected subset is still highlighted.
+        assert_eq!(svg.matches("fill=\"#CC3322\"").count(), selected.len());
+    }
+
+    #[test]
+    fn line_mark_draws_ordered_path_without_scatter_cloud() {
+        let points = synthetic_points(64, 1_700_000_000_000_000_000, 1e9);
+        let spec = base_spec(); // base mark is line
+        assert_eq!(spec.layers[0].mark, Mark::Line);
+        let selected = [points[10].row_id];
+        let opts = SvgRenderOptions {
+            width: 320,
+            height: 240,
+            title: "line",
+            selected: &selected,
+        };
+        let svg = render_svg(&spec, &points, &opts).unwrap();
+
+        assert_eq!(line_series_paths(&svg), 1);
+        assert_eq!(scatter_point_marks(&svg), 0);
+        assert_eq!(svg.matches("fill=\"#CC3322\"").count(), selected.len());
     }
 
     #[test]
