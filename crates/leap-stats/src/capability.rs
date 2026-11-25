@@ -778,16 +778,6 @@ mod tests {
         assert!((ppk2.unwrap() - 0.5).abs() < 1e-12);
     }
 
-#[test]
-fn dbg_chi() {
-    let chi = ChiSquared::new(2.0).unwrap();
-    println!("lo={:.17} hi={:.17}", chi.inverse_cdf(0.025), chi.inverse_cdf(0.975));
-    let data = vec![1.0, 2.0, 3.0];
-    let spec = SpecLimits::new(Some(0.0), Some(8.0)).unwrap();
-    let nc = overall_capability(&data, &spec, None).unwrap();
-    println!("ci={:?} pp={}", nc.pp_exact_ci, nc.pp.unwrap());
-}
-
     #[test]
     fn subgroup_sigma_range() {
         // subgroup size 4, Rbar = 2.0 -> sigma = 2/2.059
