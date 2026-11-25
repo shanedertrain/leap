@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "workstream": "R12",
+  "status": "proposed-research-fixture",
+  "lifecycle": [
+    {"stage": "specify", "summary": "objective/responses, factors, ranges/levels, units, feasible combinations, constraints, blocks, cost, run budget, desired terms, replicates/center points, randomization restrictions"},
+    {"stage": "validate", "summary": "validate constraints and estimability; warn when run budget cannot support requested model"},
+    {"stage": "generate", "summary": "generate design; evaluate; compare alternatives; seed randomization; separate standard vs actual execution order"},
+    {"stage": "execute", "summary": "export run sheet; record responses, missing runs, deviations, repeats, blocking; preserve generated design identity"},
+    {"stage": "fit", "summary": "fit model (whole-plot error strata for split-plot); diagnose residuals/interactions; account for lack of fit and replication"},
+    {"stage": "profile", "summary": "profile and optimize single/multiple responses over feasible settings with uncertainty and explicit desirability weights; report extrapolation"},
+    {"stage": "augment", "summary": "plan confirmatory runs; augment existing design without losing prior observations"}
+  ],
+  "factor_coding": {
+    "units": ["natural", "coded"],
+    "coded_range": [-1.0, 1.0],
+    "coded_convention": "coded = (natural - center) / half_range; CCD axial points use +/-alpha, centers use 0",
+    "factor_types": ["continuous", "discrete", "ordinal", "categorical", "mixture"],
+    "distinctions": ["design variables", "nuisance factors", "observed covariates", "hard-to-change factors"],
+    "persisted_fields": ["factor_order", "natural_and_coded_units", "ranges_levels_units", "constraints", "seed", "algorithm_and_version", "term_matrix", "run_order", "block_ids", "design_provenance"]
+  },
+  "model_contract": {
+    "terms": ["intercept", "main_effects", "two_factor_interactions", "quadratics", "three_factor_interactions"],
+    "estimability": "rank of factor-term matrix must be full; deficiency reported, not silently discarded",
+    "design_evaluation": ["rank/estimability", "alias_matrix", "confounding", "degrees_of_freedom", "efficiency_relative_to_reference", "prediction_variance", "leverage", "space_filling", "constraint_feasibility"],
+    "assumptions": "stated coded model and weighting domain must be recorded with every efficiency/power claim"
+  },
+  "alias_structure": {
+    "fractional_factorial": "defining relation from generators; a term's aliases are its products with all defining words",
+    "full_factorial": "no aliases among isolated two-level terms; interactions aliased with defining relation only",
+    "resolution": "resolution = shortest word in the defining relation; must be reported with fractional designs"
+  },
+  "profiler_contract": {
+    "inputs": ["feasible_region", "explicit_desirability_weights", "response_model", "uncertainty_estimates"],
+    "outputs": ["feasible_opt_settings", "predicted_response", "uncertainty", "extrapolation_flags", "desirability_report"],
+    "safety": "must report extrapolation beyond design space; must not return silently deficient/infeasible runs"
+  },
+  "classical_designs_supported": ["full_factorial", "fractional_factorial", "ccd"],
+  "deferred": ["lat-h cube", "box-behnken", "plackett-burman", "definitive-screening", "optimal-D/A/I", "mixture", "split-plot", "sequential/bayesian"],
+  "provenance": {
+    "algorithm": "research/results/R12/doe_design.py",
+    "algorithm_version": "0.1.0-research-prototype",
+    "license_note": "research fixture; no upstream code vendored"
+  }
+}
