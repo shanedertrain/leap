@@ -1,0 +1,97 @@
+{
+  "workstream": "R10",
+  "title": "Packaging, security & licensing threat model",
+  "status": "research-proposal",
+  "version": 1,
+  "claims": {
+    "documented": "Derived from SECURITY.md, PACKAGING.md, LICENSING.md, UPSTREAM_REUSE.md without re-verification"
+  },
+  "assets": [
+    "user datasets",
+    "experiment designs",
+    "model and result files",
+    "project history",
+    "optional credentials",
+    "release signing keys"
+  ],
+  "trust_boundaries": [
+    "file import and archive (CSV/Excel/Parquet/IPC/project format)",
+    "formula parser and expression language",
+    "project schema and version compatibility",
+    "plugin subprocess and IPC",
+    "optional AI / MCP integrations",
+    "GPU and native dependencies",
+    "installer and update channel"
+  ],
+  "threats": [
+    {
+      "id": "T01",
+      "name": "Malformed import / parser bug",
+      "mitigation": "Bound size/nesting/allocation; type validation; cancellation-safe import; fuzz parser",
+      "test": "adversarial import corpus + fuzzing before alpha"
+    },
+    {
+      "id": "T02",
+      "name": "Archive traversal / symlink / zip bomb",
+      "mitigation": "Canonical containment; reject absolute/parent paths and links; size/file-count/ratio limits",
+      "test": "hostile archive corpus"
+    },
+    {
+      "id": "T03",
+      "name": "Untrusted project or model",
+      "mitigation": "Versioned schema; no pickle or executable payloads; never autorun; reject incompatible content",
+      "test": "hostile project fixtures"
+    },
+    {
+      "id": "T04",
+      "name": "Formula / SQL misuse",
+      "mitigation": "Restricted AST and function allowlist; read-only scoped SQL by default; no file/network/extension loading without explicit permission",
+      "test": "formula/SQL abuse corpus"
+    },
+    {
+      "id": "T05",
+      "name": "Plugin access or hang",
+      "mitigation": "Trust prompt; capability checks; controlled env; bounded IPC; timeout; isolation only as OS-verified",
+      "test": "hang/fork/escape rework tests"
+    },
+    {
+      "id": "T06",
+      "name": "AI prompt injection",
+      "mitigation": "Treat data as data; user approval for destructive/external actions; no ambient secrets",
+      "test": "injection corpus in prompts/context"
+    },
+    {
+      "id": "T07",
+      "name": "Resource exhaustion",
+      "mitigation": "Memory/thread/disk budgets; cancellation; reject oversized messages and unbounded joins",
+      "test": "load/resource-limit tests with oversized inputs"
+    },
+    {
+      "id": "T08",
+      "name": "Data loss / corruption",
+      "mitigation": "Immutable snapshots; durable manifest commit; recovery tests; backups and migration copies",
+      "test": "crash-during-save recovery tests"
+    },
+    {
+      "id": "T09",
+      "name": "Supply chain compromise",
+      "mitigation": "Pinned lockfiles; review updates; SBOM; vulnerability and license audit; signed releases; provenance",
+      "test": "cargo-deny/cargo-about review + release sign/verify"
+    },
+    {
+      "id": "T10",
+      "name": "Sensitive logging / export",
+      "mitigation": "Redact raw data and credentials by default; warn on spreadsheet formula injection in text CSV exports; safe export option",
+      "test": "export redaction checks + injection warnings"
+    }
+  ],
+  "non_goals": [
+    "Portable sandbox isolation without OS primitives; subprocesses are trusted unless OS sandbox is verified",
+    "Notarization/signing certificates (owner-managed, not available at G1)"
+  ],
+  "open_questions": [
+    "Exact fuzz corpus contents and scheduling - deferred to G2/G3",
+    "SBOM tooling choice and format - deferred; requires pinned crates",
+    "Behavior of specific import formats (Excel, IPC) under hostile input - R03/R05 dependent"
+  ]
+}
