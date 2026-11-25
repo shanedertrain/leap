@@ -109,3 +109,76 @@ Proposed ADR (to be decided at G2, synthesized by R11 — not decided here):
 3. R07 validation harness (allowed paths: `research/results/R07/`): adopt `distributions.py` / `ols_qr_reference.py` as V1/V3 references, add NIST StRD fixtures, predeclare `atol/rtol` policies per method; acceptance = candidate-vs-reference comparison report with raw outputs.
 4. Extend the baseline (allowed paths: `research/results/R02/`): add t/F/beta quantiles, Pearson/Spearman with tie handling, one-way ANOVA on a balanced design, Kaplan-Meier on a hand-computed risk set; acceptance = tests derived from documented identities, `Ran N tests / OK` in the report.
 5. R11 synthesis (allowed paths: `architecture-decisions/`): resolve `not_decided` per method into ADRs once 2–4 return; acceptance = each method has a decided provider or an explicit deferral with a containment plan.
+
+## Update — prototype execution & certified-value validation (this revision)
+
+This section supersedes the earlier statement that "no crate was executed, so nothing in this
+directory is `independently_verified`". In this revision, the Rust prototype `prototypes/r02-numerics`
+was built and executed against the official NIST StRD fixtures (checksums verified;
+`sha256sum -c SHA256SUMS.txt` passes 11/11).
+
+Environment and command
+- Environment: rustc 1.98.0, Linux sandbox, 100% offline, worktree at `6437978` + this branch,
+  vendored crates under `~/.cargo/registry/src/...`.
+- Commands actually run (real output):
+  1. `cargo test -p r02-numerics --offline --locked` → `7 passed; 0 failed` (unit/integration
+     tests; includes `record_results_json`, which rewrites
+     `research/results/R07/nist_rust_results.json`).
+  2. `cargo clippy -p r02-numerics --offline --locked` → warning-free.
+  3. `cd tests/fixtures/nist && sha256sum -c SHA256SUMS.txt` → 11/11 `OK`.
+
+What was executed
+- faer 0.21.9 (MIT, vendored) Householder QR and SVD (no column pivoting) for OLS on the five
+  lls/ fixtures (Norris, Pontius, Longley, Filip, Wampler1): coefficients, standard errors,
+  residual SD, R², residual diagnostics; centering + scaling for single-predictor polynomial
+  designs (Norris, Pontius, Filip, Wampler1) with full covariance transform back to the original
+  basis.
+- statrs 0.18.0 (MIT, vendored) `FisherSnedecor` (survival function) for one-way ANOVA p-values
+  on SiRstv and SmLs01; F-statistic and R² by closed-form one-way ANOVA.
+- univariate Welford mean, sample SD (n−1) and lag-1 autocorrelation (two-passaround the computed
+  mean) on PiDigits, Michelso, NumAcc1, NumAcc4.
+- Parser: tolerant line scanner for the StRD `.dat` files, recovering certified values
+  (parameter estimates/SEs, residual SD, R², F, ANOVA sums of squares/means, univariate
+  mean/SD/lag-1) and raw data rows, from `lls/`, `univ/`, `anova/`.
+
+Results (exact figures recorded in `research/results/R07/nist_rust_results.json`, schema
+`nist_rust_results/v1`, with wall-clock ms per fixture and per backend):
+- OLS coefficients: Norris 4.7e-14 (plain QR, adequate), Pontius 1.05e-12 (plain QR),
+  Longley 5.2e-14 (plain QR), Wampler1 3.6e-10 (plain QR), Filip 3.2e-14 (centering + QR; plain
+  QR unacceptable at 3.4e-8; plain SVD fails worse, 1.07e+00, due to rank truncation below the
+  `eps × max(m,n) × s_max` threshold).
+- OLS standard errors, residual SD, R²: same order of magnitude (≤ ~1e-10; see JSON).
+- Univariate: PiDigits mean 2.4e-15 / sd 1.1e-15 / lag1 1.6e-14; Michelso mean 1.9e-16 / sd
+  4.1e-13 / lag1 3.3e-14; NumAcc1 exact; NumAcc4 mean 1.9e-16 / sd 5.6e-9 / lag1 1.9e-11 (exact
+  certified SD 0.1 is above achievable f64 precision for this construction — recorded, not
+  silently hidden).
+- ANOVA: SiRstv F 3.8e-13, R² 3.6e-13, residual SD 3.9e-14, p-value 0.3494; SmLs01 F 4.1e-15,
+  R² 3.4e-15, residual SD 0.0 (exact), p-value 2.58e-22. No certified p-values in these files.
+
+Important finding (Filip degree-10, explicitly):
+- plain uncentered Householder QR on Filip achieves only `3.4e-8` relative error (the preregistered
+  tolerance is 1e-9); plain uncentered SVD fails outright (`1.07e+00`). Both are fixed by
+  centering + scaling the predictor before building the polynomial basis and transforming the
+  coefficients/covariance back (centering + QR achieves 3.2e-14; centering + SVD achieves
+  2.2e-14). plain QR/SVD results are kept in the JSON only to document this; the certified
+  comparison path is the centered fit.
+
+`independently_verified` labels (this revision)
+- faer 0.21 Householder QR and SVD (OLS coefficients/SEs/residual SD/R², including the centered
+  variant) — VERIFIED against NIST StRD certified values.
+- statrs 0.18 FisherSnedecor (F/p-value) — VERIFIED against NIST StRD certified F-statistics.
+- faer/statrs backward compatibility with these fixtures: not adopted for production; R03 online
+  audit (exact pinned revisions, license text at adoption, dependency tree, MSRV) remains required
+  for a production decision.
+
+No other crate was executed beyond faer/statrs. No versions/licenses were invented: version and
+MIT license for both faer 0.21.9 and statrs 0.18.0 are taken from their vendored `Cargo.toml`
+(`license = "MIT"`); the R03 online audit remains required for a production pin.
+
+What is still NOT independently verified
+- Other candidate crates in the audit matrix (argmin, nalgebra, ndarray, sprs, inferust,
+  anofox-regression, anofox-statistics-rs, rs-stats, survival/prom, RustFFT/realfft) — no
+  sandbox execution of these.
+- Exact-revision/MSRV/license-tree audit — R03 online checklist.
+- faer/svd behavior on rank-deficient or near-singular designed matrices — only full-rank StRD
+  fixtures exercised here.
