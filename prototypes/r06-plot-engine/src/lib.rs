@@ -96,6 +96,7 @@ pub enum Mark {
     Line,
     Bar,
     Histogram,
+    #[serde(rename = "box")]
     Box_,
     Ecdf,
     Qq,
@@ -326,7 +327,9 @@ impl PlotSpec {
 // ---------------------------------------------------------------------------
 
 /// A single record. `row_id` is the stable u64 ID (logical identity); `x`/`y`
-/// are original f64 values (never f32).
+/// are original values (never f32). Note: `x` is f64, so epoch-scale ns values
+/// (> 2^53) lose sub-256-ns resolution; for exact integer-ns projection use
+/// `OriginTransform::project_ns_timestamp_f32` with the raw `i64` ns.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DataPoint {
     pub row_id: u64,
@@ -356,11 +359,18 @@ impl OriginTransform {
 
     /// Build from a spec using its `selection_contract.origin` — the same
     /// origins that bind the selection scope and must not be re-derived.
+    /// The x origin is re-centered on `timestamp_origin_ns` (when present) so
+    /// epoch-scale ns timestamps leave the f64-lossy range before any f32 cast;
+    /// the y origin is `value_origin`.
     pub fn from_spec(spec: &PlotSpec) -> Self {
-        Self::new(
-            spec.selection_contract.origin.value_origin,
-            spec.selection_contract.origin.value_origin,
-        )
+        let value_origin = spec.selection_contract.origin.value_origin;
+        let x_origin = spec
+            .selection_contract
+            .origin
+            .timestamp_origin_ns
+            .map(|ns| ns as f64)
+            .unwrap_or(value_origin);
+        Self::new(x_origin, value_origin)
     }
 
     /// Subtract origin and cast to f32 for screen projection.
@@ -713,6 +723,26 @@ mod tests {
     }
 
     #[test]
+    fn from_spec_recenters_x_on_timestamp_origin() {
+        let spec = base_spec();
+        let t = OriginTransform::from_spec(&spec);
+        assert_eq!(t.origin_x, 1_700_000_000_000_000_000.0);
+        assert_eq!(t.origin_y, 1e9);
+        // Projecting one ms past the origin yields a finite, small f32 value.
+        let px = t.project_x_f32(1_700_000_000_000_000_000.0 + 1_000_000.0);
+        assert!(px.is_finite() && px > 0.0);
+    }
+
+    #[test]
+    fn box_mark_serializes_and_deserializes_as_box() {
+        let json = r#"{"id":"l1","mark":"box","x":{"column":"v"},"y":{"column":"v2"}}"#;
+        let layer: Layer = serde_json::from_str(json).unwrap();
+        assert_eq!(layer.mark, Mark::Box_);
+        let back = serde_json::to_string(&layer).unwrap();
+        assert!(back.contains(r#""mark":"box""#));
+    }
+
+    #[test]
     fn brush_matches_brute_force_and_is_sorted() {
         let points: Vec<DataPoint> = synthetic_points(5_000, 1_700_000_000_000_000_000, 1e9);
         let rect = BrushRect::new(
@@ -723,10 +753,15 @@ mod tests {
         );
         let selected = brush_rows(&points, &rect, 1e-12);
 
+        // Brute-force reference applies the SAME tolerance expansion.
+        let tol = 1e-12;
         let mut expected: Vec<u64> = points
             .iter()
             .filter(|p| {
-                p.x >= rect.x_min && p.x <= rect.x_max && p.y >= rect.y_min && p.y <= rect.y_max
+                p.x >= rect.x_min - tol
+                    && p.x <= rect.x_max + tol
+                    && p.y >= rect.y_min - tol
+                    && p.y <= rect.y_max + tol
             })
             .map(|p| p.row_id)
             .collect();
@@ -754,10 +789,15 @@ mod tests {
         let selected = brush_rows(&points, &rect, 1e-12);
         let elapsed = t0.elapsed();
 
+        // Brute-force reference applies the SAME tolerance expansion.
+        let tol = 1e-12;
         let mut expected: Vec<u64> = points
             .iter()
             .filter(|p| {
-                p.x >= rect.x_min && p.x <= rect.x_max && p.y >= rect.y_min && p.y <= rect.y_max
+                p.x >= rect.x_min - tol
+                    && p.x <= rect.x_max + tol
+                    && p.y >= rect.y_min - tol
+                    && p.y <= rect.y_max + tol
             })
             .map(|p| p.row_id)
             .collect();

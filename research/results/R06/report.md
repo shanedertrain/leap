@@ -21,7 +21,7 @@ In scope: plot_spec_schema.json, selection/precision/decimation invariants, offl
 ## 4. Commands and environments
 - Environment: Linux worktree, Python 3.14.8, stdlib only, no network, no GPU.
 - Command to verify Python tests: `python3 -m unittest research/results/R06/test_precision_brushing.py -v` (expected: 8 tests OK).
-- Command to verify Rust prototype: `cargo test -p r06-plot-engine --offline --locked` (expected: 7 tests OK).
+- Command to verify Rust prototype: `cargo test -p r06-plot-engine --offline --locked` (expected: 9 tests OK).
 - Raw Rust timings: `cargo run -p r06-plot-engine --offline --example bench` (dev/debug profile; recorded in `research/results/R06/rust_benchmarks.json`).
 - Gate command (not run by worker): `the gate runs the project's check on your merge; do not run it.`
 
@@ -38,13 +38,14 @@ Verified results (from the test run):
 
 ### Rust prototype (prototypes/r06-plot-engine)
 Artifacts:
-- `prototypes/r06-plot-engine/src/lib.rs` — typed `PlotSpec` (scatter/ordered line marks, axis units, scope, versioned schema contract), `OriginTransform` (f64 re-centering + integer ns-delta subtraction before f32 screen projection), `brush_rows` (exact full-data f64 rectangle → sorted stable u64 row_ids), `render_svg` (plotters `SVGBackend`, labels/units, selected-subset highlight, deterministic bytes).
+- `prototypes/r06-plot-engine/src/lib.rs` — typed `PlotSpec` (scatter/ordered line marks, axis units, scope, versioned schema contract), `OriginTransform` (f64 re-centering with x centered on `timestamp_origin_ns` for the temporal axis, integer ns-delta subtraction before f32 screen projection), `brush_rows` (exact full-data f64 rectangle → sorted stable u64 row_ids), `render_svg` (plotters `SVGBackend`, labels/units, selected-subset highlight, deterministic bytes).
 - `prototypes/r06-plot-engine/examples/bench.rs` — benchmark harness (deterministic synthetic data).
-- `research/results/R06/rust_benchmarks.json` — raw 100k-point brushing timings (10 iterations, ~1.6–2.4 ms in dev/debug profile; 10682 selected of 100000; exact match vs brute force) and 1k-point SVG export (67379 bytes; deterministic repeat; render ~3.5 ms; dev/debug profile).
+- `research/results/R06/rust_benchmarks.json` — raw 100k-point brushing timings (10 iterations, ~1.4–2.2 ms in dev/debug profile; 10682 selected of 100000; exact match vs brute force with the same tolerance expansion) and 1k-point SVG export (73080 bytes; deterministic repeat; render ~3.6 ms; dev/debug profile).
 
-Verified results (from the test run: `cargo test -p r06-plot-engine --offline --locked` → 7 passed):
+Verified results (from the test run: `cargo test -p r06-plot-engine --offline --locked` → 9 passed):
+- `from_spec_recenters_x_on_timestamp_origin` / `box_mark_serializes_and_deserializes_as_box`: `OriginTransform::from_spec` now re-centers the temporal axis on `timestamp_origin_ns` (not `value_origin`) and `Mark::Box_` serializes as `"box"` per the schema. Claim: **prototype_tested**.
 - `precision_transform_keeps_tiny_deltas_distinct`: `1e9 + 1e-6` stays distinguishable after re-centering; epoch-scale ns timestamps keep their integer-ns delta exact (integer subtraction) while the raw f32 cast collapses it (`ns0 as f32 == (ns0 + 1) as f32`). Claim: **prototype_tested**.
-- `brush_matches_brute_force_and_is_sorted` (5k points) and `brush_100k_accuracy_and_latency` (100k points, <500 ms assertion; ~1.6–2.4 ms observed): selection matches brute-force over full f64 data and is sorted, deduplicated, and uses no decimated geometry. Claim: **prototype_tested**.
+- `brush_matches_brute_force_and_is_sorted` (5k points) and `brush_100k_accuracy_and_latency` (100k points, <500 ms assertion; ~1.4–2.2 ms observed): selection matches a brute-force reference that applies the same tolerance expansion over full f64 data and is sorted, deduplicated, and uses no decimated geometry. Claim: **prototype_tested**.
 - `svg_export_is_deterministic_and_has_units` / `svg_export_rejects_empty_data`: two identical renders byte-equal; output contains the title, x/y unit labels; empty data rejected. Claim: **prototype_tested**.
 
 ## 6. Alternatives and tradeoffs
@@ -72,5 +73,5 @@ Adopt a versioned, backend-neutral plot spec (`plot_spec_schema.json`) as the G2
 ## Claim label summary
 - Documented: VISUALIZATION_ENGINE.md, PERFORMANCE_REQUIREMENTS.md, BENCHMARK_PROTOCOL.md guidance.
 - source_inspected: none in this sandbox (no network); rsplot/plotters/egui/wgpu/Vega-Lite/Datashader/Rerun/Densa source not fetched.
-- prototype_tested: the offline reference-model tests above, plus the typed Rust prototype in `prototypes/r06-plot-engine` (7 unit tests; 100k-point brushing and deterministic SVG export recorded in `rust_benchmarks.json`).
+- prototype_tested: the offline reference-model tests above, plus the typed Rust prototype in `prototypes/r06-plot-engine` (9 unit tests; 100k-point brushing and deterministic SVG export recorded in `rust_benchmarks.json`).
 - independently_verified: not yet (this report is the prototype claim; independent verification is the gate's job on merge).

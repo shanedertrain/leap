@@ -3,43 +3,43 @@
     "exact_match": true,
     "iterations": [
       {
-        "elapsed_ms": 1.724277,
+        "elapsed_ms": 2.1459029999999997,
         "selected": 10682
       },
       {
-        "elapsed_ms": 1.640433,
+        "elapsed_ms": 1.6769930000000002,
         "selected": 10682
       },
       {
-        "elapsed_ms": 1.627423,
+        "elapsed_ms": 1.680028,
         "selected": 10682
       },
       {
-        "elapsed_ms": 1.661573,
+        "elapsed_ms": 1.6821430000000002,
         "selected": 10682
       },
       {
-        "elapsed_ms": 2.158291,
+        "elapsed_ms": 1.696831,
         "selected": 10682
       },
       {
-        "elapsed_ms": 1.5899510000000001,
+        "elapsed_ms": 1.652141,
         "selected": 10682
       },
       {
-        "elapsed_ms": 1.604363,
+        "elapsed_ms": 1.618613,
         "selected": 10682
       },
       {
-        "elapsed_ms": 1.593024,
+        "elapsed_ms": 1.439047,
         "selected": 10682
       },
       {
-        "elapsed_ms": 1.588298,
+        "elapsed_ms": 1.5380719999999999,
         "selected": 10682
       },
       {
-        "elapsed_ms": 2.428688,
+        "elapsed_ms": 1.50405,
         "selected": 10682
       }
     ],
@@ -48,13 +48,14 @@
   "dataset": {
     "generator": "deterministic LCG (6364136223846793005, 1442695040888963407)",
     "rows": 100000,
-    "x": "epoch_ns + uniform(1e-6..3e-6) around value_origin=1e9"
+    "x": "epoch_ns + i * 1_000_000 ns (1 ms steps), stored as f64",
+    "y": "value_origin + uniform(1e-6..3e-6) (i.e. 1e9 + 1e-6 .. 1e9 + 3e-6)"
   },
   "environment": "linux",
   "svg_export": {
-    "bytes": 67379,
+    "bytes": 73080,
     "deterministic_repeat": true,
     "points": 1000,
-    "render_ms": 3.543523
+    "render_ms": 3.616621
   }
 }

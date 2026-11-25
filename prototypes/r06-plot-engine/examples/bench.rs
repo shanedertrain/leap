@@ -96,9 +96,15 @@ fn main() {
 
     // Deterministic full-data selection check against brute force.
     let selected = brush_rows(&points, &rect, 1e-12);
+    let tol = 1e-12;
     let mut expected: Vec<u64> = points
         .iter()
-        .filter(|p| p.x >= rect.x_min && p.x <= rect.x_max && p.y >= rect.y_min && p.y <= rect.y_max)
+        .filter(|p| {
+            p.x >= rect.x_min - tol
+                && p.x <= rect.x_max + tol
+                && p.y >= rect.y_min - tol
+                && p.y <= rect.y_max + tol
+        })
         .map(|p| p.row_id)
         .collect();
     expected.sort_unstable();
@@ -123,7 +129,8 @@ fn main() {
     let report = serde_json::json!({
         "dataset": {
             "rows": n,
-            "x": "epoch_ns + uniform(1e-6..3e-6) around value_origin=1e9",
+            "x": "epoch_ns + i * 1_000_000 ns (1 ms steps), stored as f64",
+            "y": "value_origin + uniform(1e-6..3e-6) (i.e. 1e9 + 1e-6 .. 1e9 + 3e-6)",
             "generator": "deterministic LCG (6364136223846793005, 1442695040888963407)",
         },
         "brush_100k": {
