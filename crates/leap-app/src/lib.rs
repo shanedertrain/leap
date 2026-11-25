@@ -28,11 +28,14 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use std::collections::HashMap;
+
 use egui::Context;
 use leap_core::{
-    CellValue, ColumnMeta, DatasetVersion, EditOp, LeapError, ModelingType, RowId, SelectionSet,
-    Units,
+    AnalysisPlatform, CellValue, ColumnMeta, DatasetVersion, EditOp, LeapError, ModelingType,
+    RowId, SelectionSet, Units,
 };
+use leap_data::formula::{FormulaSet, Value as FormulaValue};
 use leap_data::history::History;
 use leap_data::project::{AnalysisRecord, CrashPoint, Project, ProjectStore, SelectionRecord};
 use leap_data::query::SortOrder;
@@ -48,6 +51,11 @@ pub mod workspace;
 pub use analysis::AnalysisState;
 pub use grid::Grid;
 pub use plots::{LinkedPlots, ScatterPoint};
+
+pub use launch::{AnalysisLaunchDialog, LaunchRequest};
+pub use report::{default_report_tree, GraphBuilderPanel, ReportAction, ReportActionSink, ReportNode};
+pub use sidebar::{Sidebar, SidebarAction, RowCounts};
+pub use workspace::{MenuAction, WorkspaceConfig, WorkspaceProfile};
 
 /// Stable identity column appended by the save path (never a grid column).
 pub const STABLE_ID_COLUMN: &str = "id";
@@ -81,6 +89,27 @@ impl StateSnapshot {
         app.columns = self.columns.clone();
         app.history = self.history.clone();
     }
+}
+
+/// Outcome of one role-based launch: title, summary lines and the collapsible
+/// report tree the launch populates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaunchOutcome {
+    pub platform: AnalysisPlatform,
+    pub title: String,
+    pub summary_lines: Vec<String>,
+    /// Collapsible outline tree (one section node per line).
+    pub tree: Vec<report::ReportNode>,
+}
+
+/// Build a collapsible report tree: a root node with one child per summary line.
+fn launch_report_tree(headline: String, lines: &[String]) -> Vec<report::ReportNode> {
+    let children: Vec<report::ReportNode> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| report::ReportNode::new(format!("launch.section.{i}"), line.clone()))
+        .collect();
+    vec![report::ReportNode::new("launch", headline).with_children(children)]
 }
 
 /// Eligible row set used for analysis and plots.
@@ -137,6 +166,21 @@ pub struct LeapApp {
     saved_analyses: Vec<AnalysisRecord>,
     sort_view: Option<(String, SortOrder)>,
     filter_view: Option<(String, CmpOp, f64)>,
+    // ── G4 Alpha wiring ───────────────────────────────────────────────────
+    workspace: workspace::WorkspaceConfig,
+    sidebar: sidebar::Sidebar,
+    report_tree: Vec<report::ReportNode>,
+    report_sink: report::ReportActionSink,
+    launch_dialog: launch::AnalysisLaunchDialog,
+    launch_open: bool,
+    graph_builder: report::GraphBuilderPanel,
+    show_graph_builder: bool,
+    formula_columns: Vec<(String, String)>,
+    formula_open: bool,
+    formula_name: String,
+    formula_src: String,
+    summary_open: bool,
+    last_launch: Option<LaunchOutcome>,
 }
 
 /// Comparison operator for the view filter (numeric only).
@@ -184,13 +228,27 @@ impl LeapApp {
             saved_analyses: Vec::new(),
             sort_view: None,
             filter_view: None,
+            workspace: workspace::WorkspaceConfig::default(),
+            sidebar: sidebar::Sidebar::new("no data", 1, Vec::new(), 0),
+            report_tree: Vec::new(),
+            report_sink: report::ReportActionSink::default(),
+            launch_dialog: launch::AnalysisLaunchDialog::new(AnalysisPlatform::Distribution),
+            launch_open: false,
+            graph_builder: report::GraphBuilderPanel::new(),
+            show_graph_builder: true,
+            formula_columns: Vec::new(),
+            formula_open: false,
+            formula_name: String::new(),
+            formula_src: String::new(),
+            summary_open: false,
+            last_launch: None,
         }
     }
 
     // ── accessors ─────────────────────────────────────────────────────────
 
     pub fn title(&self) -> &'static str {
-        "Leap"
+        "LEAP — Linked Exploratory Analysis & Plotting"
     }
 
     pub fn dataset_id(&self) -> &str {
@@ -419,6 +477,11 @@ impl LeapApp {
         self.saved_analyses.clear();
         self.sort_view = None;
         self.filter_view = None;
+        self.refresh_sidebar();
+        self.report_tree = Vec::new();
+        self.report_sink = report::ReportActionSink::default();
+        self.formula_columns.clear();
+        self.last_launch = None;
         self.sync_grid();
 
         Ok(self.history.current_version())
@@ -757,6 +820,658 @@ impl LeapApp {
         self.analysis.is_stale()
     }
 
+    // ── G4 Alpha wiring ──────────────────────────────────────────────────
+
+    /// Refresh the sidebar's identity/metadata against current state
+    /// (preserves per-row state flags by stable row index).
+    fn refresh_sidebar(&mut self) {
+        let name = self
+            .source_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("no data")
+            .to_string();
+        let old_flags = self.sidebar.flags().to_vec();
+        let old_note = self.sidebar.note.clone();
+        let version = self.version().0;
+        let columns = self.columns.clone();
+        let row_count = self.rows.len();
+        let mut flags = Vec::with_capacity(row_count);
+        for i in 0..row_count {
+            flags.push(old_flags.get(i).cloned().unwrap_or_default());
+        }
+        let mut new_sidebar = sidebar::Sidebar::new(name, version, columns, row_count).with_flags(flags);
+        new_sidebar.note = old_note;
+        self.sidebar = new_sidebar;
+    }
+
+    // ── workspace profiles ──────────────────────────────────────────────
+
+    /// The active workspace configuration (ADR-0006 dual profile).
+    pub fn workspace(&self) -> &workspace::WorkspaceConfig {
+        &self.workspace
+    }
+
+    /// Flip between ClassicWorkbench and ModernDocked.
+    pub fn toggle_profile(&mut self) {
+        self.workspace.cycle_profile();
+    }
+
+    /// Set the workspace profile explicitly.
+    pub fn set_profile(&mut self, profile: workspace::WorkspaceProfile) {
+        self.workspace.profile = profile;
+    }
+
+    // ── sidebar / report / graph builder ────────────────────────────────
+
+    pub fn sidebar(&self) -> &sidebar::Sidebar {
+        &self.sidebar
+    }
+
+    pub fn report_tree(&self) -> &[report::ReportNode] {
+        &self.report_tree
+    }
+
+    pub fn graph_builder(&self) -> &report::GraphBuilderPanel {
+        &self.graph_builder
+    }
+
+    pub fn graph_builder_mut(&mut self) -> &mut report::GraphBuilderPanel {
+        &mut self.graph_builder
+    }
+
+    pub fn launch_dialog(&self) -> &launch::AnalysisLaunchDialog {
+        &self.launch_dialog
+    }
+
+    /// Replace the launch dialog state outright (tests / embedding).
+    pub fn set_launch_dialog(&mut self, dialog: launch::AnalysisLaunchDialog) {
+        self.launch_dialog = dialog;
+    }
+
+    /// Mutable access to the 3-pane sidebar.
+    pub fn sidebar_mut(&mut self) -> &mut sidebar::Sidebar {
+        &mut self.sidebar
+    }
+
+    /// Replace the sidebar's per-row state flags (aligned by stable row index).
+    /// Sidebar metadata (name, version, columns, note) is preserved.
+    pub fn set_sidebar_flags(&mut self, flags: Vec<leap_core::RowStateFlags>) {
+        let note = std::mem::take(&mut self.sidebar).note;
+        let mut flags = flags;
+        flags.resize(self.rows.len(), leap_core::RowStateFlags::default());
+        flags.truncate(self.rows.len());
+        let mut next = sidebar::Sidebar::new(
+            self.sidebar.dataset_name.to_string(),
+            self.sidebar.version,
+            self.columns.clone(),
+            self.rows.len(),
+        )
+        .with_flags(flags);
+        next.note = note;
+        self.sidebar = next;
+    }
+
+    pub fn launch_dialog_mut(&mut self) -> &mut launch::AnalysisLaunchDialog {
+        &mut self.launch_dialog
+    }
+
+    pub fn last_launch(&self) -> Option<&LaunchOutcome> {
+        self.last_launch.as_ref()
+    }
+
+    pub fn formula_columns(&self) -> &[(String, String)] {
+        &self.formula_columns
+    }
+
+    /// Create a formula column computed from existing data columns
+    /// (deterministic, offline, via `leap_data::formula`).
+    pub fn add_formula_column(&mut self, name: &str, formula: &str) -> Result<(), LeapError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(LeapError::InvalidInput("formula column name is empty".to_string()));
+        }
+        if name == STABLE_ID_COLUMN {
+            return Err(LeapError::InvalidInput(format!(
+                "formula column name {name:?} is reserved"
+            )));
+        }
+        if self.column_index(name).is_some() {
+            return Err(LeapError::InvalidInput(format!(
+                "column {name:?} already exists"
+            )));
+        }
+        let set = FormulaSet::build(&[(name.to_string(), formula.to_string())]).map_err(|e| {
+            LeapError::FormulaError(format!("invalid formula: {e}"))
+        })?;
+        for dep in set.required_data_columns() {
+            if self.column_index(dep).is_none() {
+                return Err(LeapError::InvalidInput(format!(
+                    "unknown column {dep:?} in formula"
+                )));
+            }
+        }
+        let mut cells = Vec::with_capacity(self.rows.len());
+        for row in &self.rows {
+            let mut env = HashMap::new();
+            for (i, col) in self.columns.iter().enumerate() {
+                let v = row.get(i).map(|c| c.clone()).and_then(|c| cell_as_f64(c));
+                let value = match v {
+                    Some(n) if n.is_finite() => FormulaValue::Number(n),
+                    _ => FormulaValue::Missing,
+                };
+                env.insert(col.name.clone(), value);
+            }
+            let evaluated = set.evaluate(name, &env).map_err(|e| {
+                LeapError::FormulaError(format!("formula evaluation failed: {e}"))
+            })?;
+            cells.push(match evaluated {
+                FormulaValue::Number(n) => CellValue::Float(n),
+                FormulaValue::Bool(b) => CellValue::Text(b.to_string()),
+                FormulaValue::Missing => CellValue::Null,
+            });
+        }
+        self.columns.push(ColumnMeta {
+            name: name.to_string(),
+            modeling_type: ModelingType::Continuous,
+            units: Units::none(),
+            nullable: true,
+        });
+        for (i, row) in self.rows.iter_mut().enumerate() {
+            row.push(cells[i].clone());
+        }
+        self.formula_columns.push((name.to_string(), formula.to_string()));
+        self.sidebar.columns = self.columns.clone();
+        self.sync_grid();
+        Ok(())
+    }
+
+    /// Run the analysis launch dialog's request and wire the result into a
+    /// collapsible report tree.
+    pub fn launch_analysis(&mut self) -> Result<LaunchOutcome, LeapError> {
+        let request = self.launch_dialog.request().ok_or_else(|| {
+            LeapError::InvalidInput("launch dialog is not valid — missing required roles".to_string())
+        })?;
+        self.run_launch(request)
+    }
+
+    /// Execute one role-based launch and populate the report tree.
+    pub fn run_launch(&mut self, request: LaunchRequest) -> Result<LaunchOutcome, LeapError> {
+        let platform = request.platform;
+        let (title, lines) = self.execute_launch(&request)?;
+        let tree = launch_report_tree(title.clone(), &lines);
+        let outcome = LaunchOutcome {
+            platform,
+            title,
+            summary_lines: lines,
+            tree: tree.clone(),
+        };
+        self.report_tree = tree;
+        self.report_sink = report::ReportActionSink::default();
+        self.last_launch = Some(outcome.clone());
+        Ok(outcome)
+    }
+
+    fn eligible_f64(&self, col: &str) -> Result<Vec<f64>, LeapError> {
+        let idx = self.column_index(col).ok_or_else(|| {
+            LeapError::InvalidInput(format!("unknown column {col:?}"))
+        })?;
+        let mut out = Vec::new();
+        for i in self.eligible_rows().indices {
+            if let Some(v) = self.rows[i].get(idx).map(|c| c.clone()).and_then(|c| cell_as_f64(c)) {
+                if v.is_finite() {
+                    out.push(v);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn execute_launch(&self, request: &LaunchRequest) -> Result<(String, Vec<String>), LeapError> {
+        match request.platform {
+            AnalysisPlatform::Distribution => self.execute_distribution(request),
+            AnalysisPlatform::FitYByX => {
+                if request.by.is_empty() {
+                    self.execute_ols_launch(request)
+                } else {
+                    self.execute_ttest_launch(request)
+                }
+            }
+            AnalysisPlatform::FitModel => self.execute_glm_launch(request),
+            AnalysisPlatform::Multivariate => self.execute_pca_launch(request),
+            AnalysisPlatform::Contingency => self.execute_contingency_launch(request),
+            AnalysisPlatform::GraphBuilder => Err(LeapError::InvalidInput(
+                "Graph Builder is not an analysis launcher".to_string(),
+            )),
+        }
+    }
+
+    fn execute_distribution(&self, request: &LaunchRequest) -> Result<(String, Vec<String>), LeapError> {
+        let y = request.y.first().ok_or_else(|| {
+            LeapError::InvalidInput("Distribution launch requires a y column".to_string())
+        })?;
+        let data = self.eligible_f64(y)?;
+        let fit = leap_stats::distribution::fit_normal(&data)?;
+        let mut lines = vec![format!("n = {}", fit.n)];
+        if let leap_stats::distribution::FittedParams::Normal { mean, sd } = fit.params {
+            lines.push(format!("mean = {mean:.4}"));
+            lines.push(format!("sd = {sd:.4}"));
+        }
+        lines.push(format!("AIC = {:.2}", fit.aic));
+        lines.push(format!("BIC = {:.2}", fit.bic));
+        if let Ok(ad) = leap_stats::distribution::anderson_darling_normality(&data) {
+            lines.push(format!(
+                "Anderson-Darling A² = {:.4} (p = {:.4})",
+                ad.adjusted_statistic, ad.p_value
+            ));
+        }
+        Ok((format!("Distribution — {y}"), lines))
+    }
+
+    fn execute_ols_launch(&self, request: &LaunchRequest) -> Result<(String, Vec<String>), LeapError> {
+        let x = request.x.first().ok_or_else(|| {
+            LeapError::InvalidInput("Fit Y by X launch requires an x column".to_string())
+        })?;
+        let y = request.y.first().ok_or_else(|| {
+            LeapError::InvalidInput("Fit Y by X launch requires a y column".to_string())
+        })?;
+        // In-memory fit only: the G3-tested `fit_ols` path stays untouched here.
+        let (xs, ys, _, _) = self.eligible_points(x, y);
+        if xs.is_empty() {
+            return Err(LeapError::InsufficientData(format!(
+                "no eligible rows with numeric ({x}, {y})"
+            )));
+        }
+        let x_mat: Vec<Vec<f64>> = xs.iter().map(|&v| vec![v]).collect();
+        let token = leap_core::CancelToken::new();
+        let stats = leap_stats::ols::fit_ols(
+            &leap_stats::ols::OlsSpec {
+                y: &ys,
+                x: &x_mat,
+                selection: None,
+                intercept: true,
+                basis: leap_stats::ols::Basis::Linear,
+                x_names: Some(&[x.clone()]),
+            },
+            &token,
+        )?;
+        let mut lines = vec![
+            format!("n = {}", stats.n_used),
+            format!("R² = {:.4}", stats.r_squared),
+            format!("residual SD = {:.4}", stats.residual_sd),
+        ];
+        for c in &stats.coefficients {
+            lines.push(format!("{} = {:.4} ± {:.4}", c.name, c.estimate, c.std_error));
+        }
+        Ok((format!("Fit Y by X — {y} vs {x}"), lines))
+    }
+
+    fn execute_ttest_launch(&self, request: &LaunchRequest) -> Result<(String, Vec<String>), LeapError> {
+        let y = request.y.first().ok_or_else(|| {
+            LeapError::InvalidInput("t-test launch requires a y column".to_string())
+        })?;
+        let by = request.by.first().ok_or_else(|| {
+            LeapError::InvalidInput("t-test launch requires a By split column".to_string())
+        })?;
+        let y_idx = self.column_index(y).ok_or_else(|| {
+            LeapError::InvalidInput(format!("unknown column {y:?}"))
+        })?;
+        let by_idx = self.column_index(by).ok_or_else(|| {
+            LeapError::InvalidInput(format!("unknown column {by:?}"))
+        })?;
+        let mut groups: HashMap<String, Vec<Option<f64>>> = HashMap::new();
+        for i in self.eligible_rows().indices {
+            let label = self.rows[i]
+                .get(by_idx)
+                .map(|c| match c {
+                    CellValue::Text(s) => s.clone(),
+                    CellValue::Int(n) => n.to_string(),
+                    CellValue::Float(n) => n.to_string(),
+                    CellValue::Null => String::new(),
+                })
+                .unwrap_or_default();
+            if label.is_empty() {
+                continue;
+            }
+            let yval = self.rows[i].get(y_idx).map(|c| c.clone()).and_then(|c| cell_as_f64(c));
+            groups.entry(label).or_default().push(yval);
+        }
+        if groups.len() != 2 {
+            return Err(LeapError::InvalidInput(format!(
+                "t-test requires exactly two groups over {by:?}, found {:?}",
+                groups.keys().cloned().collect::<Vec<_>>()
+            )));
+        }
+        let mut keys: Vec<String> = groups.keys().cloned().collect();
+        keys.sort();
+        let a = groups.remove(&keys[0]).unwrap();
+        let b = groups.remove(&keys[1]).unwrap();
+        let res = leap_stats::ttest::two_sample_ttest(
+            &a,
+            &b,
+            false,
+            0.05,
+            leap_stats::ttest::Alternative::TwoSided,
+        )?;
+        let df = res.df.unwrap_or(f64::NAN);
+        let lines = vec![
+            format!("group {}: n = {}", keys[0], res.n),
+            format!("group {}: n = {}", keys[1], b.iter().filter(|v| v.is_some()).count()),
+            format!("t = {:.4}, df = {df:.1}", res.t),
+            format!("p = {:.4}", res.p_value),
+            format!("Cohen's d = {:.3}", res.cohens_d.unwrap_or(f64::NAN)),
+        ];
+        Ok((format!("t-test — {y} by {by}"), lines))
+    }
+
+    fn execute_glm_launch(&self, request: &LaunchRequest) -> Result<(String, Vec<String>), LeapError> {
+        let y = request.y.first().ok_or_else(|| {
+            LeapError::InvalidInput("GLM launch requires a y column".to_string())
+        })?;
+        if request.x.is_empty() {
+            return Err(LeapError::InvalidInput("GLM launch requires at least one x column".to_string()));
+        }
+        let y_idx = self.column_index(y).ok_or_else(|| {
+            LeapError::InvalidInput(format!("unknown column {y:?}"))
+        })?;
+        let x_idxs: Vec<usize> = request
+            .x
+            .iter()
+            .map(|c| self.column_index(c))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                LeapError::InvalidInput(format!(
+                    "unknown column among x: {:?}",
+                    request.x
+                ))
+            })?;
+        let mut ys = Vec::new();
+        let mut design: Vec<Vec<f64>> = Vec::new();
+        for i in self.eligible_rows().indices {
+            let yval = self.rows[i].get(y_idx).map(|c| c.clone()).and_then(|c| cell_as_f64(c));
+            let mut xrow = Vec::with_capacity(x_idxs.len());
+            let mut ok = true;
+            for &xi in &x_idxs {
+                match self.rows[i].get(xi).map(|c| c.clone()).and_then(|c| cell_as_f64(c)) {
+                    Some(v) if v.is_finite() => xrow.push(v),
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                if let Some(v) = yval {
+                    if v.is_finite() {
+                        ys.push(v);
+                        design.push(xrow);
+                    }
+                }
+            }
+        }
+        if ys.is_empty() {
+            return Err(LeapError::InsufficientData("no eligible rows with finite (y, x)".to_string()));
+        }
+        let all_binary = ys.iter().all(|v| *v == 0.0 || *v == 1.0);
+        let all_counts = ys.iter().all(|v| *v >= 0.0 && v.fract() == 0.0);
+        let family = if all_binary {
+            leap_stats::glm::Family::Binomial
+        } else if all_counts {
+            leap_stats::glm::Family::Poisson
+        } else {
+            return Err(LeapError::InvalidInput(
+                "GLM launch accepts a binary (0/1) or non-negative integer y column; use Fit Y by X for OLS".to_string(),
+            ));
+        };
+        let x_names: Vec<String> = request.x.clone();
+        let token = leap_core::CancelToken::new();
+        let spec = leap_stats::glm::GlmSpec {
+            y: &ys,
+            x: &design,
+            selection: None,
+            intercept: true,
+            family,
+            x_names: Some(&x_names),
+            max_iter: 100,
+            tol: 1e-6,
+        };
+        let res = leap_stats::glm::fit_glm(&spec, &token)?;
+        let mut lines = vec![
+            format!("family = {:?}", res.family),
+            format!("n = {} (excluded missing = {})", res.n_used, res.n_excluded_missing),
+            format!("AIC = {:.2}", res.aic),
+            format!("BIC = {:.2}", res.bic),
+            format!("deviance = {:.4}", res.deviance_residual),
+        ];
+        for c in &res.coefficients {
+            lines.push(format!("{} = {:.4} (SE {:.4})", c.name, c.estimate, c.std_error));
+        }
+        Ok((format!("Fit Model — GLM ({y})"), lines))
+    }
+
+    fn execute_pca_launch(&self, request: &LaunchRequest) -> Result<(String, Vec<String>), LeapError> {
+        if request.y.len() < 2 {
+            return Err(LeapError::InvalidInput(
+                "Multivariate (PCA) requires at least two Y columns".to_string(),
+            ));
+        }
+        let indices = self.eligible_rows().indices;
+        let mut cols: Vec<Vec<f64>> = Vec::with_capacity(request.y.len());
+        for v in &request.y {
+            let idx = self.column_index(v).ok_or_else(|| {
+                LeapError::InvalidInput(format!("unknown column {v:?}"))
+            })?;
+            let mut col = Vec::with_capacity(indices.len());
+            for &i in &indices {
+                col.push(
+                    self.rows[i]
+                        .get(idx)
+                        .map(|c| c.clone())
+                        .and_then(|c| cell_as_f64(c))
+                        .unwrap_or(f64::NAN),
+                );
+            }
+            cols.push(col);
+        }
+        let res = leap_stats::multivariate::pca(&cols, leap_stats::multivariate::PcaMode::Standardized)?;
+        let mut lines = vec![
+            format!("n = {}", res.scores.len()),
+            format!("components = {}", res.eigenvalues.len()),
+        ];
+        for (i, (eigenvalue, ratio)) in res
+            .eigenvalues
+            .iter()
+            .zip(res.explained_variance_ratio.iter())
+            .enumerate()
+        {
+            let cumulative = res.cumulative_variance.get(i).copied().unwrap_or(f64::NAN);
+            lines.push(format!(
+                "PC{}: λ = {:.4}, variance = {:.1}%, cumulative = {:.1}%",
+                i + 1,
+                eigenvalue,
+                ratio * 100.0,
+                cumulative * 100.0
+            ));
+        }
+        Ok((format!("Multivariate — PCA ({})", request.y.join(", ")), lines))
+    }
+
+    fn execute_contingency_launch(&self, request: &LaunchRequest) -> Result<(String, Vec<String>), LeapError> {
+        let y = request.y.first().ok_or_else(|| {
+            LeapError::InvalidInput("Contingency launch requires a y column".to_string())
+        })?;
+        let x = request.x.first().ok_or_else(|| {
+            LeapError::InvalidInput("Contingency launch requires an x column".to_string())
+        })?;
+        let y_idx = self.column_index(y).ok_or_else(|| {
+            LeapError::InvalidInput(format!("unknown column {y:?}"))
+        })?;
+        let x_idx = self.column_index(x).ok_or_else(|| {
+            LeapError::InvalidInput(format!("unknown column {x:?}"))
+        })?;
+        fn label_of(cell: &CellValue) -> String {
+            match cell {
+                CellValue::Text(s) => s.clone(),
+                CellValue::Int(n) => n.to_string(),
+                CellValue::Float(n) => n.to_string(),
+                CellValue::Null => String::new(),
+            }
+        }
+        let mut counts: HashMap<(String, String), f64> = HashMap::new();
+        for i in self.eligible_rows().indices {
+            let xl = self.rows[i].get(x_idx).map(|c| label_of(c)).unwrap_or_default();
+            let yl = self.rows[i].get(y_idx).map(|c| label_of(c)).unwrap_or_default();
+            if xl.is_empty() || yl.is_empty() {
+                continue;
+            }
+            *counts.entry((xl, yl)).or_insert(0.0) += 1.0;
+        }
+        if counts.is_empty() {
+            return Err(LeapError::InsufficientData("no eligible rows with labels for contingency table".to_string()));
+        }
+        let mut x_labels: Vec<String> = counts.keys().map(|(x, _)| x.clone()).collect();
+        x_labels.sort();
+        x_labels.dedup();
+        let mut y_labels: Vec<String> = counts.keys().map(|(_, y)| y.clone()).collect();
+        y_labels.sort();
+        y_labels.dedup();
+        let mut matrix = vec![vec![0.0; y_labels.len()]; x_labels.len()];
+        for (i, x) in x_labels.iter().enumerate() {
+            for (j, y) in y_labels.iter().enumerate() {
+                matrix[i][j] = counts.get(&(x.clone(), y.clone())).copied().unwrap_or(0.0);
+            }
+        }
+        let table = leap_stats::contingency::ContingencyTable::new(matrix)
+            .map_err(|e| LeapError::InvalidInput(format!("contingency table invalid: {e}")))?;
+        let nn: f64 = table.row_totals().iter().sum();
+        let mut lines = vec![
+            format!("n = {:.0}", nn),
+            format!("table = {} × {}", x_labels.len(), y_labels.len()),
+        ];
+        if let Ok(chi) = table.chi_square() {
+            lines.push(format!("χ² = {:.4}, df = {:.1}, p = {:.4}", chi.statistic, chi.df, chi.p_value));
+        }
+        Ok((format!("Contingency — {x} × {y}"), lines))
+    }
+
+    /// Map the active graph-builder spec to a deterministic SVG export.
+    pub fn export_graph_svg(&self, path: &Path) -> Result<(), LeapError> {
+        let spec = self.graph_builder.build_spec();
+        let x_name = spec.x_col.clone().ok_or_else(|| {
+            LeapError::InvalidInput("Graph Builder: assign an X column first".to_string())
+        })?;
+        let y_name = spec.y_col.clone().ok_or_else(|| {
+            LeapError::InvalidInput("Graph Builder: assign a Y column first".to_string())
+        })?;
+        let x_idx = self.column_index(&x_name).ok_or_else(|| {
+            LeapError::InvalidInput(format!("unknown X column {x_name:?}"))
+        })?;
+        let y_idx = self.column_index(&y_name).ok_or_else(|| {
+            LeapError::InvalidInput(format!("unknown Y column {y_name:?}"))
+        })?;
+        let eligible = self.eligible_rows().indices;
+        let mut x_vals: Vec<f64> = Vec::with_capacity(eligible.len());
+        let mut y_vals: Vec<f64> = Vec::with_capacity(eligible.len());
+        for &i in &eligible {
+            x_vals.push(
+                self.rows[i].get(x_idx).map(|c| c.clone()).and_then(|c| cell_as_f64(c)).unwrap_or(f64::NAN),
+            );
+            y_vals.push(
+                self.rows[i].get(y_idx).map(|c| c.clone()).and_then(|c| cell_as_f64(c)).unwrap_or(f64::NAN),
+            );
+        }
+        let mut data = leap_plot::builder::GraphData::new()
+            .numeric(x_name.clone(), x_vals)
+            .numeric(y_name.clone(), y_vals);
+        if let Some(color) = &spec.color_col {
+            let ci = self.column_index(color).ok_or_else(|| {
+                LeapError::InvalidInput(format!("unknown color column {color:?}"))
+            })?;
+            let labels: Vec<String> = eligible
+                .iter()
+                .map(|&i| match self.rows[i].get(ci) {
+                    Some(CellValue::Text(s)) => s.clone(),
+                    Some(CellValue::Int(n)) => n.to_string(),
+                    Some(CellValue::Float(n)) => n.to_string(),
+                    _ => String::new(),
+                })
+                .collect();
+            data = data.categorical(color.clone(), labels);
+        }
+        if let Some(wrap) = &spec.wrap_col {
+            let wi = self.column_index(wrap).ok_or_else(|| {
+                LeapError::InvalidInput(format!("unknown wrap column {wrap:?}"))
+            })?;
+            let labels: Vec<String> = eligible
+                .iter()
+                .map(|&i| match self.rows[i].get(wi) {
+                    Some(CellValue::Text(s)) => s.clone(),
+                    Some(CellValue::Int(n)) => n.to_string(),
+                    Some(CellValue::Float(n)) => n.to_string(),
+                    _ => String::new(),
+                })
+                .collect();
+            data = data.categorical(wrap.clone(), labels);
+        }
+        let layer = match spec.layer {
+            report::GraphLayer::Scatter => leap_core::GraphLayer::Scatter,
+            report::GraphLayer::Line => leap_core::GraphLayer::Line,
+            report::GraphLayer::Smooth => leap_core::GraphLayer::Smooth,
+            report::GraphLayer::Box => leap_core::GraphLayer::Box,
+            report::GraphLayer::Bar => leap_core::GraphLayer::Bar,
+            report::GraphLayer::Histogram => leap_core::GraphLayer::Histogram,
+        };
+        let lspec = leap_plot::builder::GraphSpec {
+            title: format!("{x_name} vs {y_name}"),
+            x: x_name.clone(),
+            y: Some(y_name.clone()),
+            color: spec.color_col.clone(),
+            size: None,
+            wrap: spec.wrap_col.clone(),
+            overlay: None,
+            layers: vec![layer],
+            show_legend: true,
+        };
+        let options = leap_plot::builder::GraphExportOptions::default();
+        let svg = leap_plot::builder::render_graph_svg(&lspec, &data, &options).map_err(|e| {
+            LeapError::InvalidInput(format!("graph svg render failed: {e}"))
+        })?;
+        std::fs::write(path, svg).map_err(|e| {
+            LeapError::Storage(format!("cannot write SVG {}: {e}", path.display()))
+        })?;
+        Ok(())
+    }
+
+    // ── menu dispatch ─────────────────────────────────────────────────────
+
+    /// Apply a top menu action (opens dialogs / toggles panels). The workspace
+    /// bar itself already cycles the profile / high-contrast state, so those
+    /// are no-ops here.
+    pub fn dispatch_menu_action(&mut self, action: MenuAction) {
+        match action {
+            MenuAction::Distribution => self.open_launch_dialog(AnalysisPlatform::Distribution),
+            MenuAction::FitYByX => self.open_launch_dialog(AnalysisPlatform::FitYByX),
+            MenuAction::FitModel => self.open_launch_dialog(AnalysisPlatform::FitModel),
+            MenuAction::Multivariate => self.open_launch_dialog(AnalysisPlatform::Multivariate),
+            MenuAction::Contingency => self.open_launch_dialog(AnalysisPlatform::Contingency),
+            MenuAction::GraphBuilder => self.show_graph_builder = !self.show_graph_builder,
+            MenuAction::FormulaColumn => {
+                self.formula_open = true;
+                self.formula_name.clear();
+                self.formula_src.clear();
+            }
+            MenuAction::SummaryTable => self.summary_open = true,
+            MenuAction::SwitchProfile => {}
+            MenuAction::ToggleHighContrast => {}
+        }
+    }
+
+    fn open_launch_dialog(&mut self, platform: AnalysisPlatform) {
+        self.launch_dialog.set_platform(platform);
+        self.launch_open = true;
+    }
+
     // ── persistence ───────────────────────────────────────────────────────
 
     /// Persist the current state to a `.leap` project directory.
@@ -898,6 +1613,11 @@ impl LeapApp {
         self.y_col = None;
         self.sort_view = None;
         self.filter_view = None;
+        self.formula_columns.clear();
+        self.refresh_sidebar();
+        self.report_tree = Vec::new();
+        self.report_sink = report::ReportActionSink::default();
+        self.last_launch = None;
         self.sync_grid();
 
         Ok(())
@@ -1017,10 +1737,171 @@ impl LeapApp {
 
     /// Render the full UI into the current egui context (headless-safe).
     pub fn render(&mut self, ctx: &Context) {
-        egui::TopBottomPanel::top("leap_chrome").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Leap");
+        self.workspace.apply_to_ctx(ctx);
+
+        // Top menu bar (File / Tables / Analyze / Graph / View).
+        let mut events = Vec::new();
+        egui::TopBottomPanel::top("leap_top_menu_bar").show(ctx, |ui| {
+            events.append(&mut workspace::render_top_menu_bar(ui, &mut self.workspace));
+        });
+        for action in events {
+            self.dispatch_menu_action(action);
+        }
+
+        if !self.is_ready() {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(140.0);
+                    ui.heading("LEAP — no data imported");
+                    ui.weak("Import a CSV or Parquet file to start the vertical slice.");
+                });
+            });
+            return;
+        }
+
+        match self.workspace.profile {
+            WorkspaceProfile::ClassicWorkbench => self.render_classic(ctx),
+            WorkspaceProfile::ModernDocked => self.render_modern(ctx),
+        }
+
+        // ── G4 Alpha dialogs ────────────────────────────────────────────
+
+        if self.launch_open {
+            let cols: Vec<ColumnMeta> = self.columns.clone();
+            egui::Window::new("Launch Analysis")
+                .collapsible(false)
+                .resizable(true)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    let request = self.launch_dialog.render(ui, &cols);
+                    if let Some(req) = request {
+                        let _ = self.run_launch(req);
+                        self.launch_open = false;
+                    }
+                });
+        }
+
+        if self.formula_open {
+            egui::Window::new("Formula Column")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.label("Column name");
+                    ui.text_edit_singleline(&mut self.formula_name);
+                    ui.label("Formula (e.g. x * 2)");
+                    ui.text_edit_multiline(&mut self.formula_src);
+                    ui.horizontal(|ui| {
+                        if ui.button("Create").clicked() {
+                            let name = self.formula_name.clone();
+                            let src = self.formula_src.clone();
+                            if self.add_formula_column(&name, &src).is_ok() {
+                                self.formula_open = false;
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.formula_open = false;
+                        }
+                    });
+                });
+        }
+
+        if self.summary_open {
+            egui::Window::new("Summary Table")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.heading("Columns — summary statistics");
+                    let mut columns = Vec::new();
+                    for (i, col) in self.columns.iter().enumerate() {
+                        let vals: Vec<f64> = self.rows.iter().filter_map(|r| r.get(i)).filter_map(|c| {
+                            let c = c.clone();
+                            cell_as_f64(c)
+                        }).collect();
+                        let line = if vals.is_empty() {
+                            format!("{}  (non-numeric)", col.name)
+                        } else {
+                            let n = vals.len();
+                            let mean = vals.iter().sum::<f64>() / n as f64;
+                            let sd = (vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n as f64).sqrt();
+                            let min = vals.iter().copied().fold(f64::INFINITY, f64::min);
+                            let max = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                            format!(
+                                "{}  n={}  mean={:.4}  sd={:.4}  min={:.4}  max={:.4}",
+                                col.name, n, mean, sd, min, max
+                            )
+                        };
+                        columns.push(line);
+                    }
+                    for line in &columns {
+                        ui.label(line);
+                    }
+                    if ui.button("Close").clicked() {
+                        self.summary_open = false;
+                    }
+                });
+        }
+    }
+
+    /// Classic Workbench profile: 3-pane sidebar + central grid + report
+    /// tree/graph-builder/analysis right rail (G4 Alpha layout).
+    fn render_classic(&mut self, ctx: &Context) {
+        // Refresh the sidebar metadata against the live state.
+        self.refresh_sidebar();
+        self.sidebar.render_panes(ctx);
+
+        egui::SidePanel::right("right_panel")
+            .resizable(true)
+            .default_width(380.0)
+            .show(ctx, |ui| {
+                ui.heading("Report");
+                let mut tree = std::mem::take(&mut self.report_tree);
+                let mut sink = std::mem::take(&mut self.report_sink);
+                report::render_report_tree(ui, &mut tree, &mut sink);
+                self.report_tree = tree;
+                self.report_sink = sink;
                 ui.separator();
+                if self.show_graph_builder {
+                    let cols: Vec<String> = self.columns.iter().map(|c| c.name.clone()).collect();
+                    self.graph_builder.render(ui, &cols);
+                    if ui.button("Export Graph SVG").clicked() {
+                        if let Some(source) = self.source_path.clone() {
+                            let out = source.with_file_name("graph.svg");
+                            let _ = self.export_graph_svg(&out);
+                        }
+                    }
+                }
+                ui.separator();
+                self.analysis.current_version = self.version();
+                analysis::show(ui, &mut self.analysis);
+            });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Undo").clicked() {
+                    self.undo();
+                }
+                if ui.button("Redo").clicked() {
+                    self.redo();
+                }
+                if ui.button("Fit OLS").clicked() {
+                    if let (Some(x), Some(y)) = (self.x_col.clone(), self.y_col.clone()) {
+                        let _ = self.fit_ols(&x, &y);
+                    }
+                }
+                if self.analysis.refit_requested {
+                    let _ = self.refit_if_stale();
+                    self.analysis.reset_refit_request();
+                }
+            });
+            self.grid.ui(ui.ctx());
+        });
+    }
+
+    /// Modern Docked profile (G3 baseline): top chrome + linked plots left +
+    /// analysis right + central grid.
+    fn render_modern(&mut self, ctx: &Context) {
+        egui::TopBottomPanel::bottom("leap_chrome").show(ctx, |ui| {
+            ui.horizontal(|ui| {
                 ui.weak(if self.is_ready() {
                     format!(
                         "{} rows · v{} · {} cols",
@@ -1029,7 +1910,7 @@ impl LeapApp {
                         self.columns.len()
                     )
                 } else {
-                    "no data — import a CSV or Parquet file".to_string()
+                    "no data".to_string()
                 });
                 ui.add_space(8.0);
                 if ui.button("Undo").clicked() {
@@ -1050,24 +1931,11 @@ impl LeapApp {
             });
         });
 
-        if !self.is_ready() {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(140.0);
-                    ui.heading("Leap — no data imported");
-                    ui.weak("Import a CSV or Parquet file to start the vertical slice.");
-                });
-            });
-            return;
-        }
-
         egui::SidePanel::left("left_panel")
             .resizable(true)
             .default_width(340.0)
             .show(ctx, |ui| {
                 ui.heading("Linked plots");
-                let data_cols: Vec<&str> = self.x_col.as_deref().into_iter().collect();
-                let _ = data_cols;
                 let points = self.plot_points();
                 let linked = &mut self.linked;
                 linked.render(ui, &points, 12);
