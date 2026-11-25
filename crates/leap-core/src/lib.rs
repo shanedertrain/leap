@@ -1,1 +1,748 @@
-//! Leap statistical application crate: leap-core (GPL-3.0-or-later).
+//! Leap canonical shared domain types (GPL-3.0-or-later).
+//!
+//! These types are the shared contract between leap-data, leap-stats, leap-plot,
+//! leap-cli and leap-app. They are data-only: no IO, no global state, no GUI
+//! coupling. All data structs derive `Debug, Clone, PartialEq, Serialize, Deserialize`.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+// ---------------------------------------------------------------------------
+// Identity newtypes
+// ---------------------------------------------------------------------------
+
+/// Stable logical row identity within a dataset. Never reused after deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RowId(pub u64);
+
+impl fmt::Display for RowId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Immutable snapshot identity for a dataset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DatasetVersion(pub u64);
+
+impl fmt::Display for DatasetVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Column descriptors
+// ---------------------------------------------------------------------------
+
+/// Modeling type of a logical column (per DATA_MODEL.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelingType {
+    Continuous,
+    Nominal,
+    Ordinal,
+}
+
+/// Physical unit annotation. `None` means "no unit declared" (not an error).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Units(pub Option<String>);
+
+impl Units {
+    pub fn new(unit: impl Into<String>) -> Self {
+        Self(Some(unit.into()))
+    }
+
+    pub fn none() -> Self {
+        Self(None)
+    }
+
+    pub fn as_deref(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
+
+impl From<&str> for Units {
+    fn from(s: &str) -> Self {
+        Self(Some(s.to_string()))
+    }
+}
+
+/// Logical column metadata. Values remain at original precision; formatting is not stored here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColumnMeta {
+    pub name: String,
+    pub modeling_type: ModelingType,
+    pub units: Units,
+    pub nullable: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Cell values
+// ---------------------------------------------------------------------------
+
+/// Typed scalar cell value. Null is explicit; NaN never appears in `Float` values.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CellValue {
+    Float(f64),
+    Int(i64),
+    Text(String),
+    Null,
+}
+
+// ---------------------------------------------------------------------------
+// Selection
+// ---------------------------------------------------------------------------
+
+/// Explicit set of selected row IDs. Never encodes "implicit exclusion": an
+/// empty selection means "no rows selected", not "all other rows excluded".
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionSet {
+    /// Explicit membership; sorted, deduplicated by construction.
+    ids: BTreeSet<RowId>,
+}
+
+impl SelectionSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_ids<I: IntoIterator<Item = RowId>>(ids: I) -> Self {
+        Self { ids: ids.into_iter().collect() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    pub fn contains(&self, id: RowId) -> bool {
+        self.ids.contains(&id)
+    }
+
+    /// Toggle membership; returns the new membership state (true = now selected).
+    pub fn toggle(&mut self, id: RowId) -> bool {
+        if self.ids.remove(&id) {
+            false
+        } else {
+            self.ids.insert(id);
+            true
+        }
+    }
+
+    /// Replace the whole selection with the given IDs (deduplicated, sorted).
+    pub fn replace<I: IntoIterator<Item = RowId>>(&mut self, ids: I) {
+        self.ids = ids.into_iter().collect();
+    }
+
+    /// Iterate over the selected IDs in ascending order.
+    pub fn iter(&self) -> impl Iterator<Item = RowId> + '_ {
+        self.ids.iter().copied()
+    }
+
+    pub fn contains_all<I: IntoIterator<Item = RowId>>(&self, ids: I) -> bool {
+        ids.into_iter().all(|id| self.ids.contains(&id))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Edit operations
+// ---------------------------------------------------------------------------
+
+/// A versioned edit with its before/after payloads (for undo/redo and audit).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum EditOp {
+    /// Set a single cell value. `col` is the column name.
+    SetCell {
+        row_id: RowId,
+        col: String,
+        old: Option<CellValue>,
+        new: CellValue,
+    },
+    /// Change exclusion state (row excluded from analysis). `old`/`new` are the
+    /// previous/next exclusion status.
+    SetExcluded {
+        row_id: RowId,
+        old: bool,
+        new: bool,
+    },
+    /// Change column metadata. `col` is the column name.
+    SetColumnMeta {
+        col: String,
+        old: ColumnMeta,
+        new: ColumnMeta,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Cancellation
+// ---------------------------------------------------------------------------
+
+/// Shared cancellation flag for long-running jobs. Clone-cheap (Arc), atomic.
+#[derive(Debug, Clone)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Signal cancellation to all clones of this token.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Return `Err(LeapError::Cancelled)` if cancellation was requested.
+    pub fn check(&self) -> Result<(), LeapError> {
+        if self.is_cancelled() {
+            Err(LeapError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Canonical error type shared by all Leap crates.
+#[derive(Debug, thiserror::Error)]
+pub enum LeapError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("parse error: {0}")]
+    Parse(String),
+    #[error("schema error: {0}")]
+    Schema(String),
+    #[error("numerical error: {0}")]
+    Numerical(String),
+    #[error("insufficient data: {0}")]
+    InsufficientData(String),
+    #[error("operation cancelled")]
+    Cancelled,
+    #[error("storage error: {0}")]
+    Storage(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+}
+
+// ---------------------------------------------------------------------------
+// OLS regression
+// ---------------------------------------------------------------------------
+
+/// Request to fit an OLS model. Scope is recorded explicitly: either all
+/// eligible rows or an explicit selected subset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OlsRequest {
+    pub dataset_version: DatasetVersion,
+    pub x_col: String,
+    pub y_col: String,
+    pub selected_only: bool,
+    #[serde(default)]
+    pub selection: Option<SelectionSet>,
+    #[serde(default = "default_true")]
+    pub intercept: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// One fitted coefficient line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoefficientRow {
+    pub name: String,
+    pub estimate: f64,
+    pub std_error: f64,
+    pub t_stat: f64,
+    pub p_value: f64,
+}
+
+/// OLS result, carrying the identity of the data it was fitted on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OlsResult {
+    pub dataset_version: DatasetVersion,
+    pub n_used: usize,
+    pub selected_only: bool,
+    pub coefficients: Vec<CoefficientRow>,
+    pub r_squared: f64,
+    pub residual_sd: f64,
+    pub rss: f64,
+    pub tss: f64,
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics
+// ---------------------------------------------------------------------------
+
+/// Residual diagnostics for an OLS-like fit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiagnosticsResult {
+    pub n_used: usize,
+    pub mean_residual: f64,
+    pub residual_sd: f64,
+    pub skewness: f64,
+    pub kurtosis: f64,
+    pub mean_abs_residual: f64,
+}
+
+// ---------------------------------------------------------------------------
+// Profiler
+// ---------------------------------------------------------------------------
+
+/// One profiler slice: a factor level and the response summary at that level.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfilerSlice {
+    pub factor: String,
+    pub level: String,
+    pub mean: f64,
+    pub sd: f64,
+    pub n: usize,
+}
+
+/// An ordered set of profiler slices, one per factor (grouped in column order).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ProfilerGrid {
+    pub slices: Vec<ProfilerSlice>,
+    pub factor_order: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Descriptives / histogram
+// ---------------------------------------------------------------------------
+
+/// Descriptive statistics over a single numeric column.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DescriptivesResult {
+    pub n: usize,
+    pub mean: f64,
+    pub sd: f64,
+    pub min: f64,
+    pub max: f64,
+    pub median: f64,
+    pub q1: f64,
+    pub q3: f64,
+    pub skewness: f64,
+    pub kurtosis: f64,
+}
+
+/// A histogram bin.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistogramBin {
+    pub x_start: f64,
+    pub x_end: f64,
+    pub count: u64,
+}
+
+// ---------------------------------------------------------------------------
+// ANOVA
+// ---------------------------------------------------------------------------
+
+/// Result of a one-way ANOVA over groups.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnovaResult {
+    pub k: usize,
+    pub groups: Vec<Vec<f64>>,
+    pub df_between: i64,
+    pub df_within: i64,
+    pub ss_between: f64,
+    pub ss_within: f64,
+    pub ms_between: f64,
+    pub ms_within: f64,
+    pub f_stat: f64,
+    pub p_value: f64,
+    pub r_squared: f64,
+    pub residual_sd: f64,
+}
+
+impl AnovaResult {
+    pub fn total_n(&self) -> usize {
+        self.groups.iter().map(|g| g.len()).sum()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Plotting
+// ---------------------------------------------------------------------------
+
+/// Supported plot families (P0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlotKind {
+    Scatter,
+    Line,
+    Bar,
+    Histogram,
+    Box,
+    Qq,
+}
+
+/// Declarative, backend-neutral plot specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlotSpec {
+    pub spec_version: u32,
+    pub kind: PlotKind,
+    pub x_col: String,
+    #[serde(default)]
+    pub y_col: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub x_label: Option<String>,
+    #[serde(default)]
+    pub y_label: Option<String>,
+    /// Explicit selection scope; `None` means the full (eligible) dataset.
+    #[serde(default)]
+    pub selection: Option<SelectionSet>,
+    /// Histogram bin count; ignored for other plot kinds.
+    #[serde(default)]
+    pub bins: Option<u32>,
+    #[serde(default = "default_true")]
+    pub legend: bool,
+}
+
+/// Axis-aligned rectangle used for brushing. Normalized on construction.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BrushRect {
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+}
+
+impl BrushRect {
+    pub fn new(x_min: f64, x_max: f64, y_min: f64, y_max: f64) -> Self {
+        Self {
+            x_min: x_min.min(x_max),
+            x_max: x_min.max(x_max),
+            y_min: y_min.min(y_max),
+            y_max: y_min.max(y_max),
+        }
+    }
+
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.x_min && x <= self.x_max && y >= self.y_min && y <= self.y_max
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{from_str, to_string};
+
+    fn roundtrip<T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(v: &T) {
+        let json = to_string(v).unwrap();
+        let back: T = from_str(&json).unwrap();
+        assert_eq!(&back, v, "serde round-trip mismatch (json={json})");
+        // Serialization must also be stable (idempotent key order etc.).
+        let json2 = to_string(&back).unwrap();
+        assert_eq!(json, json2);
+    }
+
+    fn sample_column_meta() -> ColumnMeta {
+        ColumnMeta {
+            name: "temperature".to_string(),
+            modeling_type: ModelingType::Continuous,
+            units: Units::new("°C"),
+            nullable: true,
+        }
+    }
+
+    #[test]
+    fn newtypes_serde_roundtrip() {
+        roundtrip(&RowId(42));
+        roundtrip(&DatasetVersion(7));
+    }
+
+    #[test]
+    fn modeling_type_serde_roundtrip() {
+        for t in [ModelingType::Continuous, ModelingType::Nominal, ModelingType::Ordinal] {
+            roundtrip(&t);
+        }
+        // Wire format is lowercase.
+        assert_eq!(to_string(&ModelingType::Ordinal).unwrap(), "\"ordinal\"");
+    }
+
+    #[test]
+    fn units_serde_roundtrip() {
+        roundtrip(&Units(None));
+        roundtrip(&Units(Some("kg".to_string())));
+        assert_eq!(Units::new("m"), Units::from("m"));
+        assert_eq!(Units::none().as_deref(), None);
+        assert_eq!(Units::new("m").as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn column_meta_serde_roundtrip() {
+        roundtrip(&sample_column_meta());
+        let mut m = sample_column_meta();
+        m.units = Units::none();
+        m.nullable = false;
+        m.modeling_type = ModelingType::Nominal;
+        roundtrip(&m);
+    }
+
+    #[test]
+    fn cell_value_serde_roundtrip() {
+        for v in [
+            CellValue::Float(1.5),
+            CellValue::Int(-7),
+            CellValue::Text("hi".to_string()),
+            CellValue::Null,
+        ] {
+            roundtrip(&v);
+        }
+    }
+
+    #[test]
+    fn selection_set_serde_roundtrip() {
+        let s = SelectionSet::from_ids([RowId(3), RowId(1), RowId(2), RowId(2)]);
+        roundtrip(&s);
+        let json = to_string(&s).unwrap();
+        assert!(json.contains("\"ids\""));
+    }
+
+    #[test]
+    fn selection_set_ops() {
+        let mut s = SelectionSet::new();
+        assert!(s.is_empty());
+        assert_eq!(s.len(), 0);
+
+        s.toggle(RowId(5));
+        assert!(s.contains(RowId(5)));
+        assert_eq!(s.len(), 1);
+        assert!(!s.toggle(RowId(5)));
+        assert!(!s.contains(RowId(5)));
+
+        s.replace([RowId(2), RowId(8), RowId(3)]);
+        assert_eq!(s.len(), 3);
+        // Sorted ascending.
+        let ids: Vec<RowId> = s.iter().collect();
+        assert_eq!(ids, vec![RowId(2), RowId(3), RowId(8)]);
+        assert!(s.contains_all([RowId(2), RowId(3)]));
+        assert!(!s.contains_all([RowId(2), RowId(99)]));
+
+        // Replace is additive-safe: deduplicates.
+        s.replace([RowId(2), RowId(2), RowId(4)]);
+        assert_eq!(s.len(), 2);
+    }
+
+    #[test]
+    fn edit_op_serde_roundtrip() {
+        let ops = vec![
+            EditOp::SetCell {
+                row_id: RowId(1),
+                col: "x".to_string(),
+                old: Some(CellValue::Float(1.0)),
+                new: CellValue::Float(2.0),
+            },
+            EditOp::SetCell {
+                row_id: RowId(2),
+                col: "y".to_string(),
+                old: None,
+                new: CellValue::Null,
+            },
+            EditOp::SetExcluded { row_id: RowId(3), old: false, new: true },
+            EditOp::SetColumnMeta {
+                col: "x".to_string(),
+                old: sample_column_meta(),
+                new: ColumnMeta {
+                    name: "x".to_string(),
+                    modeling_type: ModelingType::Ordinal,
+                    units: Units::none(),
+                    nullable: false,
+                },
+            },
+        ];
+        roundtrip(&ops);
+    }
+
+    #[test]
+    fn cancel_token_semantics() {
+        let token = CancelToken::new();
+        assert!(!token.is_cancelled());
+        assert!(token.check().is_ok());
+        let clone = token.clone();
+        clone.cancel();
+        assert!(token.is_cancelled());
+        assert!(token.check().is_err());
+        match token.check().unwrap_err() {
+            LeapError::Cancelled => {}
+            other => panic!("expected Cancelled, got {other:?}"),
+        }
+        // Clones share state.
+        let other = CancelToken::new();
+        assert!(!other.is_cancelled());
+    }
+
+    #[test]
+    fn leap_error_display() {
+        assert!(LeapError::Cancelled.to_string().contains("cancelled"));
+        assert!(LeapError::Schema("bad".to_string()).to_string().contains("schema"));
+        assert!(LeapError::InsufficientData("n/a".to_string()).to_string().contains("insufficient"));
+        let io = LeapError::from(std::io::Error::new(std::io::ErrorKind::NotFound, "x"));
+        assert!(io.to_string().contains("I/O"));
+    }
+
+    #[test]
+    fn ols_types_serde_roundtrip() {
+        let req = OlsRequest {
+            dataset_version: DatasetVersion(3),
+            x_col: "x".to_string(),
+            y_col: "y".to_string(),
+            selected_only: true,
+            selection: Some(SelectionSet::from_ids([RowId(1), RowId(2)])),
+            intercept: true,
+        };
+        roundtrip(&req);
+        let req2 = OlsRequest { selection: None, intercept: true, selected_only: false, dataset_version: DatasetVersion(1), x_col: "a".into(), y_col: "b".into() };
+        roundtrip(&req2);
+
+        let coef = CoefficientRow {
+            name: "intercept".to_string(),
+            estimate: 1.5,
+            std_error: 0.4,
+            t_stat: 3.75,
+            p_value: 0.001,
+        };
+        roundtrip(&coef);
+
+        let res = OlsResult {
+            dataset_version: DatasetVersion(3),
+            n_used: 12,
+            selected_only: true,
+            coefficients: vec![coef],
+            r_squared: 0.95,
+            residual_sd: 0.1,
+            rss: 1.2,
+            tss: 24.0,
+        };
+        roundtrip(&res);
+    }
+
+    #[test]
+    fn diagnostics_profiler_descriptive_histogram_serde_roundtrip() {
+        roundtrip(&DiagnosticsResult {
+            n_used: 10,
+            mean_residual: 0.01,
+            residual_sd: 0.2,
+            skewness: 0.3,
+            kurtosis: 1.1,
+            mean_abs_residual: 0.15,
+        });
+        roundtrip(&ProfilerSlice {
+            factor: "temp".to_string(),
+            level: "low".to_string(),
+            mean: 2.5,
+            sd: 0.2,
+            n: 8,
+        });
+        roundtrip(&ProfilerGrid {
+            slices: vec![ProfilerSlice {
+                factor: "temp".to_string(),
+                level: "low".to_string(),
+                mean: 2.5,
+                sd: 0.2,
+                n: 8,
+            }],
+            factor_order: vec!["temp".to_string()],
+        });
+        roundtrip(&DescriptivesResult {
+            n: 5,
+            mean: 1.0,
+            sd: 2.0,
+            min: -1.0,
+            max: 3.0,
+            median: 1.0,
+            q1: 0.0,
+            q3: 2.0,
+            skewness: 0.1,
+            kurtosis: 2.9,
+        });
+        roundtrip(&HistogramBin { x_start: 0.0, x_end: 1.0, count: 7 });
+    }
+
+    #[test]
+    fn anova_result_serde_roundtrip() {
+        let a = AnovaResult {
+            k: 2,
+            groups: vec![vec![1.0, 2.0, 3.0], vec![4.0, 5.0]],
+            df_between: 1,
+            df_within: 3,
+            ss_between: 6.25,
+            ss_within: 1.25,
+            ms_between: 6.25,
+            ms_within: 0.4166666667,
+            f_stat: 15.0,
+            p_value: 0.017,
+            r_squared: 0.833,
+            residual_sd: 0.6455,
+        };
+        roundtrip(&a);
+        assert_eq!(a.total_n(), 5);
+    }
+
+    #[test]
+    fn plot_types_serde_roundtrip() {
+        for kind in [
+            PlotKind::Scatter,
+            PlotKind::Line,
+            PlotKind::Bar,
+            PlotKind::Histogram,
+            PlotKind::Box,
+            PlotKind::Qq,
+        ] {
+            roundtrip(&kind);
+        }
+        let spec = PlotSpec {
+            spec_version: 1,
+            kind: PlotKind::Histogram,
+            x_col: "x".to_string(),
+            y_col: None,
+            title: Some("dist".to_string()),
+            x_label: Some("x".to_string()),
+            y_label: None,
+            selection: Some(SelectionSet::from_ids([RowId(1)])),
+            bins: Some(20),
+            legend: true,
+        };
+        roundtrip(&spec);
+        // Minimal spec: defaults apply.
+        let minimal: PlotSpec =
+            from_str("{\"spec_version\":1,\"kind\":\"scatter\",\"x_col\":\"x\"}").unwrap();
+        assert_eq!(minimal.kind, PlotKind::Scatter);
+        assert_eq!(minimal.bins, None);
+        assert!(minimal.legend);
+
+        let rect = BrushRect::new(10.0, 2.0, 5.0, -1.0);
+        assert_eq!(rect, BrushRect { x_min: 2.0, x_max: 10.0, y_min: -1.0, y_max: 5.0 });
+        assert!(rect.contains(5.0, 0.0));
+        assert!(!rect.contains(1.0, 0.0));
+        roundtrip(&rect);
+    }
+}
