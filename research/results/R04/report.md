@@ -1,9 +1,11 @@
 # R04 — Desktop prototypes: egui/eframe+wgpu vs Densa vs GPUI
 
-Mission: R04 (Desktop prototypes). Evidence labels used throughout: `documented` (from repo docs), `source_inspected` (not done here — no sources available offline), `prototype_tested` (not done — blocked), `independently_verified` (not done).
+Mission: R04 (Desktop prototypes). Evidence labels used throughout: `documented` (from repo docs), `source_inspected` (not done here — no sources available offline), `prototype_tested` (headless egui slice now done — see "Headless prototype results"), `independently_verified` (not done).
 
 ## Question and scope
-Equivalent minimal desktop prototypes of the same vertical UX workflow (import/grid/edit, docking, linked plots, selection, accessibility, DPI, software fallback, offline build) for three candidates: egui/eframe+wgpu, Densa, GPUI. Deliver: rubric.json and the exact prototype harness spec. This report does NOT contain measured results: the sandbox has no network access and no `cargo`/`rustc`/`rustup` toolchain, so no source fetch, no build, and no benchmark execution is possible. Everything requiring a toolchain or network is explicitly **blocked/deferred** with exact next steps (see below).
+Equivalent minimal desktop prototypes of the same vertical UX workflow (import/grid/edit, docking, linked plots, selection, accessibility, DPI, software fallback, offline build) for three candidates: egui/eframe+wgpu, Densa, GPUI. Deliver: rubric.json and the exact prototype harness spec.
+
+**Update (headless CPU run landed):** a headless egui/egui_plot 0.31 vertical-slice prototype now exists under `prototypes/r04-desktop-ui/` (no windowing/GPU — `egui::Context::run` with explicit `RawInput`). It is a *prototype_tested* artifact for the egui candidate only; Densa/GPUI remain blocked. Every number below is headless CPU and explicitly nonrepresentative of GPU wgpu frame pacing. A networked/target-hardware run is still required for real scores.
 
 ## Scope of data and harness
 - Shared synthetic dataset: 1,000 rows x 4 float64 columns + 2 string columns, deterministic seed 20261123 (per BENCHMARK_PROTOCOL.md fixture discipline; actual generator not built here — deferred).
@@ -25,13 +27,41 @@ Not inspectable offline. Expected graph (documented as hypothesis, not verified)
 No source files were read or hashed; no provenance hashes recorded. Do not treat any of this as source_inspected.
 
 ## Commands and environments
-Environment (this sandbox, verified): Linux x86_64 (g481, kernel 7.2.8-9-omarchy), no `cargo`, no `rustc`, no `rustup` (checked in PATH), no network. Therefore:
-- `cargo --version` → not found (documented via `which`)
-- `rustc --version` → not found (documented via `which`)
-No prototype build or run was executed. No benchmark was run. No numeric results exist.
+Environment (this sandbox, verified): Linux x86_64, rustc/cargo 1.98.0 (workspace crates pre-cached), no network. A headless CPU prototype run and tests are possible; source fetch, native (eframe/wgpu) binary builds, and any GPU/display behavior are not. The headless CPU tests were executed (see Headless prototype results); no target-hardware benchmark was run.
 
-## Results with raw artifacts
-None — blocked. Per the evidence policy, **no numeric scores, FPS, latency, or build times are reported**. The rubric (rubric.json) lists every criterion with score `null` and status `not_measured_blocked_offline`, plus documented notes and mandatory pass/fail constraints left `not_verified_blocked_offline`. Any future run must append raw CSV/JSON artifacts under `research/results/R04/` (per BENCHMARK_PROTOCOL.md: hardware, OS/driver, power mode, viewport, DPI, build flags, dependency versions, warm-up, sample counts, median/p95/p99) before a score can be reported.
+## Headless prototype results (prototype_tested_headless_cpu — NOT GPU wgpu)
+
+A headless egui/egui_plot 0.31 slice now runs under `prototypes/r04-desktop-ui/`
+(isolated, disposable; no windowing, X11/Wayland, or GPU). Built with
+`cargo test -p r04-desktop-ui --offline --locked`.
+
+Coverage implemented in the prototype:
+- Virtualized data grid rendering only the visible window of a 100k-row table (`ScrollArea::show_rows`, row height 22 px; measured 30 rows / 180 cells rendered per frame at 1280x800 in tests).
+- Cell edit + undo/redo with atomic validation: numeric columns parse-checked; invalid input leaves the model stale and restores prior value; string columns must be non-empty. Commit marks the fitted model output (OLS y = intercept + slope * x over the synthetic fixture) stale; a Refit button recomputes and clears the stale indicator.
+- Linked scatter + histogram (egui_plot) sharing an explicit row-ID selection set; plots render the selected rows without implicitly excluding anything (unselected points stay visible).
+- Keyboard navigation state (arrows/Home/End, Enter to edit, Escape to cancel, Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y) and accessibility labels on the status/model/selection/grid/plots affordances (egui `WidgetInfo::labeled`).
+
+Raw results in `research/results/R04/egui_headless_results.json` (100 measured frames after 10 warmup frames; 1280x800, Linux x86_64, `egui 0.31`; **headless CPU / nonrepresentative of GPU wgpu frame pacing**) — table values are re-read directly from that committed JSON at commit time:
+
+| metric | value (ms) |
+|---|---|
+| min | 26.41 |
+| mean | 28.35 |
+| p50 | 27.57 |
+| p95 | 31.48 |
+| p99 | 45.02 |
+| max | 45.02 |
+
+The 100k-point scatter is rendered every frame (no decimation); the latency above
+therefore includes that full-set draw cost, which is not sustainable per frame on
+a target machine. `accessibility_labels_present_in_output` verifies that accessibility labels were actually registered during the pass (it enables egui's
+debug widget-info capture and asserts the expected labels exist in the pass output); it does **not** verify screen-reader behavior (requires a display and assistive tech — still deferred).
+
+Tests (`prototypes/r04-desktop-ui/tests/headless_frames.rs`): multi-frame headless passes, bounded virtualization window, edit/undo/redo stale indicator, injected-event keyboard navigation, Ctrl+Z/Ctrl+Shift+Z, explicit-selection linking, and the 100-frame latency run that writes the JSON artifact.
+
+## Results with raw artifacts (target-hardware)
+
+None — no target-hardware release run exists. Per the evidence policy, **no numeric scores, FPS, latency, or build times are reported** except the headless CPU measurement above. Densa/GPUI scores remain `not_measured_blocked_offline`; mandatory pass/fail constraints requiring a display/screen reader/offline build are left `not_verified_blocked_offline`. Any future target-hardware run must append raw CSV/JSON artifacts under `research/results/R04/` (per BENCHMARK_PROTOCOL.md: hardware, OS/driver, power mode, viewport, DPI, build flags, dependency versions, warm-up, sample counts, median/p95/p99) before a score can be reported.
 
 ## Prototype harness spec (exact, for a future networked run)
 Repository shape (isolated, disposable; not merged): `research/results/R04/prototype/` (created only on the executing machine; it is deliberately absent here).
@@ -53,7 +83,7 @@ Repository shape (isolated, disposable; not merged): `research/results/R04/proto
 Tradeoffs documented by the repo only; tradeoff quantification requires measured prototypes.
 
 ## Failures and uncertainty
-- Sandbox has no network and no Rust toolchain → no fetch, no source inspection, no build, no run, no license inspection, no benchmark. Every claim above is `documented` from repo docs only; everything else is `blocked/deferred`.
+- No network → no fetch, no source inspection, no license inspection, no release/native binary build, no target-hardware measurement. The headless CPU prototype run (prototype_tested) is documented in the Headless prototype results section.
 - Densa/GPUI repo redirects and maturity are explicitly flagged unverified in UPSTREAM_REUSE.md.
 - Screen-reader support, DPI behavior, graphics fallback, and offline build feasibility are **unverified by any measurement here**.
 - Weight sensitivity: TECHNOLOGY_SELECTION.md weights 25/25/15/15/15/5; without measured scores, weight sensitivity cannot be computed. Do not interpret null totals as a winner.
@@ -77,9 +107,9 @@ No selection is made by this report. The repository already carries `egui/eframe
 | R11 (after R04): synthesize GUI decision | architecture-decisions/ | ADR-001 approved by owner |
 
 ## Deferred items (exact next steps)
-All items requiring online docs/crates/source fetch:
+All items requiring network/display/target hardware (the headless CPU prototype run above is NOT one of these):
 1. Fetch exact egui/eframe/wgpu, Densa, GPUI repos and manifests (raw URLs from UPSTREAM_REUSE.md); record revisions and LICENSE files. Next step: networked machine with git; record `git rev-parse HEAD` and license text under `research/results/R04/`.
-2. Build pinned prototypes (`cargo build --release --offline` once deps are vendored) — requires Rust toolchain + vendored crates; not possible in this sandbox.
-3. Run scenario suite and fill rubric scores — requires target-class hardware (8 cores/16 GiB/integrated graphics) and release binaries.
+2. Build pinned prototypes (`cargo build --release --offline` once deps are vendored) — requires release toolchain and vendored crates; egui/egui_plot 0.31 are installed but a release/wgpu-linked binary has not been built here.
+3. Run scenario suite and fill rubric scores — requires target-class hardware (8 cores/16 GiB/integrated graphics) and release binaries. The headless JSON above is a CPU smoke-measurement, not a target-hardware score.
 4. Accessibility/screen-reader and DPI validation — requires a display + assistive tech; must not be inferred from code.
 5. Offline build proof — requires a clean OS with network disabled; run R10/B12-style proof.
