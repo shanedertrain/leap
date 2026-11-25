@@ -1186,21 +1186,6 @@ impl LeapApp {
             AnalysisPlatform::GraphBuilder => Err(LeapError::InvalidInput(
                 "Graph Builder is not an analysis launcher".to_string(),
             )),
-            AnalysisPlatform::DoeDesigner => Err(LeapError::InvalidInput(
-                "DOE Designer is not an analysis launcher yet".to_string(),
-            )),
-            AnalysisPlatform::SpcControlChart => Err(LeapError::InvalidInput(
-                "SPC Control Chart is not an analysis launcher yet".to_string(),
-            )),
-            AnalysisPlatform::ProcessCapability => Err(LeapError::InvalidInput(
-                "Process Capability is not an analysis launcher yet".to_string(),
-            )),
-            AnalysisPlatform::GageRr => Err(LeapError::InvalidInput(
-                "Gage R&R is not an analysis launcher yet".to_string(),
-            )),
-            AnalysisPlatform::ReliabilitySurvival => Err(LeapError::InvalidInput(
-                "Reliability / Survival is not an analysis launcher yet".to_string(),
-            )),
         }
     }
 
@@ -2671,28 +2656,5 @@ mod tests {
         assert_eq!(out.rows[0][1].as_deref(), Some("y"));
         assert_eq!(out.rows[1][0], None);
         assert_eq!(out.rows[1][1], None);
-    }
-
-    #[test]
-    fn g5_launch_platforms_report_not_wired() {
-        let mut app = LeapApp::new();
-        for platform in [
-            AnalysisPlatform::DoeDesigner,
-            AnalysisPlatform::SpcControlChart,
-            AnalysisPlatform::ProcessCapability,
-            AnalysisPlatform::GageRr,
-            AnalysisPlatform::ReliabilitySurvival,
-        ] {
-            let request = LaunchRequest {
-                platform,
-                y: Vec::new(),
-                x: Vec::new(),
-                by: Vec::new(),
-                weight: None,
-                freq: None,
-            };
-            let err = app.run_launch(request).unwrap_err();
-            assert!(matches!(err, LeapError::InvalidInput(_)));
-        }
     }
 }
