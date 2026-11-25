@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Unittest for the R12 classical DOE prototype. Run: python3 -m unittest"""
 import math
+import sys
 import unittest
+from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import doe_design as doe
 
 
