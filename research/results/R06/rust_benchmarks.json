@@ -1,0 +1,60 @@
+{
+  "brush_100k": {
+    "exact_match": true,
+    "iterations": [
+      {
+        "elapsed_ms": 1.724277,
+        "selected": 10682
+      },
+      {
+        "elapsed_ms": 1.640433,
+        "selected": 10682
+      },
+      {
+        "elapsed_ms": 1.627423,
+        "selected": 10682
+      },
+      {
+        "elapsed_ms": 1.661573,
+        "selected": 10682
+      },
+      {
+        "elapsed_ms": 2.158291,
+        "selected": 10682
+      },
+      {
+        "elapsed_ms": 1.5899510000000001,
+        "selected": 10682
+      },
+      {
+        "elapsed_ms": 1.604363,
+        "selected": 10682
+      },
+      {
+        "elapsed_ms": 1.593024,
+        "selected": 10682
+      },
+      {
+        "elapsed_ms": 1.588298,
+        "selected": 10682
+      },
+      {
+        "elapsed_ms": 2.428688,
+        "selected": 10682
+      }
+    ],
+    "selected_rows": 10682
+  },
+  "dataset": {
+    "generator": "deterministic LCG (6364136223846793005, 1442695040888963407)",
+    "rows": 100000,
+    "x": "epoch_ns + uniform(1e-6..3e-6) around value_origin=1e9"
+  },
+  "environment": "linux",
+  "svg_export": {
+    "bytes": 67379,
+    "deterministic_repeat": true,
+    "points": 1000,
+    "render_ms": 3.543523
+  }
+}

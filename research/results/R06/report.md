@@ -15,11 +15,14 @@ In scope: plot_spec_schema.json, selection/precision/decimation invariants, offl
 - Local references read in this work: VISUALIZATION_ENGINE.md, DESKTOP_UI.md, PERFORMANCE_REQUIREMENTS.md, benchmarks/BENCHMARK_PROTOCOL.md, research/WORKSTREAMS.md, AGENTS.md/MASTER_PLAN.md.
 - `research/results/R06/plot_spec_schema.json` is the machine-readable spec contract (new).
 - `research/results/R06/test_precision_brushing.py` is the offline reference implementation and test (new).
+- `prototypes/r06-plot-engine/` — typed Rust prototype (new): declarative `PlotSpec`, f64-origin precision transform, exact full-data brushing, deterministic SVG export (plotters 0.3 `svg_backend`, serde).
 - Dependency graph (planned, not landed): planner → plot_spec_schema (versioned, backend-neutral) → renderer adapter (rsplot/egui/wgpu candidate) → SVG/PDF export backend; selection service consumes stable row IDs + dataset version, not raster geometry. No production code paths were wired.
 
 ## 4. Commands and environments
 - Environment: Linux worktree, Python 3.14.8, stdlib only, no network, no GPU.
-- Command to verify tests: `python3 -m unittest research/results/R06/test_precision_brushing.py -v` (expected: 8 tests OK).
+- Command to verify Python tests: `python3 -m unittest research/results/R06/test_precision_brushing.py -v` (expected: 8 tests OK).
+- Command to verify Rust prototype: `cargo test -p r06-plot-engine --offline --locked` (expected: 7 tests OK).
+- Raw Rust timings: `cargo run -p r06-plot-engine --offline --example bench` (dev/debug profile; recorded in `research/results/R06/rust_benchmarks.json`).
 - Gate command (not run by worker): `the gate runs the project's check on your merge; do not run it.`
 
 ## 5. Results with raw artifacts
@@ -32,6 +35,17 @@ Verified results (from the test run):
 - f64 origin subtraction keeps epoch-scale timestamps with tiny deltas representable and distinct in f32 (`test_epoch_scale_timestamps_tiny_deltas`, `test_no_future_datetime_regression`). Claim: **prototype_tested** (our reference implementation; not production renderer).
 - Exact brush selection over full f64 data matches brute-force reference; decimated geometry is explicitly never used as the selection source (`test_selection_matches_full_data_reference`, `test_bin_aggregates_do_not_shrink_selection_region`). Claim: **prototype_tested**.
 - Extrema-preserving decimation (gap-aware when a gap threshold is given) keeps first/last and per-bucket local max/min, retains global extrema, and returns segments that never bridge explicit gaps (`test_keep_first_last_and_extrema`, `test_gap_not_bridged`, `test_decimation_never_increases_count`). Claim: **prototype_tested** (reference model; not a production renderer).
+
+### Rust prototype (prototypes/r06-plot-engine)
+Artifacts:
+- `prototypes/r06-plot-engine/src/lib.rs` — typed `PlotSpec` (scatter/ordered line marks, axis units, scope, versioned schema contract), `OriginTransform` (f64 re-centering + integer ns-delta subtraction before f32 screen projection), `brush_rows` (exact full-data f64 rectangle → sorted stable u64 row_ids), `render_svg` (plotters `SVGBackend`, labels/units, selected-subset highlight, deterministic bytes).
+- `prototypes/r06-plot-engine/examples/bench.rs` — benchmark harness (deterministic synthetic data).
+- `research/results/R06/rust_benchmarks.json` — raw 100k-point brushing timings (10 iterations, ~1.6–2.4 ms in dev/debug profile; 10682 selected of 100000; exact match vs brute force) and 1k-point SVG export (67379 bytes; deterministic repeat; render ~3.5 ms; dev/debug profile).
+
+Verified results (from the test run: `cargo test -p r06-plot-engine --offline --locked` → 7 passed):
+- `precision_transform_keeps_tiny_deltas_distinct`: `1e9 + 1e-6` stays distinguishable after re-centering; epoch-scale ns timestamps keep their integer-ns delta exact (integer subtraction) while the raw f32 cast collapses it (`ns0 as f32 == (ns0 + 1) as f32`). Claim: **prototype_tested**.
+- `brush_matches_brute_force_and_is_sorted` (5k points) and `brush_100k_accuracy_and_latency` (100k points, <500 ms assertion; ~1.6–2.4 ms observed): selection matches brute-force over full f64 data and is sorted, deduplicated, and uses no decimated geometry. Claim: **prototype_tested**.
+- `svg_export_is_deterministic_and_has_units` / `svg_export_rejects_empty_data`: two identical renders byte-equal; output contains the title, x/y unit labels; empty data rejected. Claim: **prototype_tested**.
 
 ## 6. Alternatives and tradeoffs
 - Pure raster/pixel-hit brushing (fast) vs. exact full-data query (correct): spec requires exact selection; dense layers may be decimated for display only, never for selection. Tradeoff: selection latency vs. correctness. Reference target (PERFORMANCE_REQUIREMENTS.md): cached linked selection p95 <= 50 ms with exact uncached query distinguished.
@@ -58,5 +72,5 @@ Adopt a versioned, backend-neutral plot spec (`plot_spec_schema.json`) as the G2
 ## Claim label summary
 - Documented: VISUALIZATION_ENGINE.md, PERFORMANCE_REQUIREMENTS.md, BENCHMARK_PROTOCOL.md guidance.
 - source_inspected: none in this sandbox (no network); rsplot/plotters/egui/wgpu/Vega-Lite/Datashader/Rerun/Densa source not fetched.
-- prototype_tested: the offline reference-model tests above.
+- prototype_tested: the offline reference-model tests above, plus the typed Rust prototype in `prototypes/r06-plot-engine` (7 unit tests; 100k-point brushing and deterministic SVG export recorded in `rust_benchmarks.json`).
 - independently_verified: not yet (this report is the prototype claim; independent verification is the gate's job on merge).
