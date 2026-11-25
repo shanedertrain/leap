@@ -1,0 +1,317 @@
+{
+  "schema_version": 1,
+  "generated_for": "R02 numerical ecosystem audit",
+  "offline": true,
+  "legend": {
+    "claimed_status": "documented = claim from project docs/READMEs/name, not verified here; needs_online_audit = not inspectable offline, must be checked before adoption",
+    "decision_status": "not_decided (audit pending online inspection)"
+  },
+  "crates": {
+    "faer": {
+      "role": "dense linear algebra (BLAS-like)",
+      "license": "unverified (needs online check)",
+      "latest_version": "needs online check",
+      "status": "needs_online_audit",
+      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+    },
+    "statrs": {
+      "role": "statistics: descriptive, distributions, regression (documented)",
+      "license": "unverified (needs online check)",
+      "latest_version": "needs online check",
+      "status": "needs_online_audit",
+      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+    },
+    "ndarray": {
+      "role": "dense array container (documented)",
+      "license": "unverified (needs online check)",
+      "latest_version": "needs online check",
+      "status": "needs_online_audit",
+      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+    },
+    "nalgebra": {
+      "role": "linear algebra (documented)",
+      "license": "unverified (needs online check)",
+      "latest_version": "needs online check",
+      "status": "needs_online_audit",
+      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+    },
+    "argmin": {
+      "role": "numerical optimization (documented)",
+      "license": "unverified (needs online check)",
+      "latest_version": "needs online check",
+      "status": "needs_online_audit",
+      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+    },
+    "sprs": {
+      "role": "sparse linear algebra (documented)",
+      "license": "unverified (needs online check)",
+      "latest_version": "needs online check",
+      "status": "needs_online_audit",
+      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+    },
+    "inferust": {
+      "role": "inference (documented, uninspected)",
+      "license": "unverified (needs online check)",
+      "latest_version": "needs online check",
+      "status": "needs_online_audit",
+      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+    },
+    "Anofox (anofox-regression / anofox-statistics-rs)": {
+      "role": "regression/statistics (documented, uninspected)",
+      "license": "unverified (needs online check)",
+      "latest_version": "needs online check",
+      "status": "needs_online_audit",
+      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+    },
+    "rs-stats": {
+      "role": "statistics (documented, uninspected)",
+      "license": "unverified (needs online check)",
+      "latest_version": "needs online check",
+      "status": "needs_online_audit",
+      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+    },
+    "RustFFT": {
+      "role": "FFT (documented)",
+      "license": "unverified (needs online check)",
+      "latest_version": "needs online check",
+      "status": "needs_online_audit",
+      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+    },
+    "realfft": {
+      "role": "FFT (documented)",
+      "license": "unverified (needs online check)",
+      "latest_version": "needs online check",
+      "status": "needs_online_audit",
+      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+    },
+    "survival / prom": {
+      "role": "survival/hazard (documented, uninspected)",
+      "license": "unverified (needs online check)",
+      "latest_version": "needs online check",
+      "status": "needs_online_audit",
+      "notes": "No cargo/network in this sandbox; do not adopt from this matrix alone."
+    }
+  },
+  "methods": {
+    "descriptive/mean/variance": {
+      "recommended_provider": "not_decided",
+      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
+      "reference_implementation": "Python stdlib baseline (this directory)",
+      "rust_candidates": [
+        "faer",
+        "statrs",
+        "ndarray",
+        "nalgebra",
+        "argmin",
+        "sprs",
+        "inferust",
+        "Anofox (anofox-regression / anofox-statistics-rs)",
+        "rs-stats",
+        "RustFFT",
+        "realfft",
+        "survival / prom"
+      ],
+      "decision_status": "needs_online_audit"
+    },
+    "normal/distribution functions": {
+      "recommended_provider": "not_decided",
+      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
+      "reference_implementation": "Python stdlib baseline (this directory)",
+      "rust_candidates": [
+        "faer",
+        "statrs",
+        "ndarray",
+        "nalgebra",
+        "argmin",
+        "sprs",
+        "inferust",
+        "Anofox (anofox-regression / anofox-statistics-rs)",
+        "rs-stats",
+        "RustFFT",
+        "realfft",
+        "survival / prom"
+      ],
+      "decision_status": "needs_online_audit"
+    },
+    "t tests": {
+      "recommended_provider": "not_decided",
+      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
+      "reference_implementation": "Python stdlib baseline (this directory)",
+      "rust_candidates": [
+        "faer",
+        "statrs",
+        "ndarray",
+        "nalgebra",
+        "argmin",
+        "sprs",
+        "inferust",
+        "Anofox (anofox-regression / anofox-statistics-rs)",
+        "rs-stats",
+        "RustFFT",
+        "realfft",
+        "survival / prom"
+      ],
+      "decision_status": "needs_online_audit"
+    },
+    "OLS (QR/SVD)": {
+      "recommended_provider": "not_decided",
+      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
+      "reference_implementation": "Python stdlib baseline (this directory)",
+      "rust_candidates": [
+        "faer",
+        "statrs",
+        "ndarray",
+        "nalgebra",
+        "argmin",
+        "sprs",
+        "inferust",
+        "Anofox (anofox-regression / anofox-statistics-rs)",
+        "rs-stats",
+        "RustFFT",
+        "realfft",
+        "survival / prom"
+      ],
+      "decision_status": "needs_online_audit"
+    },
+    "ANOVA": {
+      "recommended_provider": "not_decided",
+      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
+      "reference_implementation": "Python stdlib baseline (this directory)",
+      "rust_candidates": [
+        "faer",
+        "statrs",
+        "ndarray",
+        "nalgebra",
+        "argmin",
+        "sprs",
+        "inferust",
+        "Anofox (anofox-regression / anofox-statistics-rs)",
+        "rs-stats",
+        "RustFFT",
+        "realfft",
+        "survival / prom"
+      ],
+      "decision_status": "needs_online_audit"
+    },
+    "correlations": {
+      "recommended_provider": "not_decided",
+      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
+      "reference_implementation": "Python stdlib baseline (this directory)",
+      "rust_candidates": [
+        "faer",
+        "statrs",
+        "ndarray",
+        "nalgebra",
+        "argmin",
+        "sprs",
+        "inferust",
+        "Anofox (anofox-regression / anofox-statistics-rs)",
+        "rs-stats",
+        "RustFFT",
+        "realfft",
+        "survival / prom"
+      ],
+      "decision_status": "needs_online_audit"
+    },
+    "chi-square/GOF": {
+      "recommended_provider": "not_decided",
+      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
+      "reference_implementation": "Python stdlib baseline (this directory)",
+      "rust_candidates": [
+        "faer",
+        "statrs",
+        "ndarray",
+        "nalgebra",
+        "argmin",
+        "sprs",
+        "inferust",
+        "Anofox (anofox-regression / anofox-statistics-rs)",
+        "rs-stats",
+        "RustFFT",
+        "realfft",
+        "survival / prom"
+      ],
+      "decision_status": "needs_online_audit"
+    },
+    "regression inference": {
+      "recommended_provider": "not_decided",
+      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
+      "reference_implementation": "Python stdlib baseline (this directory)",
+      "rust_candidates": [
+        "faer",
+        "statrs",
+        "ndarray",
+        "nalgebra",
+        "argmin",
+        "sprs",
+        "inferust",
+        "Anofox (anofox-regression / anofox-statistics-rs)",
+        "rs-stats",
+        "RustFFT",
+        "realfft",
+        "survival / prom"
+      ],
+      "decision_status": "needs_online_audit"
+    },
+    "DOE/optimal designs": {
+      "recommended_provider": "not_decided",
+      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
+      "reference_implementation": "Python stdlib baseline (this directory)",
+      "rust_candidates": [
+        "faer",
+        "statrs",
+        "ndarray",
+        "nalgebra",
+        "argmin",
+        "sprs",
+        "inferust",
+        "Anofox (anofox-regression / anofox-statistics-rs)",
+        "rs-stats",
+        "RustFFT",
+        "realfft",
+        "survival / prom"
+      ],
+      "decision_status": "needs_online_audit"
+    },
+    "survival": {
+      "recommended_provider": "not_decided",
+      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
+      "reference_implementation": "Python stdlib baseline (this directory)",
+      "rust_candidates": [
+        "faer",
+        "statrs",
+        "ndarray",
+        "nalgebra",
+        "argmin",
+        "sprs",
+        "inferust",
+        "Anofox (anofox-regression / anofox-statistics-rs)",
+        "rs-stats",
+        "RustFFT",
+        "realfft",
+        "survival / prom"
+      ],
+      "decision_status": "needs_online_audit"
+    },
+    "numerical optimization": {
+      "recommended_provider": "not_decided",
+      "rationale": "Requires per-crate source inspection, license check, numerical comparisons; blocked offline.",
+      "reference_implementation": "Python stdlib baseline (this directory)",
+      "rust_candidates": [
+        "faer",
+        "statrs",
+        "ndarray",
+        "nalgebra",
+        "argmin",
+        "sprs",
+        "inferust",
+        "Anofox (anofox-regression / anofox-statistics-rs)",
+        "rs-stats",
+        "RustFFT",
+        "realfft",
+        "survival / prom"
+      ],
+      "decision_status": "needs_online_audit"
+    }
+  }
+}
