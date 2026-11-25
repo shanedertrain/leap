@@ -1,10 +1,11 @@
 //! End-to-end CLI 1.0 release contract tests for the `leap` binary.
 //!
 //! Verifies:
-//! 1. `leap --help` / `leap --version` succeed (exit 0), display LEAP branding
-//!    & GPL-3.0-or-later notice, and --help lists all 20 subcommands. The
-//!    clap-generated `--version` output is the program name and version; the
-//!    GPL notice is part of the command help (asserted there).
+//! 1. `leap --help` succeeds (exit 0), displays LEAP branding and the
+//!    GPL-3.0-or-later notice, and lists all 20 subcommands. `leap --version`
+//!    succeeds (exit 0) and reports the program name and version; clap's
+//!    version surface does not carry the license notice, which is asserted on
+//!    the `--help` surface instead.
 //! 2. Non-existent files, invalid CSVs and invalid arguments return non-zero
 //!    exit codes with non-empty, readable stderr messages (never panics).
 //! 3. Repeated invocations of `inspect`, `fit-ols` and `doe` produce
@@ -53,7 +54,7 @@ const SUBCOMMANDS: [&str; 20] = [
 // ---------------------------------------------------------------------------
 
 #[test]
-fn help_lists_all_subcommands_and_branding() {
+fn help_displays_branding_license_and_lists_all_subcommands() {
     let (code, stdout, stderr) = run_leap(&["--help"]);
     assert_eq!(code, 0, "--help should exit 0 (stderr: {stderr})");
     assert!(
@@ -73,7 +74,7 @@ fn help_lists_all_subcommands_and_branding() {
 }
 
 #[test]
-fn version_succeeds_and_displays_branding_and_license() {
+fn version_succeeds_and_reports_program_version() {
     let (code, stdout, stderr) = run_leap(&["--version"]);
     assert_eq!(code, 0, "--version should exit 0 (stderr: {stderr})");
     assert!(
@@ -81,9 +82,10 @@ fn version_succeeds_and_displays_branding_and_license() {
         "--version should not write to stderr: {stderr}"
     );
 
-    // clap emits `<name> <version>` for --version. Keep the assertion on the
-    // shape rather than a hard-coded release number so the contract survives
-    // version bumps.
+    // clap emits `<name> <version>` for --version: the LEAP program name plus
+    // the release number, but not the license notice (the help test above
+    // asserts branding and the GPL notice). Keep the assertion on the shape
+    // rather than a hard-coded release number so the contract survives bumps.
     let version = stdout.trim();
     let mut parts = version.split_whitespace();
     assert_eq!(
@@ -101,16 +103,6 @@ fn version_succeeds_and_displays_branding_and_license() {
     assert!(
         number.split('.').count() >= 2 && number.split('.').all(|p| p.parse::<u64>().is_ok()),
         "--version should report a numeric major.minor[.patch] version: {stdout}"
-    );
-
-    // The license notice is emitted as part of the command description shown
-    // by --help; assert it on that surface so branding and license are both
-    // covered by the CLI's help/version contract.
-    let (help_code, help, help_stderr) = run_leap(&["--help"]);
-    assert_eq!(help_code, 0, "--help should exit 0 (stderr: {help_stderr})");
-    assert!(
-        help.contains("GPL-3.0-or-later"),
-        "the CLI help/version surface should display the GPL-3.0-or-later notice: {help}"
     );
 }
 
