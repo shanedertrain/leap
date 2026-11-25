@@ -19,16 +19,12 @@
 //!   of (F_n(u) - u)^2 / (u (1 - u)) du computed in closed form per the
 //!   standard finite-sum identity. The reported `adjusted_statistic` is the
 //!   Stephens (1970) adjustment `(1 + 0.75/n + 2.25/n^2) * A^2`, and the
-//!   p-value is calibrated against a deterministic seeded Monte Carlo null
-//!   built with the identical standardization procedure. The classic
-//!   Stephens (1970) piecewise-polynomial approximation for A* is NOT
-//!   shipped: its constants cannot be verified offline and demonstrably
-//!   produce unusable (near-zero) p-values for typical standardized normal
-//!   samples under this standardization, so shipping it would misreport
-//!   goodness-of-fit. The MC calibration reports a genuine p-value ordering
-//!   for the adjusted statistic; it is used here in place of the classic
-//!   formula, which needs an owner-approved reference to swap in. See
-//!   module reports for details.
+//!   p-value is the matching Stephens piecewise-polynomial approximation for
+//!   that adjusted statistic when the mean and variance are estimated (the
+//!   coefficients tabulated in D'Agostino & Stephens 1986, Ch. 4). It is a
+//!   closed-form approximation to the tabulated null distribution, not an
+//!   exact probability; the branch formulas and reference values are
+//!   documented on `ad_p_value_stephens`.
 
 use leap_core::LeapError;
 use statrs::distribution::ContinuousCDF;
@@ -425,21 +421,14 @@ pub struct AndersonDarlingResult {
 ///
 /// Data are standardized with the sample mean and MLE (ddof = 0) sample SD.
 /// The statistic is A^2 = n * ∫₀¹ (F_n(u) - u)² / (u (1 - u)) du, computed in
-/// closed form via the standard identity (see the implementation notes in the
-/// module docs); the formula was verified to match direct numerical
-/// integration of the definition.
+/// closed form via the standard finite-sum identity; the unit tests also
+/// cross-check it against a direct numerical integration of the definition.
 ///
-/// p-value: estimated by deterministic seeded Monte Carlo under the null
-/// using the IDENTICAL construction as the observed path: null draws are
-/// sampled from the standard normal, re-standardized with their own sample
-/// mean (ddof = 0 sample SD), and the adjusted statistic
-/// `(1 + 0.75/n + 2.25/n^2) * A^2` is compared. It is reported as
-/// (1 + count) / (M + 1), a standard small-sample smoothing for a
-/// simulation-based p-value (never exactly 0 or 1). This reproduces the
-/// ordering of the true null distribution; the classic Stephens (1970)
-/// piecewise-polynomial approximation for the adjusted statistic is NOT
-/// shipped (its constants cannot be verified offline and demonstrably
-/// produce near-zero p-values for typical standardized normal samples).
+/// p-value: Stephens' piecewise-polynomial approximation for the adjusted
+/// statistic `A* = (1 + 0.75/n + 2.25/n^2) * A^2` when the mean and variance
+/// are estimated (see `ad_p_value_stephens` for the formulas, source and
+/// reference values). It is an approximation to the tabulated null
+/// distribution, not an exact probability.
 pub fn anderson_darling_normality(data: &[f64]) -> Result<AndersonDarlingResult, LeapError> {
     let data = validate_data(data)?;
     if data.len() < 3 {
@@ -461,7 +450,7 @@ pub fn anderson_darling_normality(data: &[f64]) -> Result<AndersonDarlingResult,
 
     let statistic = ad_statistic(&z, n);
     let adjusted = (1.0 + 0.75 / n as f64 + 2.25 / (n as f64).powi(2)) * statistic;
-    let p_value = ad_p_value_simulated(adjusted, n);
+    let p_value = ad_p_value_stephens(adjusted);
 
     Ok(AndersonDarlingResult {
         statistic,
@@ -495,55 +484,46 @@ fn ad_statistic(z: &[f64], n: usize) -> f64 {
     n as f64 * total
 }
 
-/// Deterministic seeded pseudo-random generator (splitmix64).
-struct Splitmix(u64);
-impl Splitmix {
-    fn next_f64(&mut self) -> f64 {
-        self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
-        z ^= z >> 31;
-        (z >> 11) as f64 / (1u64 << 53) as f64
+/// Stephens' piecewise-polynomial approximation to the p-value of the
+/// Anderson-Darling normality statistic when the mean and variance are both
+/// estimated from the sample.
+///
+/// The argument is the adjusted statistic
+/// `A* = (1 + 0.75/n + 2.25/n^2) * A^2` (Stephens 1970, 1974). The
+/// coefficients are the standard tabulated approximation (D'Agostino &
+/// Stephens 1986, *Goodness-of-Fit Techniques*, Ch. 4, case: mean and
+/// variance unknown):
+///
+/// ```text
+/// A* < 0.200 : p = 1 - exp(-13.436 + 101.14 A* - 223.73 A*^2)
+/// A* < 0.340 : p = 1 - exp( -8.318 +  42.796 A* - 59.938 A*^2)
+/// A* < 0.600 : p =     exp(  0.9177 -  4.279 A* -  1.38 A*^2)
+/// otherwise  : p =     exp(  1.2937 -  5.709 A* +  0.0186 A*^2)
+/// ```
+///
+/// This is a closed-form fit to the tabulated null distribution, not an
+/// exact probability: the branch joins are only approximately continuous
+/// and the far tail underflows to 0. Reference values used by the unit
+/// tests: `A* = 0.4588576839 -> p = 0.2628132577`, `A* = 1.0 ->
+/// p = 0.01231792205`, `A* = 2.0 -> p = 4.319006785e-05`.
+fn ad_p_value_stephens(adjusted: f64) -> f64 {
+    if !adjusted.is_finite() {
+        return f64::NAN;
     }
-}
-
-/// Simulated null p-value via deterministic Monte Carlo: null draws are
-/// sampled from the standard normal with the same construction as the
-/// observed path (sample mean 0, MLE ddof = 0 sample SD, same n), the
-/// adjusted statistic `(1 + 0.75/n + 2.25/n^2) * A^2` is computed for each
-/// null draw, and the p-value is the fraction of null draws at least as
-/// large as the observed adjusted statistic. Deterministic for a fixed
-/// seed. Smoothed with (1 + count)/(M + 1) so p is never exactly 0 or 1.
-fn ad_p_value_simulated(observed_adjusted: f64, n: usize) -> f64 {
-    let m = 4000_usize;
-    let mut rng = Splitmix(0x1357_9B3E_7F5D_24C1);
-    let mut count = 0_usize;
-    for _ in 0..m {
-        let mut z: Vec<f64> = Vec::with_capacity(n);
-        for _ in 0..n {
-            // Box-Muller from uniform draws.
-            let u1 = rng.next_f64().max(1e-300);
-            let u2 = rng.next_f64();
-            z.push((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos());
-        }
-        // Standardize exactly like the observed path (ddof = 0).
-        let mean = z.iter().sum::<f64>() / n as f64;
-        let sd = (z.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / n as f64).sqrt();
-        if sd <= 0.0 {
-            continue;
-        }
-        for v in z.iter_mut() {
-            *v = (*v - mean) / sd;
-        }
-        z.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let s = ad_statistic(&z, n);
-        let adjusted = (1.0 + 0.75 / n as f64 + 2.25 / (n as f64).powi(2)) * s;
-        if adjusted >= observed_adjusted {
-            count += 1;
-        }
-    }
-    (1.0 + count as f64) / (m as f64 + 1.0)
+    let p = if adjusted < 0.200 {
+        1.0 - (-13.436 + 101.14 * adjusted - 223.73 * adjusted * adjusted).exp()
+    } else if adjusted < 0.340 {
+        1.0 - (-8.318 + 42.796 * adjusted - 59.938 * adjusted * adjusted).exp()
+    } else if adjusted < 0.600 {
+        (0.9177 - 4.279 * adjusted - 1.38 * adjusted * adjusted).exp()
+    } else {
+        // The positive quadratic term in this branch eventually drives the
+        // exponent positive (A* >~ 307) even though the true tail probability
+        // is already far below 1e-100; return 0 there instead of 1.
+        let exponent = 1.2937 - 5.709 * adjusted + 0.0186 * adjusted * adjusted;
+        if exponent >= 0.0 { 0.0 } else { exponent.exp() }
+    };
+    p.clamp(0.0, 1.0)
 }
 
 /// Empirical quantiles at p5/p25/p50/p75/p95 (type-7 rule).
@@ -749,6 +729,97 @@ mod tests {
         }
         let r2 = anderson_darling_normality(&non_normal).unwrap();
         assert!(r2.p_value < 0.01, "p = {}", r2.p_value);
+    }
+
+    #[test]
+    fn ad_statistic_matches_standard_finite_sum_identity() {
+        // Independent cross-check: the segment-integral implementation must
+        // equal the standard Anderson-Darling finite-sum identity
+        // A^2 = -n - (1/n) sum_i (2i-1)[ln u_i + ln(1-u_{n+1-i})].
+        let data = sample_normal(60, 0.0, 1.0, 21);
+        let n = data.len();
+        let mean = data.iter().sum::<f64>() / n as f64;
+        let sd = (data.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / n as f64).sqrt();
+        let mut z: Vec<f64> = data.iter().map(|&v| (v - mean) / sd).collect();
+        z.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let normal = Normal::new(0.0, 1.0).unwrap();
+        let u: Vec<f64> = z
+            .iter()
+            .map(|&x| normal.cdf(x).clamp(1e-15, 1.0 - 1e-15))
+            .collect();
+        let mut sum = 0.0;
+        for i in 1..=n {
+            sum += (2 * i - 1) as f64 * (u[i - 1].ln() + (1.0 - u[n - i]).ln());
+        }
+        let expected = -(n as f64) - sum / n as f64;
+        let got = ad_statistic(&z, n);
+        assert!(
+            (got - expected).abs() < 1e-9,
+            "segment integral = {got}, finite-sum identity = {expected}"
+        );
+    }
+
+    #[test]
+    fn stephens_p_value_matches_reference_values() {
+        // Reference values from the D'Agostino & Stephens (1986) piecewise
+        // approximation; the 0.4588576839 entry is the reference A* for a
+        // typical standardized normal sample.
+        let cases = [
+            (0.0, 0.999998538430939_f64),
+            (0.1, 0.9961485285157409),
+            (0.2, 0.8842497006682848),
+            (0.3, 0.5825623136156668),
+            (0.4588576839, 0.2628132577380319),
+            (0.6, 0.11943249053580206),
+            (1.0, 0.012317922048460184),
+            (2.0, 4.3190067851183315e-05),
+        ];
+        for (adj, expected) in cases {
+            let got = ad_p_value_stephens(adj);
+            assert!(
+                (got - expected).abs() < 1e-9,
+                "A* = {adj}: got {got}, expected {expected}"
+            );
+        }
+        // Decreasing within a branch, clamped to [0, 1], NaN propagates.
+        assert!(ad_p_value_stephens(0.05) > ad_p_value_stephens(0.15));
+        assert!(ad_p_value_stephens(50.0) < 1e-100);
+        assert!((0.0..=1.0).contains(&ad_p_value_stephens(1e6)));
+        assert_eq!(ad_p_value_stephens(1e6), 0.0);
+        assert!(ad_p_value_stephens(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn stephens_p_value_matches_monte_carlo_null() {
+        // Test-oracle check that the Stephens approximation is calibrated
+        // under the null. Null samples are simulated with the same
+        // standardization as the observed path; the Monte Carlo is used
+        // only to validate the closed-form approximation.
+        let n = 80usize;
+        let m = 2000usize;
+        let mut rng = Rng(0x0BAD_F00D_1234_5678);
+        let mut null_adj = Vec::with_capacity(m);
+        for _ in 0..m {
+            let mut z: Vec<f64> = (0..n).map(|_| rng.sample_normal(0.0, 1.0)).collect();
+            let mean = z.iter().sum::<f64>() / n as f64;
+            let sd = (z.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / n as f64).sqrt();
+            assert!(sd > 0.0);
+            for v in z.iter_mut() {
+                *v = (*v - mean) / sd;
+            }
+            z.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let a = ad_statistic(&z, n);
+            null_adj.push((1.0 + 0.75 / n as f64 + 2.25 / (n as f64).powi(2)) * a);
+        }
+        for &threshold in &[0.35_f64, 0.80] {
+            let mc = (null_adj.iter().filter(|&&v| v >= threshold).count() as f64 + 1.0)
+                / (m as f64 + 1.0);
+            let approx = ad_p_value_stephens(threshold);
+            assert!(
+                (mc - approx).abs() < 0.05,
+                "A* = {threshold}: Stephens = {approx}, Monte Carlo = {mc}"
+            );
+        }
     }
 
     #[test]
