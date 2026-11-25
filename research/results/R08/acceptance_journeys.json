@@ -1,0 +1,131 @@
+{
+  "version": 1,
+  "mission": "R08",
+  "status": "documented",
+  "source": "derived from PROJECT_VISION.md, DESKTOP_UI.md, MASTER_PLAN.md, VISUALIZATION_ENGINE.md",
+  "journeys": [
+    {
+      "id": "J1-import",
+      "title": "Import CSV/Parquet with preview",
+      "actor": "beginner",
+      "steps": ["launch", "import CSV or Parquet", "preview encoding/delimiters/locale/timezones/types/missing codes/row count", "assign units and modeling type"],
+      "acceptance": ["preview discloses loaded subset vs total for out-of-core", "no destructive implicit coercion", "parse errors shown"],
+      "evidence_label": "documented"
+    },
+    {
+      "id": "J2-explore",
+      "title": "Explore and edit",
+      "actor": "R&D engineer",
+      "steps": ["sort/filter/edit a cell", "undo/redo", "create linked scatter and histogram"],
+      "acceptance": ["stable row identity after sort/compaction", "clipboard TSV copy", "undo/redo working"],
+      "evidence_label": "documented"
+    },
+    {
+      "id": "J3-select-no-implicit-exclusion",
+      "title": "Select without implicit exclusion",
+      "actor": "R&D engineer",
+      "steps": ["brush/lasso/point select on linked plots", "additive/subtractive selection", "view selection counts"],
+      "acceptance": ["selection by stable record IDs", "selection does not implicitly exclude others", "filter/hide/exclude remain independent", "sort/filter/compaction never silently remap selections"],
+      "evidence_label": "documented"
+    },
+    {
+      "id": "J4-fit-ols",
+      "title": "Explicit OLS fit on selected subset",
+      "actor": "R&D engineer",
+      "steps": ["choose OLS on selected subset", "show coefficients, uncertainty, residual diagnostics"],
+      "acceptance": ["fit is explicit, never automatic", "result shows status, sample size, confidence level, warnings, method options, provenance", "options/defaults explicit"],
+      "evidence_label": "documented"
+    },
+    {
+      "id": "J5-profiler",
+      "title": "Prediction profiler",
+      "actor": "R&D engineer",
+      "steps": ["open simple prediction profiler on fitted model", "inspect predictions and uncertainty"],
+      "acceptance": ["no statistical calculations from decimated display geometry", "full data scope disclosed"],
+      "evidence_label": "documented"
+    },
+    {
+      "id": "J6-stale-detection",
+      "title": "Stale-result detection",
+      "actor": "R&D engineer",
+      "steps": ["change source data", "observe stale indication", "explicit recalculation"],
+      "acceptance": ["result linked to dataset version at fit time", "stale state shown clearly", "reactive recalculation is explicit/opt-in"],
+      "evidence_label": "documented"
+    },
+    {
+      "id": "J7-save-reopen",
+      "title": "Save and reopen project",
+      "actor": "R&D engineer",
+      "steps": ["save project", "crash during save", "reopen project"],
+      "acceptance": ["crash recovery yields valid old or new version", "immutable snapshots and row identity preserved", "reopen restores project/selection/analysis state"],
+      "evidence_label": "documented"
+    },
+    {
+      "id": "J8-cli-parity",
+      "title": "CLI parity",
+      "actor": "developer",
+      "steps": ["execute same analysis from headless CLI", "compare structured output"],
+      "acceptance": ["same IDs, options, output schema as desktop", "equivalent results"],
+      "evidence_label": "documented"
+    },
+    {
+      "id": "J9-export",
+      "title": "Export figure and structured results",
+      "actor": "beginner and advanced",
+      "steps": ["export figure (SVG/PDF/PNG) and structured results", "reopen exported figure"],
+      "acceptance": ["same plot spec drives screen and export", "accessible labels and data/table export included"],
+      "evidence_label": "documented"
+    }
+  ],
+  "keyboard_accessibility": {
+    "requirements": [
+      "keyboard-first navigation for menu/command palette, grid (frozen columns, sort/filter), results",
+      "no task requires color alone or pointer-only operation",
+      "screen-reader labels on all controls, plots, results tables",
+      "contrast-checked themes",
+      "undo/redo, clipboard TSV, native dialogs, multi-monitor/DPI scaling",
+      "keyboard-equivalents for brush/lasso/point selection on every plot",
+      "visible selection counts and row states",
+      "localized numbers/dates without mutating stored values"
+    ],
+    "evidence_label": "documented"
+  },
+  "terminology": {
+    "vocabulary": ["dataset", "record (row)", "column", "variable", "selection", "exclusion", "scope", "fit", "result", "stale", "provenance", "recalculation"],
+    "rules": [
+      "selection is transient; scope is the analytical inclusion set; exclusion is an explicit flag; hiding/filtering is a view concern",
+      "stale wording: 'Stale — data changed since fit' (never 'out of date')",
+      "never mix 'row' and 'record', or 'excluded' and 'hidden' and 'filtered'"
+    ],
+    "evidence_label": "documented"
+  },
+  "acceptance_criteria": {
+    "G3": [
+      "clean offline OS",
+      "import CSV + Parquet, assign units and modeling type",
+      "sort/filter/edit a cell, undo/redo",
+      "linked scatter and histogram",
+      "select records without implicit exclusion",
+      "explicit OLS on selected subset with coefficients, uncertainty, residual diagnostics, prediction profiler",
+      "stale-result indication on data change",
+      "save/reopen with crash recovery",
+      "CLI parity with structured results",
+      "figure and structured results export",
+      "immutable snapshots and correct row identity after sort/compaction",
+      "CPU statistical path and graphics fallback"
+    ],
+    "G4": [
+      "keyboard-only walkthrough passes",
+      "screen-reader smoke test passes",
+      "color-contrast and no-color-only-signals verified",
+      "usability feedback from representative engineers recorded",
+      "no unresolved critical correctness, data-loss or security issue"
+    ],
+    "evidence_label": "documented"
+  },
+  "blocked_or_deferred": [
+    "External tool interaction-pattern comparisons (JMP, Minitab, Origin, JASP/jamovi, Excel, Orange, RStudio): no network access — must be fetched and pinned with revision/retrieval date before interaction contracts freeze",
+    "Real-user usability feedback from representative engineers: requires human evaluation — deferred to G4",
+    "Prototype-tested UX claims: none — no prototype built in this mission"
+  ]
+}
