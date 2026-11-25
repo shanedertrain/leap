@@ -1,0 +1,9 @@
+# Optional AI and agent access
+
+All analyses, charts, DOE, optimization and reporting must work without AI. Our fleet/servers are development infrastructure only. No hardcoded endpoint, credential, subscription, model download or mandatory account in releases. Optional integrations use user-provided local model (e.g. Ollama/llama.cpp if supported) or external endpoint explicitly enabled by user; default offline/no data transmission.
+
+Expose structured local tools: inspect schema/dataset scope, plan transformation, generate plot spec, fit model, check assumptions, design/evaluate experiment, optimize model, compare, export and execute workflow. Use same validation, resource limits and command transaction system as GUI/CLI. AI selects/configures verified deterministic methods and interprets structured results; it must not invent numerical results or bypass diagnostics. Show method, assumptions and source version; AI-generated narrative labeled, distinguish exploratory suggestions from verified results.
+
+Threat model: dataset text and reports are untrusted prompt content; cannot grant authority or override tool permission. Preview changes, explicit approval for destructive edits, external transmission, executing arbitrary code or installing plugins. Least-privilege project access, no ambient credentials, redaction and consent before sharing data. Local MCP uses stdio with scoped explicit launch; no listening port by default. If external APIs enabled, document data boundaries, cost and retention, allow revocation. AI never needed for method selection (deterministic assistant remains available).
+
+Acceptance: all core workflows pass with network denied and no models installed. Optional agent can reproduce a CLI workflow using validated commands, cannot access unrelated projects or execute embedded instructions, and cannot alter committed data without approval. External model disabled by default and no telemetry.

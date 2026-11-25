@@ -1,0 +1,16 @@
+{
+  "kb": true,
+  "check": "bash scripts/check.sh",
+  "checkTimeoutMin": 15,
+  "protected": [
+    ".fleet/",
+    "AGENTS.md",
+    "AGENT_INSTRUCTIONS.md",
+    "MASTER_PLAN.md",
+    "scripts/check.sh"
+  ],
+  "pstack": {
+    "enabled": true,
+    "profiles": ["investigate", "bugfix", "refactor", "performance", "architecture", "review"]
+  }
+}

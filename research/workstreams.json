@@ -1,0 +1,126 @@
+{
+  "version": 1,
+  "status": "proposed",
+  "missions": [
+    {
+      "id": "R01",
+      "title": "Feature inventory",
+      "depends_on": [],
+      "deliverable_directory": "feature-registry/",
+      "report": "research/results/R01/report.md",
+      "owner_approval_required": true,
+      "acceptance_reference": "research/WORKSTREAMS.md"
+    },
+    {
+      "id": "R02",
+      "title": "Numerical ecosystem",
+      "depends_on": [],
+      "deliverable_directory": "research/results/R02/",
+      "report": "research/results/R02/report.md",
+      "owner_approval_required": true,
+      "acceptance_reference": "research/WORKSTREAMS.md"
+    },
+    {
+      "id": "R03",
+      "title": "Upstream reuse and license audit",
+      "depends_on": [],
+      "deliverable_directory": "research/results/R03/",
+      "report": "research/results/R03/report.md",
+      "owner_approval_required": true,
+      "acceptance_reference": "research/WORKSTREAMS.md"
+    },
+    {
+      "id": "R04",
+      "title": "Desktop prototypes",
+      "depends_on": [],
+      "deliverable_directory": "research/results/R04/",
+      "report": "research/results/R04/report.md",
+      "owner_approval_required": true,
+      "acceptance_reference": "research/WORKSTREAMS.md"
+    },
+    {
+      "id": "R05",
+      "title": "Data model and query engine",
+      "depends_on": [],
+      "deliverable_directory": "research/results/R05/",
+      "report": "research/results/R05/report.md",
+      "owner_approval_required": true,
+      "acceptance_reference": "research/WORKSTREAMS.md"
+    },
+    {
+      "id": "R06",
+      "title": "Visualization prototypes",
+      "depends_on": [],
+      "deliverable_directory": "research/results/R06/",
+      "report": "research/results/R06/report.md",
+      "owner_approval_required": true,
+      "acceptance_reference": "research/WORKSTREAMS.md"
+    },
+    {
+      "id": "R07",
+      "title": "Statistical validation",
+      "depends_on": [],
+      "deliverable_directory": "research/results/R07/",
+      "report": "research/results/R07/report.md",
+      "owner_approval_required": true,
+      "acceptance_reference": "research/WORKSTREAMS.md"
+    },
+    {
+      "id": "R08",
+      "title": "User experience",
+      "depends_on": [],
+      "deliverable_directory": "research/results/R08/",
+      "report": "research/results/R08/report.md",
+      "owner_approval_required": true,
+      "acceptance_reference": "research/WORKSTREAMS.md"
+    },
+    {
+      "id": "R09",
+      "title": "Extension and automation",
+      "depends_on": [],
+      "deliverable_directory": "research/results/R09/",
+      "report": "research/results/R09/report.md",
+      "owner_approval_required": true,
+      "acceptance_reference": "research/WORKSTREAMS.md"
+    },
+    {
+      "id": "R10",
+      "title": "Packaging, security and licensing",
+      "depends_on": [],
+      "deliverable_directory": "research/results/R10/",
+      "report": "research/results/R10/report.md",
+      "owner_approval_required": true,
+      "acceptance_reference": "research/WORKSTREAMS.md"
+    },
+    {
+      "id": "R12",
+      "title": "DOE and governance",
+      "depends_on": [],
+      "deliverable_directory": "research/results/R12/",
+      "report": "research/results/R12/report.md",
+      "owner_approval_required": true,
+      "acceptance_reference": "research/WORKSTREAMS.md"
+    },
+    {
+      "id": "R11",
+      "title": "Architecture synthesis",
+      "depends_on": [
+        "R01",
+        "R02",
+        "R03",
+        "R04",
+        "R05",
+        "R06",
+        "R07",
+        "R08",
+        "R09",
+        "R10",
+        "R12"
+      ],
+      "deliverable_directory": "architecture-decisions/",
+      "report": "research/results/R11/report.md",
+      "owner_approval_required": true,
+      "acceptance_reference": "research/WORKSTREAMS.md"
+    }
+  ]
+}

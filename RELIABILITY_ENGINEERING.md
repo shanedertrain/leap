@@ -1,0 +1,9 @@
+# Reliability engineering
+
+Represent failure/censoring explicitly: time or interval bounds, event indicator, entry time (left truncation when supported), failure mode, units, grouping and stress/covariates. Distinguish right/left/interval censoring from truncation and missingness. A method must reject unsupported censoring patterns rather than convert them to failures. Preserve observation lineage and count at risk.
+
+Scope: Kaplan–Meier with confidence intervals/risk table; parametric exponential, Weibull, lognormal, loglogistic and other validated distributions with censor-aware likelihood; probability plots with stated plotting positions; quantiles (B-life), reliability/hazard and intervals; log-rank comparison; Cox PH with diagnostics/ties conventions; accelerated life testing (Arrhenius, Eyring or inverse power where scientifically justified); competing risks, recurrent events/repairable systems, reliability growth, degradation, warranty analysis, demonstration/sample-size planning and system block diagrams.
+
+Use likelihood and stable log-survival terms; report convergence, identifiability and uncertainty; all-censored or few-event data may yield non-estimable parameters. Differentiate confidence on estimated reliability vs individual lifetime uncertainty. Validate stress units and warn on extrapolation beyond observed conditions. System reliability assumes independence only if explicitly chosen. No implied safety certification or product lifetime guarantee.
+
+Candidates: Rust survival/inference libraries, SciPy, lifelines, reliability, R survival and NIST Dataplot/handbook (audit source). Compare KM steps/risk sets, censored likelihood, parameter conventions, confidence limits, simulated data and extreme censoring. G5 acceptance: right-censored KM and Weibull, probability/survival plots, explicit uncertainty and documented limitations. Other censor types, ALT and competing risks enter after validated.
