@@ -10,14 +10,14 @@ What does the DOE subsystem need to be a lifecycle contract (not a standalone ge
 - No Rust DOE crates were inspected (no network); do not claim any.
 
 ## Source files and dependency graph
-Repo files read (listed above). Prototype dependency graph: research/results/R12/doe_design.py → doe_contract.json (contract description), test_doe_design.py (unittest), .gitignore (keeps `__pycache__/` and `*.pyc` out of the research-result directory). No external imports; stdlib only. The design module implements generation, alias/rank/estimability, orthogonality and relative D-efficiency evaluation.
+Repo files read (listed above). Prototype dependency graph: research/results/R12/doe_design.py → doe_contract.json (contract description), test_doe_design.py (unittest), .gitignore (ignore rules for `__pycache__/` and `*.pyc`). No external imports; stdlib only. The design module implements generation, alias/rank/estimability, orthogonality and relative D-efficiency evaluation. `.gitignore` alone does not untrack already-staged files, so the compiled `__pycache__/` directory is also physically removed in the committed tree; tests are run with `-B`/`PYTHONDONTWRITEBYTECODE=1` so no bytecode is recreated to be staged by a later snapshot.
 
 ## Commands and environments
-- `python3 -m unittest -v test_doe_design.py` (cwd research/results/R12/) — Python 3.14.8, Linux, offline sandbox. 16 tests, OK (11 lifecycle/alias/efficiency + 5 orthogonality).
-- Prototype artifacts: doe_design.py, doe_contract.json, report.md, test_doe_design.py, .gitignore. Compiled `__pycache__/` bytecode is not tracked.
+- `PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest -v test_doe_design.py` (cwd research/results/R12/) — Python 3.14.8, Linux, offline sandbox. 17 tests, OK (12 lifecycle/alias/efficiency + 5 orthogonality). `-B` prevents writing `__pycache__`; the final tree contains no `.pyc`.
+- Prototype artifacts: doe_design.py, doe_contract.json, report.md, test_doe_design.py, .gitignore. Compiled `__pycache__/` bytecode is not tracked and was removed from the working tree before commit.
 
 ## Results (with raw artifacts)
-Prototype-tested (prototype_tested): full 2^3 factorial + center points (11 rows); principal-fraction 2^{3-1} with defining relation I=ABC (4 rows, each satisfies ABC=+1); CCD (k=3, alpha=8^{1/4}≈1.6818, 20 rows = 8 factorial + 6 axial + 6 centers); seeded randomization deterministic per seed; seeded blocking deterministic; D-efficiency relative to itself = 1.0; alias_set for "A" under I=ABC returns {"A","BC"}; rank detection catches duplicated-column deficiency.
+Prototype-tested (prototype_tested): full 2^3 factorial + center points (11 rows); principal-fraction 2^{3-1} with defining relation I=ABC (4 rows, each satisfies ABC=+1); CCD (k=3, alpha=8^{1/4}≈1.6818, 20 rows = 8 factorial + 6 axial + 6 centers); seeded randomization deterministic per seed; seeded blocking deterministic; D-efficiency relative to itself = 1.0, and the same-model-size half-fraction 2^{3-1}_{III} vs full 2^3 comparison = 0.5 (raw determinant ratio (4/8)^4, p=4) — strictly below the full reference; a candidate/reference model-size mismatch raises ValueError instead of returning an uninterpretable number; alias_set for "A" under I=ABC returns {"A","BC"}; rank detection catches duplicated-column deficiency.
 
 Orthogonality verification (prototype_tested): `orthogonality_report` computes the column-normalised Gram matrix C_ij=(x_i'x_j)/(||x_i||||x_j||) and declares a design orthogonal for a stated term set only when every off-diagonal |C_ij| is below the declared tolerance (default 1e-9). Raw prototype outputs:
 - full 2^3, terms I,A,B,C,AB,AC,BC,ABC: orthogonal=True, max |C_ij|=0.0, p=8.
@@ -26,7 +26,7 @@ Orthogonality verification (prototype_tested): `orthogonality_report` computes t
 - unbalanced full 2^2 (one extra (+,+) corner), terms I,A,B: orthogonal=False, max |C_ij|=0.2 at intercept/A, i.e. a non-zero intercept column leaks into the check.
 This is a column-cosine (raw X'X) test, not a centred Pearson correlation; the contract records that distinction.
 
-Verified by unittest: 16 tests pass (documented here as prototype_tested; not independently reproduced).
+Verified by unittest: 17 tests pass (documented here as prototype_tested; not independently reproduced). The D-efficiency test asserts an exact documented value (0.5) for a nested same-p design comparison and explicitly rejects mismatched model sizes, rather than asserting an arbitrary positive number.
 These are internal-consistency checks of the prototype, not validation against an external DOE reference implementation. The orthogonality test asserts a property of the generated design; it does not prove the design is optimal for any model.
 
 ## Alternatives and tradeoffs
@@ -37,6 +37,7 @@ Options: vendor PyDOE/R AlgDesign vs native implementation. Native preferred per
 - The prototype's blocking scheme is a deterministic round-robin, NOT optimized blocking; documented limitation.
 - Fractional-design generator handling supports the principal fraction only; other fractions need additional defining/alias handling.
 - Orthogonality is evaluated on the stated coded term set only; it says nothing about optimality, power or prediction variance, and quadratic/intercept correlations are expected and not treated as aliasing.
+- D-efficiency conventions vary and only make sense for candidate/reference models of the same size; the prototype now enforces equal p and returns 0.0 for singular matrices. Absolute D-efficiency (with run-count normalisation) is not implemented and is deferred to the production contract.
 - No external DOE package was inspected (network unavailable) — any external comparison or license audit must be deferred.
 
 ## Risk/maintenance
@@ -75,5 +76,5 @@ Unresolved: exact GPL/AGPL disposition, product name (unresolved per MASTER_PLAN
 ## Claims inventory
 - documented: all repository statements above.
 - source_inspected: none (no external source was fetched).
-- prototype_tested: DOE design generation/alias/efficiency/rank/orthogonality prototype and its 16 unittest checks (this report) — internal self-consistency only.
+- prototype_tested: DOE design generation/alias/efficiency/rank/orthogonality prototype and its 17 unittest checks (this report) — internal self-consistency only.
 - independently_verified: none yet; requires external reference implementation/network.

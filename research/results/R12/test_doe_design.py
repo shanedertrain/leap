@@ -109,11 +109,29 @@ class TestEfficiency(unittest.TestCase):
         X = doe.model_matrix(rows, 3, terms)
         self.assertAlmostEqual(doe.relative_d_efficiency(X, X), 1.0, places=6)
 
-    def test_efficiency_below_one_for_truncated_model(self):
+    def test_half_fraction_has_lower_relative_d_efficiency(self):
+        # Same model size p=4: candidate 2^{3-1}_{III} (I=ABC) vs full 2^3.
+        # Both X'X are orthogonal; the half fraction has 4 rather than 8 runs,
+        # so det(Xc'Xc)/det(Xr'Xr) = (4/8)^4 and the relative D-efficiency is
+        # exactly 0.5, strictly below the full-factorial reference.
+        rows_full = doe.full_factorial(3)
+        rows_half = doe.fractional_factorial(3, ["ABC"])
+        terms = ["I", "A", "B", "C"]
+        X_full = doe.model_matrix(rows_full, 3, terms)
+        X_half = doe.model_matrix(rows_half, 3, terms)
+        eff = doe.relative_d_efficiency(X_half, X_full)
+        self.assertAlmostEqual(eff, 0.5, places=9)
+        self.assertGreater(eff, 0.0)
+        self.assertLess(eff, 1.0)
+
+    def test_efficiency_rejects_different_model_sizes(self):
+        # A larger candidate model (p=5 vs p=4) is not a D-efficiency
+        # comparison; the exponent would change with the model size.
         rows = doe.full_factorial(3)
         X_full = doe.model_matrix(rows, 3, ["I", "A", "B", "C"])
-        X_sub = doe.model_matrix(rows, 3, ["I", "A", "B", "C", "AB"])  # larger p
-        self.assertGreater(doe.relative_d_efficiency(X_sub, X_full), 0.0)
+        X_sub = doe.model_matrix(rows, 3, ["I", "A", "B", "C", "AB"])
+        with self.assertRaises(ValueError):
+            doe.relative_d_efficiency(X_sub, X_full)
 
     def test_rank_detects_deficient_model(self):
         rows = doe.full_factorial(2)

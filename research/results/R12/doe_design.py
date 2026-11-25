@@ -218,8 +218,20 @@ def is_orthogonal(X: list[list[float]], tol: float = 1e-9) -> bool:
 
 
 def relative_d_efficiency(X_cand: list[list[float]], X_ref: list[list[float]]) -> float:
-    """[det(Xc'Xc)/det(Xr'Xr)]^(1/p). Returns 0.0 if either is singular."""
+    """[det(Xc'Xc)/det(Xr'Xr)]^(1/p). Returns 0.0 if either is singular.
+
+    Candidate and reference must carry the same number of model columns p;
+    comparing models of different size is not a D-efficiency because the
+    exponent changes with p. A mismatched comparison raises ValueError rather
+    than returning a number whose magnitude is not interpretable.
+    """
     p = len(X_cand[0])
+    p_ref = len(X_ref[0])
+    if p_ref != p:
+        raise ValueError(
+            f"relative D-efficiency requires equal model sizes; "
+            f"candidate p={p}, reference p={p_ref}"
+        )
     det_c = _det_via_gauss(gram_matrix(X_cand))
     det_r = _det_via_gauss(gram_matrix(X_ref))
     if det_c <= 0.0 or det_r <= 0.0:
