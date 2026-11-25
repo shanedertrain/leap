@@ -245,6 +245,10 @@ pub enum LeapError {
     Storage(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error("formula error: {0}")]
+    FormulaError(String),
+    #[error("convergence failure: {0}")]
+    ConvergenceFailure(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -444,6 +448,165 @@ impl BrushRect {
     pub fn contains(&self, x: f64, y: f64) -> bool {
         x >= self.x_min && x <= self.x_max && y >= self.y_min && y <= self.y_max
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// G4 Alpha & ADR-0006: row states, workspace profile, analysis roles, graphs
+// ---------------------------------------------------------------------------
+
+/// Per-row state flags (ADR-0006). Flags are non-coupled by default, with one
+/// strict invariant: `selected` never implies `excluded`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RowStateFlags {
+    selected: bool,
+    excluded: bool,
+    hidden: bool,
+    labeled: bool,
+    /// Optional RGB color annotation.
+    color: Option<[u8; 3]>,
+    /// Optional marker glyph index.
+    marker: Option<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RowStateFlagsRepr {
+    selected: bool,
+    excluded: bool,
+    hidden: bool,
+    labeled: bool,
+    #[serde(default)]
+    color: Option<[u8; 3]>,
+    #[serde(default)]
+    marker: Option<u8>,
+}
+
+impl RowStateFlags {
+    /// Construct flags, enforcing the selected/excluded invariant.
+    pub fn new(
+        selected: bool,
+        excluded: bool,
+        hidden: bool,
+        labeled: bool,
+        color: Option<[u8; 3]>,
+        marker: Option<u8>,
+    ) -> Result<Self, LeapError> {
+        let flags = Self { selected, excluded, hidden, labeled, color, marker };
+        flags.validate()?;
+        Ok(flags)
+    }
+
+    /// Check the strict invariant (selection never implies exclusion).
+    pub fn validate(&self) -> Result<(), LeapError> {
+        if self.selected && self.excluded {
+            return Err(LeapError::InvalidInput(
+                "selected rows cannot be excluded".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn is_selected(&self) -> bool {
+        self.selected
+    }
+
+    pub fn is_excluded(&self) -> bool {
+        self.excluded
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
+    pub fn is_labeled(&self) -> bool {
+        self.labeled
+    }
+
+    pub fn color(&self) -> Option<[u8; 3]> {
+        self.color
+    }
+
+    pub fn marker(&self) -> Option<u8> {
+        self.marker
+    }
+}
+
+impl Serialize for RowStateFlags {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        let repr = RowStateFlagsRepr {
+            selected: self.selected,
+            excluded: self.excluded,
+            hidden: self.hidden,
+            labeled: self.labeled,
+            color: self.color,
+            marker: self.marker,
+        };
+        repr.serialize(ser)
+    }
+}
+
+impl<'de> Deserialize<'de> for RowStateFlags {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let repr = RowStateFlagsRepr::deserialize(de)?;
+        Self::new(
+            repr.selected,
+            repr.excluded,
+            repr.hidden,
+            repr.labeled,
+            repr.color,
+            repr.marker,
+        )
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Dual workspace profile (ADR-0006). Defaults to the Classic Workbench.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceProfile {
+    #[default]
+    ClassicWorkbench,
+    ModernDocked,
+}
+
+/// Analysis platform (G4 Alpha).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalysisPlatform {
+    Distribution,
+    FitYByX,
+    FitModel,
+    Multivariate,
+    Contingency,
+    GraphBuilder,
+}
+
+/// Role of a column in a role-based launch dialog (ADR-0006).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalysisRole {
+    YResponse,
+    XFactor,
+    By,
+    Weight,
+    Freq,
+    Color,
+    Size,
+    Wrap,
+    Overlay,
+}
+
+/// Clean-room graph layer kind for the declarative Graph Builder (ADR-0006).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GraphLayer {
+    Scatter,
+    Line,
+    Smooth,
+    Box,
+    Bar,
+    Histogram,
+    Violin,
 }
 
 // ---------------------------------------------------------------------------
@@ -744,5 +907,91 @@ mod tests {
         assert!(rect.contains(5.0, 0.0));
         assert!(!rect.contains(1.0, 0.0));
         roundtrip(&rect);
+    }
+
+    #[test]
+    fn row_state_flags_invariant_and_serde() {
+        // Default is inert.
+        let def = RowStateFlags::default();
+        assert!(!def.is_selected() && !def.is_excluded() && !def.is_hidden() && !def.is_labeled());
+        assert_eq!(def.color(), None);
+        assert_eq!(def.marker(), None);
+        roundtrip(&def);
+
+        // Valid flags round-trip.
+        let flags = RowStateFlags::new(true, false, true, false, Some([10, 20, 30]), Some(2)).unwrap();
+        roundtrip(&flags);
+
+        // Selected implies not excluded.
+        assert!(RowStateFlags::new(true, true, false, false, None, None).is_err());
+        assert!(!RowStateFlags::default().is_selected());
+
+        // Invalid JSON must be rejected at deserialize time.
+        let bad = r#"{"selected":true,"excluded":true,"hidden":false,"labeled":false}"#;
+        let parsed: Result<RowStateFlags, _> = from_str(bad);
+        assert!(parsed.is_err());
+
+        // Explicitly-invalid value cannot round-trip.
+        let json = to_string(&flags).unwrap();
+        assert!(json.contains("\"selected\":true"));
+    }
+
+    #[test]
+    fn workspace_profile_default_and_serde() {
+        assert_eq!(WorkspaceProfile::default(), WorkspaceProfile::ClassicWorkbench);
+        roundtrip(&WorkspaceProfile::ClassicWorkbench);
+        roundtrip(&WorkspaceProfile::ModernDocked);
+        assert_eq!(to_string(&WorkspaceProfile::ModernDocked).unwrap(), "\"modern_docked\"");
+    }
+
+    #[test]
+    fn analysis_platform_and_roles_serde() {
+        for p in [
+            AnalysisPlatform::Distribution,
+            AnalysisPlatform::FitYByX,
+            AnalysisPlatform::FitModel,
+            AnalysisPlatform::Multivariate,
+            AnalysisPlatform::Contingency,
+            AnalysisPlatform::GraphBuilder,
+        ] {
+            roundtrip(&p);
+        }
+        assert_eq!(to_string(&AnalysisPlatform::FitYByX).unwrap(), "\"fit_y_by_x\"");
+        for r in [
+            AnalysisRole::YResponse,
+            AnalysisRole::XFactor,
+            AnalysisRole::By,
+            AnalysisRole::Weight,
+            AnalysisRole::Freq,
+            AnalysisRole::Color,
+            AnalysisRole::Size,
+            AnalysisRole::Wrap,
+            AnalysisRole::Overlay,
+        ] {
+            roundtrip(&r);
+        }
+        assert_eq!(to_string(&AnalysisRole::YResponse).unwrap(), "\"y_response\"");
+    }
+
+    #[test]
+    fn graph_layer_serde() {
+        for l in [
+            GraphLayer::Scatter,
+            GraphLayer::Line,
+            GraphLayer::Smooth,
+            GraphLayer::Box,
+            GraphLayer::Bar,
+            GraphLayer::Histogram,
+            GraphLayer::Violin,
+        ] {
+            roundtrip(&l);
+        }
+        assert_eq!(to_string(&GraphLayer::Violin).unwrap(), "\"violin\"");
+    }
+
+    #[test]
+    fn leap_error_g4_variants_display() {
+        assert!(LeapError::FormulaError("bad formula".to_string()).to_string().contains("formula"));
+        assert!(LeapError::ConvergenceFailure("did not converge".to_string()).to_string().contains("convergence"));
     }
 }
