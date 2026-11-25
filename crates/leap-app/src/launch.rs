@@ -86,6 +86,11 @@ pub fn role_layout(platform: AnalysisPlatform) -> Vec<RoleSpec> {
         ],
         AnalysisPlatform::Contingency => vec![y, x, by, weight, freq],
         AnalysisPlatform::GraphBuilder => Vec::new(),
+        AnalysisPlatform::DoeDesigner
+        | AnalysisPlatform::SpcControlChart
+        | AnalysisPlatform::ProcessCapability
+        | AnalysisPlatform::GageRr
+        | AnalysisPlatform::ReliabilitySurvival => Vec::new(),
     }
 }
 
@@ -97,6 +102,11 @@ pub fn platform_label(platform: AnalysisPlatform) -> &'static str {
         AnalysisPlatform::Multivariate => "Multivariate",
         AnalysisPlatform::Contingency => "Contingency",
         AnalysisPlatform::GraphBuilder => "Graph Builder",
+        AnalysisPlatform::DoeDesigner => "DOE Designer",
+        AnalysisPlatform::SpcControlChart => "SPC Control Chart",
+        AnalysisPlatform::ProcessCapability => "Process Capability",
+        AnalysisPlatform::GageRr => "Gage R&R",
+        AnalysisPlatform::ReliabilitySurvival => "Reliability / Survival",
     }
 }
 
@@ -680,5 +690,21 @@ mod tests {
         let texts = texts(&output);
         assert!(texts.iter().any(|t| t.contains("temperature")), "{texts:?}");
         assert!(texts.iter().all(|t| !t.contains("group") || t.contains("Roles")), "{texts:?}");
+    }
+
+    #[test]
+    fn g5_stub_platforms_have_labels_and_no_role_zones() {
+        for (platform, label) in [
+            (AnalysisPlatform::DoeDesigner, "DOE Designer"),
+            (AnalysisPlatform::SpcControlChart, "SPC Control Chart"),
+            (AnalysisPlatform::ProcessCapability, "Process Capability"),
+            (AnalysisPlatform::GageRr, "Gage R&R"),
+            (AnalysisPlatform::ReliabilitySurvival, "Reliability / Survival"),
+        ] {
+            assert_eq!(platform_label(platform), label);
+            assert!(role_layout(platform).is_empty());
+            let d = AnalysisLaunchDialog::new(platform);
+            assert_eq!(d.active_role, None);
+        }
     }
 }
