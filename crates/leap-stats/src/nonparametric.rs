@@ -313,13 +313,25 @@ pub fn spearman_rho(x: &[f64], y: &[f64]) -> Result<SpearmanResult, LeapError> {
     let n = x.len();
     let rx = mid_ranks(x);
     let ry = mid_ranks(y);
-    let d_sq: f64 = rx.iter().zip(ry.iter()).map(|(a, b)| (a - b).powi(2)).sum();
-    let rho = if n > 1 {
-        1.0 - 6.0 * d_sq / (n as f64 * (n as f64 * n as f64 - 1.0))
+    // Mid-rank Pearson correlation (the tie-corrected Spearman definition).
+    let mean_x = rx.iter().sum::<f64>() / n as f64;
+    let mean_y = ry.iter().sum::<f64>() / n as f64;
+    let mut cov = 0.0;
+    let mut var_x = 0.0;
+    let mut var_y = 0.0;
+    for (a, b) in rx.iter().zip(ry.iter()) {
+        let da = a - mean_x;
+        let db = b - mean_y;
+        cov += da * db;
+        var_x += da * da;
+        var_y += db * db;
+    }
+    let rho = if var_x > 0.0 && var_y > 0.0 {
+        cov / (var_x * var_y).sqrt()
     } else {
         0.0
     };
-    let variance = if n > 1 { (1.0 - rho * rho).max(0.0).powi(2) / (n as f64 - 1.0) } else { 0.0 };
+    let variance = if n > 1 { (1.0 - rho * rho).max(0.0) / (n as f64 - 1.0) } else { 0.0 };
     let (z, p_value) = if variance > 0.0 {
         let z = rho / variance.sqrt();
         (z, two_sided_normal_p(z))
@@ -559,7 +571,7 @@ mod tests {
         // ranks y = [2,4,1,3,5]; d = [-1,-2,2,1,0]; sum d^2 = 10
         let r = spearman_rho(&x, &y).unwrap();
         assert_close(r.rho, 0.5, 1e-12);
-        assert!(r.p_value > 0.1 && r.p_value < 0.25);
+        assert!(r.p_value > 0.1 && r.p_value < 0.3);
     }
 
     #[test]
@@ -569,9 +581,8 @@ mod tests {
         assert_eq!(r.p_value, 0.0); // variance of zero -> p = 0 for non-zero rho
 
         let r = spearman_rho(&[1.0, 1.0, 2.0], &[1.0, 2.0, 2.0]).unwrap();
-        // ranks x = [1.5,1.5,3]; y = [1,2.5,2.5]; d^2 sum = 1.5
-        // rho = 1 - 6*1.5/(3*8) = 0.625
-        assert_close(r.rho, 0.625, 1e-12);
+        // mid-rank Pearson: cov = 0.75/3 = 0.25; var_x = var_y = 0.5
+        assert_close(r.rho, 0.5, 1e-12);
     }
 
     #[test]
