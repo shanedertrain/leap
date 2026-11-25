@@ -1992,6 +1992,7 @@ dependencies = [
  "leap-data",
  "leap-plot",
  "leap-stats",
+ "png",
  "serde",
  "serde_json",
  "tempfile",

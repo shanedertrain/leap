@@ -42,6 +42,7 @@ use leap_data::query::SortOrder;
 
 pub mod analysis;
 pub mod grid;
+pub mod harness;
 pub mod launch;
 pub mod plots;
 pub mod report;
@@ -180,6 +181,10 @@ pub struct LeapApp {
     formula_name: String,
     formula_src: String,
     summary_open: bool,
+    import_open: bool,
+    import_path_input: String,
+    import_error: Option<String>,
+    sidebar_synced_key: (u64, usize, usize),
     last_launch: Option<LaunchOutcome>,
 }
 
@@ -241,6 +246,10 @@ impl LeapApp {
             formula_name: String::new(),
             formula_src: String::new(),
             summary_open: false,
+            import_open: false,
+            import_path_input: String::new(),
+            import_error: None,
+            sidebar_synced_key: (0, 0, 0),
             last_launch: None,
         }
     }
@@ -592,7 +601,28 @@ impl LeapApp {
     /// Replace the selection (never implies exclusion).
     pub fn set_selection(&mut self, sel: SelectionSet) {
         self.selection = sel.clone();
-        self.linked.selection = sel;
+        self.linked.selection = sel.clone();
+        self.grid.selection = sel.clone();
+        // Mirror selection flags into the 3-pane sidebar while preserving
+        // excluded/hidden/labeled flags (non-coupled ADR-0006 invariant).
+        let old = self.sidebar.flags().to_vec();
+        let mut next = Vec::with_capacity(self.rows.len());
+        for (i, id) in self.ids.iter().enumerate() {
+            let prev = old.get(i).cloned().unwrap_or_default();
+            let is_sel = !prev.is_excluded() && sel.contains(RowId(*id));
+            next.push(
+                leap_core::RowStateFlags::new(
+                    is_sel,
+                    prev.is_excluded(),
+                    prev.is_hidden(),
+                    prev.is_labeled(),
+                    prev.color(),
+                    prev.marker(),
+                )
+                .unwrap_or_default(),
+            );
+        }
+        self.set_sidebar_flags(next);
     }
 
     pub fn clear_selection(&mut self) {
@@ -853,6 +883,115 @@ impl LeapApp {
         &self.workspace
     }
 
+    /// Mutable access to workspace configuration (harness / settings).
+    pub fn workspace_mut(&mut self) -> &mut workspace::WorkspaceConfig {
+        &mut self.workspace
+    }
+
+    /// Show or hide the Graph Builder panel.
+    pub fn set_show_graph_builder(&mut self, open: bool) {
+        self.show_graph_builder = open;
+    }
+
+    /// Open the role-based launch dialog for `platform`.
+    pub fn open_launch_dialog_public(&mut self, platform: AnalysisPlatform) {
+        self.open_launch_dialog(platform);
+    }
+
+    /// Close all open modal dialogs.
+    pub fn close_dialogs(&mut self) {
+        self.launch_open = false;
+        self.formula_open = false;
+        self.summary_open = false;
+        self.import_open = false;
+    }
+
+    /// Load a built-in deterministic 48-row engineering demo dataset
+    /// (`process_yield`) 100% offline so users, tests, and promo recordings
+    /// can explore LEAP immediately.
+    pub fn load_demo_dataset(&mut self) -> Result<(), LeapError> {
+        let csv_tmp = temp_file("leap-demo");
+        let mut csv = String::from(
+            "temperature_c,pressure_bar,catalyst,batch,yield_pct,defect_flag,defect_count\n",
+        );
+        let catalysts = ["Alpha", "Beta", "Gamma"];
+        let batches = ["B1", "B2", "B3", "B4"];
+        for i in 0..48usize {
+            let temp = 150.0 + (i % 12) as f64 * 5.0;
+            let press = 2.0 + (i / 12) as f64 * 0.75;
+            let cat = catalysts[i % catalysts.len()];
+            let batch = batches[(i / 3) % batches.len()];
+            let cat_bonus = match cat {
+                "Alpha" => 0.0,
+                "Beta" => 3.4,
+                _ => -1.8,
+            };
+            let ripple = ((i as f64 * 1.37).sin()) * 1.45;
+            let yield_pct = 58.0 + 0.16 * (temp - 150.0) + 2.8 * (press - 2.0) + cat_bonus + ripple;
+            let defect_flag = if yield_pct < 66.5 { 1 } else { 0 };
+            let defect_count = ((78.0 - yield_pct).max(0.0) / 4.5).round() as i64;
+            csv.push_str(&format!(
+                "{temp:.1},{press:.2},{cat},{batch},{yield_pct:.3},{defect_flag},{defect_count}\n"
+            ));
+        }
+        std::fs::write(&csv_tmp, csv)
+            .map_err(|e| LeapError::Storage(format!("cannot write demo CSV: {e}")))?;
+        let res = self.import_file(&csv_tmp);
+        let _ = std::fs::remove_file(&csv_tmp);
+        res?;
+        self.source_path = Some(PathBuf::from("process_yield_demo.csv"));
+        for col in &mut self.columns {
+            match col.name.as_str() {
+                "temperature_c" => col.units = Units::new("C"),
+                "pressure_bar" => col.units = Units::new("bar"),
+                "yield_pct" => col.units = Units::new("%"),
+                "catalyst" | "batch" | "defect_flag" => col.modeling_type = ModelingType::Nominal,
+                _ => {}
+            }
+        }
+        self.x_col = Some("temperature_c".to_string());
+        self.y_col = Some("yield_pct".to_string());
+        self.sync_grid();
+        self.refresh_sidebar();
+        self.sidebar_synced_key = (self.version().0, self.rows.len(), self.columns.len());
+        Ok(())
+    }
+
+    /// Capture a structured snapshot of live UI + data state for automated
+    /// verification harnesses.
+    pub fn live_state_snapshot(
+        &self,
+        ctx: &Context,
+        frame_count: u64,
+        last_error: Option<String>,
+    ) -> harness::LiveStateSnapshot {
+        let rect = ctx.screen_rect();
+        let counts = self.sidebar.counts();
+        harness::LiveStateSnapshot {
+            frame_count,
+            pixels_per_point: ctx.pixels_per_point(),
+            zoom_factor: ctx.zoom_factor(),
+            native_pixels_per_point: ctx.native_pixels_per_point(),
+            screen_width: rect.width(),
+            screen_height: rect.height(),
+            profile: self.workspace.profile,
+            high_contrast: self.workspace.high_contrast,
+            ready: self.is_ready(),
+            dataset_name: self.sidebar.dataset_name.clone(),
+            version: self.version().0,
+            row_count: self.rows.len(),
+            column_count: self.columns.len(),
+            selected_count: counts.selected.max(self.selection.len()),
+            excluded_count: counts.excluded,
+            report_nodes: self.report_tree.iter().map(|n| n.title.clone()).collect(),
+            launch_open: self.launch_open,
+            graph_builder_open: self.show_graph_builder,
+            is_stale: self.is_stale(),
+            has_ols_fit: self.analysis.result.is_some(),
+            last_error,
+        }
+    }
+
     /// Flip between ClassicWorkbench and ModernDocked.
     pub fn toggle_profile(&mut self) {
         self.workspace.cycle_profile();
@@ -898,18 +1037,18 @@ impl LeapApp {
     /// Replace the sidebar's per-row state flags (aligned by stable row index).
     /// Sidebar metadata (name, version, columns, note) is preserved.
     pub fn set_sidebar_flags(&mut self, flags: Vec<leap_core::RowStateFlags>) {
-        let note = std::mem::take(&mut self.sidebar).note;
+        let prev = std::mem::take(&mut self.sidebar);
         let mut flags = flags;
         flags.resize(self.rows.len(), leap_core::RowStateFlags::default());
         flags.truncate(self.rows.len());
         let mut next = sidebar::Sidebar::new(
-            self.sidebar.dataset_name.to_string(),
-            self.sidebar.version,
+            prev.dataset_name,
+            prev.version,
             self.columns.clone(),
             self.rows.len(),
         )
         .with_flags(flags);
-        next.note = note;
+        next.note = prev.note;
         self.sidebar = next;
     }
 
@@ -1450,6 +1589,13 @@ impl LeapApp {
     /// are no-ops here.
     pub fn dispatch_menu_action(&mut self, action: MenuAction) {
         match action {
+            MenuAction::LoadDemoData => {
+                let _ = self.load_demo_dataset();
+            }
+            MenuAction::ImportFile => {
+                self.import_open = true;
+                self.import_error = None;
+            }
             MenuAction::Distribution => self.open_launch_dialog(AnalysisPlatform::Distribution),
             MenuAction::FitYByX => self.open_launch_dialog(AnalysisPlatform::FitYByX),
             MenuAction::FitModel => self.open_launch_dialog(AnalysisPlatform::FitModel),
@@ -1751,11 +1897,32 @@ impl LeapApp {
         if !self.is_ready() {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(140.0);
-                    ui.heading("LEAP — no data imported");
-                    ui.weak("Import a CSV or Parquet file to start the vertical slice.");
+                    ui.add_space(120.0);
+                    ui.heading("LEAP — Linked Exploratory Analysis & Plotting");
+                    ui.add_space(6.0);
+                    ui.weak("Free, open-source, 100% offline statistical workbench (GPL-3.0-or-later).");
+                    ui.add_space(18.0);
+                    if ui.button("Load Demo Engineering Dataset").clicked() {
+                        let _ = self.load_demo_dataset();
+                    }
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Import CSV / Parquet path:");
+                        ui.text_edit_singleline(&mut self.import_path_input);
+                        if ui.button("Open").clicked() {
+                            let p = PathBuf::from(self.import_path_input.trim());
+                            match self.import_file(&p) {
+                                Ok(_) => self.import_error = None,
+                                Err(e) => self.import_error = Some(e.to_string()),
+                            }
+                        }
+                    });
+                    if let Some(ref err) = self.import_error {
+                        ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+                    }
                 });
             });
+            self.render_import_dialog(ctx);
             return;
         }
 
@@ -1763,6 +1930,8 @@ impl LeapApp {
             WorkspaceProfile::ClassicWorkbench => self.render_classic(ctx),
             WorkspaceProfile::ModernDocked => self.render_modern(ctx),
         }
+
+        self.render_import_dialog(ctx);
 
         // ── G4 Alpha dialogs ────────────────────────────────────────────
 
@@ -1842,37 +2011,119 @@ impl LeapApp {
         }
     }
 
+    fn render_import_dialog(&mut self, ctx: &Context) {
+        if !self.import_open {
+            return;
+        }
+        egui::Window::new("Import CSV / Parquet")
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label("File path (.csv or .parquet)");
+                ui.text_edit_singleline(&mut self.import_path_input);
+                if let Some(ref err) = self.import_error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Import").clicked() {
+                        let p = PathBuf::from(self.import_path_input.trim());
+                        match self.import_file(&p) {
+                            Ok(_) => {
+                                self.import_error = None;
+                                self.import_open = false;
+                            }
+                            Err(e) => self.import_error = Some(e.to_string()),
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.import_open = false;
+                    }
+                });
+            });
+    }
+
+    fn apply_sidebar_actions(&mut self) {
+        let actions = self.sidebar.take_actions();
+        for action in actions {
+            match action {
+                sidebar::SidebarAction::ModelingTypeCycled { column, new, .. } => {
+                    if let Some(col) = self.columns.get_mut(column) {
+                        col.modeling_type = new;
+                        self.sync_grid();
+                    }
+                }
+                sidebar::SidebarAction::ClearSelection => {
+                    self.clear_selection();
+                }
+                sidebar::SidebarAction::InvertSelection
+                | sidebar::SidebarAction::ExcludeSelected
+                | sidebar::SidebarAction::ClearExclusions => {
+                    let selected_ids: Vec<RowId> = self
+                        .sidebar
+                        .flags()
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| f.is_selected())
+                        .filter_map(|(i, _)| self.ids.get(i).copied().map(RowId))
+                        .collect();
+                    let set = SelectionSet::from_ids(selected_ids);
+                    self.selection = set.clone();
+                    self.linked.selection = set.clone();
+                    self.grid.selection = set;
+                }
+                sidebar::SidebarAction::NoteChanged(_) => {}
+            }
+        }
+    }
+
     /// Classic Workbench profile: 3-pane sidebar + central grid + report
     /// tree/graph-builder/analysis right rail (G4 Alpha layout).
     fn render_classic(&mut self, ctx: &Context) {
-        // Refresh the sidebar metadata against the live state.
-        self.refresh_sidebar();
+        // Only rebuild the sidebar when dataset version/shape actually changes
+        // (avoids discarding widget focus/scroll every frame).
+        let sync_key = (self.version().0, self.rows.len(), self.columns.len());
+        if self.sidebar_synced_key != sync_key {
+            self.refresh_sidebar();
+            self.sidebar_synced_key = sync_key;
+        }
         self.sidebar.render_panes(ctx);
+        self.apply_sidebar_actions();
 
+        let screen_w = ctx.screen_rect().width().max(640.0);
+        let right_default = (screen_w * 0.30).clamp(210.0, 360.0);
+        let right_max = (screen_w * 0.38).max(230.0);
         egui::SidePanel::right("right_panel")
             .resizable(true)
-            .default_width(380.0)
+            .default_width(right_default)
+            .min_width(180.0)
+            .max_width(right_max)
             .show(ctx, |ui| {
-                ui.heading("Report");
-                let mut tree = std::mem::take(&mut self.report_tree);
-                let mut sink = std::mem::take(&mut self.report_sink);
-                report::render_report_tree(ui, &mut tree, &mut sink);
-                self.report_tree = tree;
-                self.report_sink = sink;
-                ui.separator();
-                if self.show_graph_builder {
-                    let cols: Vec<String> = self.columns.iter().map(|c| c.name.clone()).collect();
-                    self.graph_builder.render(ui, &cols);
-                    if ui.button("Export Graph SVG").clicked() {
-                        if let Some(source) = self.source_path.clone() {
-                            let out = source.with_file_name("graph.svg");
-                            let _ = self.export_graph_svg(&out);
+                egui::ScrollArea::vertical()
+                    .id_salt("classic_right_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.heading("Report");
+                        let mut tree = std::mem::take(&mut self.report_tree);
+                        let mut sink = std::mem::take(&mut self.report_sink);
+                        report::render_report_tree(ui, &mut tree, &mut sink);
+                        self.report_tree = tree;
+                        self.report_sink = sink;
+                        ui.separator();
+                        if self.show_graph_builder {
+                            let cols: Vec<String> =
+                                self.columns.iter().map(|c| c.name.clone()).collect();
+                            self.graph_builder.render(ui, &cols);
+                            if ui.button("Export Graph SVG").clicked() {
+                                if let Some(source) = self.source_path.clone() {
+                                    let out = source.with_file_name("graph.svg");
+                                    let _ = self.export_graph_svg(&out);
+                                }
+                            }
                         }
-                    }
-                }
-                ui.separator();
-                self.analysis.current_version = self.version();
-                analysis::show(ui, &mut self.analysis);
+                        ui.separator();
+                        self.analysis.current_version = self.version();
+                        analysis::show(ui, &mut self.analysis);
+                    });
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -1893,7 +2144,8 @@ impl LeapApp {
                     self.analysis.reset_refit_request();
                 }
             });
-            self.grid.ui(ui.ctx());
+            ui.separator();
+            self.grid.show_in_ui(ui);
         });
     }
 
@@ -1931,27 +2183,47 @@ impl LeapApp {
             });
         });
 
+        let left_screen_w = ctx.screen_rect().width().max(640.0);
+        let left_default = (left_screen_w * 0.28).clamp(200.0, 340.0);
+        let left_max = (left_screen_w * 0.36).max(220.0);
         egui::SidePanel::left("left_panel")
             .resizable(true)
-            .default_width(340.0)
+            .default_width(left_default)
+            .min_width(170.0)
+            .max_width(left_max)
             .show(ctx, |ui| {
-                ui.heading("Linked plots");
-                let points = self.plot_points();
-                let linked = &mut self.linked;
-                linked.render(ui, &points, 12);
+                egui::ScrollArea::vertical()
+                    .id_salt("modern_left_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.heading("Linked plots");
+                        let points = self.plot_points();
+                        let linked = &mut self.linked;
+                        linked.render(ui, &points, 12);
+                    });
             });
 
+        let screen_w = ctx.screen_rect().width().max(640.0);
+        let right_default = (screen_w * 0.30).clamp(210.0, 360.0);
+        let right_max = (screen_w * 0.38).max(230.0);
         egui::SidePanel::right("right_panel")
             .resizable(true)
-            .default_width(380.0)
+            .default_width(right_default)
+            .min_width(180.0)
+            .max_width(right_max)
             .show(ctx, |ui| {
-                ui.heading("Analysis");
-                self.analysis.current_version = self.version();
-                analysis::show(ui, &mut self.analysis);
+                egui::ScrollArea::vertical()
+                    .id_salt("modern_right_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.heading("Analysis");
+                        self.analysis.current_version = self.version();
+                        analysis::show(ui, &mut self.analysis);
+                    });
             });
 
-        egui::CentralPanel::default().show(ctx, |_ui| {
-            self.grid.ui(ctx);
+        egui::CentralPanel::default().show(ctx, |ui| {
+            self.grid.show_in_ui(ui);
         });
     }
 

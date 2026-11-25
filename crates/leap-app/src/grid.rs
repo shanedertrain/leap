@@ -293,17 +293,22 @@ impl Grid {
 
     // ---- rendering ----
 
-    /// Render the grid inside a mutable egui UI. Handles input + state
-    /// updates internally so tests can drive it through `egui::Context::run`.
-    pub fn ui(&mut self, ctx: &egui::Context) {
+    /// Render the grid inside an existing egui `Ui` container (used by
+    /// `LeapApp`'s `CentralPanel` without nesting panels).
+    pub fn show_in_ui(&mut self, ui: &mut egui::Ui) {
         // Drain keyboard events first so state updates before paint.
-        let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
+        let events: Vec<egui::Event> = ui.ctx().input(|i| i.events.clone());
         for ev in events {
             if let egui::Event::Key { key, pressed, modifiers, .. } = ev {
                 self.handle_key(key, pressed, modifiers);
             }
         }
+        self.render_grid(ui);
+    }
 
+    /// Render the grid inside a standalone egui context. Handles input + state
+    /// updates internally so tests can drive it through `egui::Context::run`.
+    pub fn ui(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("grid_header_panel").show(ctx, |ui| {
             ui.heading("Data grid").widget_info(|| {
                 egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Data grid")
@@ -311,7 +316,7 @@ impl Grid {
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            self.render_grid(ui);
+            self.show_in_ui(ui);
         });
     }
 
@@ -376,8 +381,10 @@ impl Grid {
                         bg = bg.lerp_to_gamma(egui::Color32::from_rgb(120, 120, 60), 0.35);
                     }
 
-                    let row_rect = ui.allocate_space(egui::vec2(ui.available_width(), ROW_HEIGHT)).1;
-                    let (resp, painter) = ui.allocate_painter(row_rect.size(), egui::Sense::click());
+                    let (resp, painter) = ui.allocate_painter(
+                        egui::vec2(ui.available_width(), ROW_HEIGHT),
+                        egui::Sense::click(),
+                    );
                     painter.rect_filled(resp.rect, egui::CornerRadius::ZERO, bg);
                     if is_cursor {
                         painter.rect_stroke(

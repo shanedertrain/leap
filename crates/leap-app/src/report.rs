@@ -139,23 +139,25 @@ pub fn render_report_node(
     depth: usize,
 ) {
     ui.horizontal(|ui| {
-        // Collapse chevron (clean-room text glyph).
-        let glyph = if node.expanded { "⌄" } else { "›" };
+        // Collapse chevron (clean-room ASCII glyph supported by all fonts).
+        let glyph = if node.expanded { "v" } else { ">" };
         let chevron = ui.add(
-            egui::Button::new(RichText::new(glyph).size(16.0))
+            egui::Button::new(RichText::new(glyph).monospace().size(13.0))
                 .frame(false)
                 .sense(Sense::click()),
         );
         if chevron.clicked() {
             node.toggle();
         }
-        if depth > 0 {
+        if depth == 0 {
+            ui.strong(RichText::new(node.title.as_str()).size(15.0));
+        } else {
             ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(node.title.as_str());
         }
-        ui.heading(node.title.as_str());
 
-        // Clean-room action menu button (menu glyph, NOT a red triangle).
-        ui.menu_button("≡", |ui| {
+        // Clean-room action menu button (plain text glyph, NOT a red triangle).
+        ui.menu_button("...", |ui| {
             for action in &node.actions {
                 if ui.button(action.label()).clicked() {
                     sink.apply(*action);
@@ -307,14 +309,17 @@ impl GraphBuilderPanel {
         ui.horizontal(|ui| {
             ui.label(label);
             let mut chosen = value.clone();
-            egui::ComboBox::from_id_salt(label).show_ui(ui, |ui| {
-                if allow_none {
-                    if ui.selectable_value(&mut chosen, None, "(none)").clicked() {}
-                }
-                for col in columns {
-                    if ui.selectable_value(&mut chosen, Some(col.clone()), col.as_str()).clicked() {}
-                }
-            });
+            let selected_label = chosen.as_deref().unwrap_or("(none)");
+            egui::ComboBox::from_id_salt(label)
+                .selected_text(selected_label)
+                .show_ui(ui, |ui| {
+                    if allow_none {
+                        if ui.selectable_value(&mut chosen, None, "(none)").clicked() {}
+                    }
+                    for col in columns {
+                        if ui.selectable_value(&mut chosen, Some(col.clone()), col.as_str()).clicked() {}
+                    }
+                });
             *value = chosen;
         });
     }
@@ -329,11 +334,13 @@ impl GraphBuilderPanel {
 
         ui.horizontal(|ui| {
             ui.label("Layer");
-            egui::ComboBox::from_id_salt("layer_zone").show_ui(ui, |ui| {
-                for layer in GraphLayer::ALL {
-                    if ui.selectable_value(&mut self.layer, layer, layer.label()).clicked() {}
-                }
-            });
+            egui::ComboBox::from_id_salt("layer_zone")
+                .selected_text(self.layer.label())
+                .show_ui(ui, |ui| {
+                    for layer in GraphLayer::ALL {
+                        if ui.selectable_value(&mut self.layer, layer, layer.label()).clicked() {}
+                    }
+                });
         });
 
         let spec = self.build_spec();

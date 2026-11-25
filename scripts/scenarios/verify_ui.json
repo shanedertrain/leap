@@ -1,0 +1,28 @@
+{
+  "name": "verify_ui_stability_and_views",
+  "steps": [
+    { "action": "wait_frames", "count": 4 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "target/ui-verify/01_welcome.png" },
+    { "action": "load_demo" },
+    { "action": "wait_frames", "count": 4 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "fit_ols", "x": "temperature_c", "y": "yield_pct" },
+    { "action": "run_launch", "platform": "distribution", "y": ["yield_pct"] },
+    { "action": "set_graph_builder", "open": true, "x": "temperature_c", "y": "yield_pct", "color": "catalyst", "layer": "scatter" },
+    { "action": "select_rows", "rows": [0, 1, 2, 3, 4, 5] },
+    { "action": "wait_frames", "count": 4 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "target/ui-verify/02_classic_workbench.png" },
+    { "action": "open_launch_dialog", "platform": "fit_model" },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "screenshot", "path": "target/ui-verify/03_launch_dialog.png" },
+    { "action": "close_dialogs" },
+    { "action": "switch_profile", "profile": "modern" },
+    { "action": "wait_frames", "count": 4 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "target/ui-verify/04_modern_docked.png" },
+    { "action": "dump_state", "path": "target/ui-verify/state.json" },
+    { "action": "quit" }
+  ]
+}

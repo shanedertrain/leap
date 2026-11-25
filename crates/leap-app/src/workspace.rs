@@ -17,6 +17,8 @@ pub enum WorkspaceProfile {
 /// Typed events emitted by the top menu bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
+    LoadDemoData,
+    ImportFile,
     Distribution,
     FitYByX,
     FitModel,
@@ -33,6 +35,8 @@ impl MenuAction {
     /// Stable shortcut label shown next to the action in the menu.
     pub fn shortcut_label(self) -> &'static str {
         match self {
+            MenuAction::LoadDemoData => "Ctrl+Shift+D",
+            MenuAction::ImportFile => "Ctrl+O",
             MenuAction::Distribution => "Ctrl+D",
             MenuAction::FitYByX => "Ctrl+F",
             MenuAction::FitModel => "Ctrl+M",
@@ -48,6 +52,8 @@ impl MenuAction {
 
     fn shortcut_key(self) -> (Key, Modifiers) {
         match self {
+            MenuAction::LoadDemoData => (Key::D, Modifiers::CTRL | Modifiers::SHIFT),
+            MenuAction::ImportFile => (Key::O, Modifiers::CTRL),
             MenuAction::Distribution => (Key::D, Modifiers::CTRL),
             MenuAction::FitYByX => (Key::F, Modifiers::CTRL),
             MenuAction::FitModel => (Key::M, Modifiers::CTRL),
@@ -63,6 +69,8 @@ impl MenuAction {
 
     fn label(self) -> &'static str {
         match self {
+            MenuAction::LoadDemoData => "Load Demo Dataset",
+            MenuAction::ImportFile => "Import CSV / Parquet...",
             MenuAction::Distribution => "Distribution",
             MenuAction::FitYByX => "Fit Y by X",
             MenuAction::FitModel => "Fit Model",
@@ -121,15 +129,25 @@ impl WorkspaceConfig {
     }
 
     /// Apply visuals for this config to an egui context (headless-safe).
+    ///
+    /// Uses `zoom_factor` (never `set_pixels_per_point`) so HiDPI displays with
+    /// `native_pixels_per_point != 1.0` stay rock-steady without per-frame scale
+    /// oscillation.
     pub fn apply_to_ctx(&self, ctx: &Context) {
-        ctx.set_pixels_per_point(self.font_scale);
-        ctx.options_mut(|o| o.zoom_factor = 1.0 / self.font_scale.max(f32::MIN_POSITIVE));
-        if self.high_contrast {
+        let target_zoom = self.font_scale.clamp(0.5, 3.0);
+        if (ctx.zoom_factor() - target_zoom).abs() > 1e-4 {
+            ctx.set_zoom_factor(target_zoom);
+        }
+        let hc_fg = egui::Color32::from_rgb(0xfa, 0xf0, 0x40);
+        let currently_hc = ctx.style().visuals.widgets.noninteractive.fg_stroke.color == hc_fg;
+        if self.high_contrast && !currently_hc {
             let mut style = (*ctx.style()).clone();
             style.visuals.dark_mode = true;
-                        style.visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(0x1a, 0x1a, 0x1a);
-            style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(2.0_f32, egui::Color32::from_rgb(0xfa, 0xf0, 0x40));
+            style.visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(0x1a, 0x1a, 0x1a);
+            style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(2.0_f32, hc_fg);
             ctx.set_style(style);
+        } else if !self.high_contrast && currently_hc {
+            ctx.set_style(egui::Style::default());
         }
     }
 }
@@ -144,6 +162,11 @@ impl Default for WorkspaceConfig {
 struct MenuEntry {
     action: MenuAction,
 }
+
+const FILE_MENU: &[MenuEntry] = &[
+    MenuEntry { action: MenuAction::LoadDemoData },
+    MenuEntry { action: MenuAction::ImportFile },
+];
 
 const ANALYSE_MENU: &[MenuEntry] = &[
     MenuEntry { action: MenuAction::Distribution },
@@ -184,7 +207,13 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
         ui.separator();
 
         ui.menu_button(file_menu(), |ui| {
-            ui.weak("— no bundled actions —");
+            for entry in FILE_MENU {
+                let label = format!("{}  {}", entry.action.label(), entry.action.shortcut_label());
+                if ui.button(label).clicked() {
+                    events.push(entry.action);
+                    ui.close_menu();
+                }
+            }
         });
 
         ui.menu_button("Tables", |ui| {
@@ -260,6 +289,8 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
 
     for (key, mods) in pressed {
         for &action in &[
+            MenuAction::LoadDemoData,
+            MenuAction::ImportFile,
             MenuAction::Distribution,
             MenuAction::FitYByX,
             MenuAction::FitModel,

@@ -43,12 +43,12 @@ pub struct RowCounts {
     pub labeled: usize,
 }
 
-/// Modeling-type glyphs (clean-room; never copied proprietary marks).
+/// Modeling-type glyphs (clean-room; ASCII/font-safe, never copied proprietary marks).
 pub fn glyph_for(t: ModelingType) -> &'static str {
     match t {
-        ModelingType::Continuous => "∿",
-        ModelingType::Ordinal => "≥",
-        ModelingType::Nominal => "•",
+        ModelingType::Continuous => "[C]",
+        ModelingType::Ordinal => "[O]",
+        ModelingType::Nominal => "[N]",
     }
 }
 
@@ -221,9 +221,19 @@ impl Sidebar {
     /// Render the three panes inside the current egui frame. Emits typed
     /// actions into the pending queue; drain with [`Sidebar::take_actions`].
     pub fn render_panes(&mut self, ctx: &egui::Context) {
+        let screen_w = ctx.screen_rect().width().max(640.0);
+        let default_w = (screen_w * 0.22).clamp(170.0, 250.0);
+        let max_w = (screen_w * 0.30).max(190.0);
         egui::SidePanel::left("sidebar_3_pane")
-            .default_width(260.0)
+            .resizable(true)
+            .default_width(default_w)
+            .min_width(150.0)
+            .max_width(max_w)
             .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("sidebar_3_pane_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                 ui.vertical(|ui| {
                     // ── Table pane ──────────────────────────────────────────
                     ui.heading("Table");
@@ -287,6 +297,7 @@ impl Sidebar {
                     if ui.button("Clear Exclusions").clicked() {
                         self.clear_exclusions();
                     }
+                });
                 });
             });
     }
