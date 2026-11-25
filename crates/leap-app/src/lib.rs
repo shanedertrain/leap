@@ -1186,21 +1186,6 @@ impl LeapApp {
             AnalysisPlatform::GraphBuilder => Err(LeapError::InvalidInput(
                 "Graph Builder is not an analysis launcher".to_string(),
             )),
-            AnalysisPlatform::DoeDesigner => Err(LeapError::InvalidInput(
-                "DOE Designer is not an analysis launcher yet".to_string(),
-            )),
-            AnalysisPlatform::SpcControlChart => Err(LeapError::InvalidInput(
-                "SPC Control Chart is not an analysis launcher yet".to_string(),
-            )),
-            AnalysisPlatform::ProcessCapability => Err(LeapError::InvalidInput(
-                "Process Capability is not an analysis launcher yet".to_string(),
-            )),
-            AnalysisPlatform::GageRr => Err(LeapError::InvalidInput(
-                "Gage R&R is not an analysis launcher yet".to_string(),
-            )),
-            AnalysisPlatform::ReliabilitySurvival => Err(LeapError::InvalidInput(
-                "Reliability / Survival is not an analysis launcher yet".to_string(),
-            )),
         }
     }
 

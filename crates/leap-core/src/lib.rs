@@ -619,13 +619,16 @@ pub enum GraphLayer {
     Violin,
 }
 
-
 // ---------------------------------------------------------------------------
 // G5 Engineering Beta: DOE, desirability, reliability censoring
 // ---------------------------------------------------------------------------
 
 /// DOE factor type (continuous range or categorical levels).
+///
+/// Wire format matches the other contract enums in this crate (`snake_case`
+/// variant names).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FactorType {
     Continuous { low: f64, high: f64 },
     Categorical { levels: Vec<String> },
@@ -1127,8 +1130,8 @@ mod tests {
         };
         roundtrip(&table);
         // Wire format checks.
-        assert_eq!(to_string(&FactorType::Continuous { low: 1.0, high: 2.0 }).unwrap(), "{\"Continuous\":{\"low\":1.0,\"high\":2.0}}");
-        assert_eq!(to_string(&FactorType::Categorical { levels: vec!["a".to_string()] }).unwrap(), "{\"Categorical\":{\"levels\":[\"a\"]}}");
+        assert_eq!(to_string(&FactorType::Continuous { low: 1.0, high: 2.0 }).unwrap(), "{\"continuous\":{\"low\":1.0,\"high\":2.0}}");
+        assert_eq!(to_string(&FactorType::Categorical { levels: vec!["a".to_string()] }).unwrap(), "{\"categorical\":{\"levels\":[\"a\"]}}");
     }
 
     #[test]
