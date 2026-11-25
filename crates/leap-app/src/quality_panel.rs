@@ -511,7 +511,8 @@ pub fn compute_capability(
         .min((m - lsl) / (3.0 * s));
     let pp = cp;
     let ppk = cpk;
-    let denom = 6.0 * s * (1.0 - 2.0 * (target - m) / tss).abs().max(1e-9);
+    let dev = (target - m).abs();
+    let denom = 6.0 * s * (1.0 - 2.0 * dev / tss).max(1e-9);
     let cpm = tss / denom;
     let ppm = 1_000_000.0 * (norm_cdf((lsl - m) / s) + (1.0 - norm_cdf((usl - m) / s)));
     Some(CapabilityResult {
@@ -1057,6 +1058,16 @@ mod tests {
         assert!((sum - 100.0).abs() < 1.0);
         let total_var: f64 = r.rows.iter().map(|row| row.variance).sum();
         assert!((total_var - r.total_variance).abs() < 1e-9);
+    }
+
+    #[test]
+    fn capability_cpm_is_symmetric_about_mean() {
+        let samples = vec![1.0, 1.2, 1.3, 1.4, 1.5, 1.1];
+        let m = mean(&samples);
+        let above = compute_capability(&samples, 0.0, 2.0, m + 0.2).unwrap();
+        let below = compute_capability(&samples, 0.0, 2.0, m - 0.2).unwrap();
+        assert!((above.cpm - below.cpm).abs() < 1e-12);
+        assert!(above.cpm > 0.0);
     }
 
     #[test]
