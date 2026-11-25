@@ -67,7 +67,107 @@ fn assert_close_rtol(what: &str, actual: f64, expected: f64, rtol: f64) {
     );
 }
 
-/// Deterministic splitmix64 PRNG (same family as the crate's, so results are stable).
+
+// --- hand-computed F-distribution right-tail p-value (independent of statrs) ---
+
+/// ln Gamma via the Lanczos approximation (g = 7, 9 coefficients; ~1e-14).
+fn ln_gamma(x: f64) -> f64 {
+    // Self-check well-known values so a broken Lanczos table fails loudly.
+    assert!((ln_gamma_raw(1.0) - 0.0).abs() < 1e-13, "ln_gamma(1)");
+    assert!((ln_gamma_raw(5.0) - 3.1780538303479458).abs() < 1e-13, "ln_gamma(5)");
+    assert!((ln_gamma_raw(0.5) - 0.5723649429247001).abs() < 1e-13, "ln_gamma(1/2)");
+    ln_gamma_raw(x)
+}
+
+fn ln_gamma_raw(x: f64) -> f64 {
+    const LANCZOS: [f64; 9] = [
+        0.99999999999980993, 676.5203681218851, -1259.1392167224028,
+        771.32342877765313, -176.61502916214059, 12.507343278686905,
+        -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7,
+    ];
+    if x < 0.5 {
+        // Reflection: Gamma(x) = Gamma(1-x) * pi / sin(pi x); ln version.
+        return (std::f64::consts::PI / (std::f64::consts::PI * x).sin()).ln() - ln_gamma_raw(1.0 - x);
+    }
+    let t = x + 6.5;
+    let z = x - 1.0;
+    let mut a = LANCZOS[0];
+    for (i, &c) in LANCZOS[1..].iter().enumerate() {
+        a += c / (z + (i + 1) as f64);
+    }
+    0.5 * (2.0 * std::f64::consts::PI).ln() + (x - 0.5) * t.ln() - t + a.ln()
+}
+
+/// Continued fraction for the regularized incomplete beta function (Lentz).
+fn betai_betacf(a: f64, b: f64, x: f64) -> f64 {
+    let qab = a + b;
+    let qap = a + 1.0;
+    let qam = a - 1.0;
+    let mut c = 1.0;
+    let mut d = 1.0 - qab * x / qap;
+    if d.abs() < 1e-300 {
+        d = 1e-300;
+    }
+    d = 1.0 / d;
+    let mut h = d;
+    for m in 1..=200 {
+        let m2 = 2.0 * m as f64;
+        let aa = m as f64 * (b - m as f64) * x / ((qam + m2) * (a + m2));
+        d = 1.0 + aa * d;
+        if d.abs() < 1e-300 {
+            d = 1e-300;
+        }
+        c = 1.0 + aa / c;
+        if c.abs() < 1e-300 {
+            c = 1e-300;
+        }
+        d = 1.0 / d;
+        h *= d * c;
+        let aa = -(a + m as f64) * (qab + m as f64) * x / ((a + m2) * (qap + m2));
+        d = 1.0 + aa * d;
+        if d.abs() < 1e-300 {
+            d = 1e-300;
+        }
+        c = 1.0 + aa / c;
+        if c.abs() < 1e-300 {
+            c = 1e-300;
+        }
+        d = 1.0 / d;
+        let delta = d * c;
+        h *= delta;
+        if (delta - 1.0).abs() < 3e-14 {
+            break;
+        }
+    }
+    h
+}
+
+/// Regularized incomplete beta function I(x; a, b) (Numerical Recipes).
+fn incomplete_beta(x: f64, a: f64, b: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let bt = (ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b) + a * x.ln() + b * (1.0 - x).ln()).exp();
+    if x < (a + 1.0) / (a + b + 2.0) {
+        bt * betai_betacf(a, b, x) / a
+    } else {
+        1.0 - bt * betai_betacf(b, a, 1.0 - x) / b
+    }
+}
+
+/// Right-tail p-value for F ~ F(d1, d2): p = I_{d2/(d2+d1*f)}(d2/2, d1/2).
+fn f_tail_p(f: f64, d1: f64, d2: f64) -> f64 {
+    if f <= 0.0 {
+        return 1.0;
+    }
+    let x = d2 / (d2 + d1 * f);
+    incomplete_beta(x, d2 / 2.0, d1 / 2.0)
+}
+
+// Deterministic splitmix64 PRNG (same family as the crate's, so results are stable).
 struct Rng(u64);
 
 impl Rng {
@@ -820,11 +920,12 @@ fn crossed_gage_rr_variance_components_closed_form() {
     let raw_op_var = (ms_op - ms_int - ms_resid) / an;
     let raw_int_var = (ms_int - ms_resid) / nn;
 
-    // Determine the pooled/unpooled branch from the interaction p-value, then
-    // compute the exact sigma2_ev / sigma2_av / sigma2_interaction the crate
-    // must produce.
-    let interaction_p = res.interaction_p_value.unwrap();
-    let pooled = interaction_p > 0.25;
+    // Hand-compute the interaction F statistic and its right-tail p-value
+    // (not copied from the crate): F = MS_interaction / MS_residual.
+    let f_hand = if ms_resid > 0.0 { ms_int / ms_resid } else { 0.0 };
+    let p_hand = f_tail_p(f_hand, df_int as f64, df_resid as f64);
+    // The AIAG rule: pool the interaction into repeatability when p > 0.25.
+    let pooled = p_hand > 0.25;
 
     let (sigma2_ev_expected, sigma2_av_expected, sigma2_interaction_expected, sigma2_part_expected) = if pooled {
         let sigma2_ev = (ms_resid * df_resid as f64 + ms_int * df_int as f64)
@@ -837,13 +938,24 @@ fn crossed_gage_rr_variance_components_closed_form() {
         let int = raw_int_var.max(0.0);
         (ms_resid, op + int, int, raw_part_var.max(0.0))
     };
-    let _ = sigma2_interaction_expected;
-
+    // The crate's ANOVA table must agree with our hand-computed F/p.
     let anova_map: std::collections::HashMap<&str, (i64, f64, f64)> = res
         .anova
         .iter()
         .map(|r| (r.source, (r.df, r.ss, r.ms)))
         .collect();
+    let anova_rows: std::collections::HashMap<&str, &leap_stats::gage_rr::GageRrAnovaRow> = res
+        .anova
+        .iter()
+        .map(|r| (r.source, r))
+        .collect();
+    let int_f_hand = f_hand;
+    assert!(anova_rows.contains_key("Part*Operator"));
+    let int_f_actual = anova_rows["Part*Operator"].f.unwrap();
+    let int_p_hand = p_hand;
+    let int_p_actual = anova_rows["Part*Operator"].p_value.unwrap();
+    assert_close_rtol("interaction F", int_f_actual, int_f_hand, 1e-8);
+    assert_close_rtol("interaction p (hand F-dist)", int_p_actual, int_p_hand, 1e-6);
     assert_close_rtol("ss_part", anova_map["Part"].1, ss_part, 1e-9);
     assert_close_rtol("ss_operator", anova_map["Operator"].1, ss_operator, 1e-9);
     assert_close_rtol("ss_interaction", anova_map["Part*Operator"].1, ss_interaction, 1e-9);
@@ -862,6 +974,8 @@ fn crossed_gage_rr_variance_components_closed_form() {
     let find = |s: VarianceSource| res.rows.iter().find(|r| r.source == s).unwrap().variance;
     assert_close_rtol("EV variance", find(VarianceSource::Repeatability), sigma2_ev_expected, 1e-8);
     assert_close_rtol("AV variance", find(VarianceSource::Reproducibility), sigma2_av_expected, 1e-8);
+    // Interaction variance component must match the moment estimator as well.
+    assert_close_rtol("Interaction variance", find(VarianceSource::Interaction), sigma2_interaction_expected, 1e-8);
     // ndc consistency: floor(1.41 * sigma_part / sigma_grr).
     let sigma_part_sd = res.sigma_part;
     let sigma_grr_sd = res.sigma_grr;
