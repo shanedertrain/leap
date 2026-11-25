@@ -349,10 +349,13 @@ fn crash_while_overwriting_the_same_version_preserves_prior_payload() {
         assert_recovers_exactly_one_valid_version(&reopened, &original, &overwrite);
         assert_project_eq(&reopened, &original);
 
-        // The retry replaces the payload atomically.
+        // The retry replaces the payload atomically, and the now-unreferenced
+        // object from the prior commit must not survive as a stale orphan.
         store.save(&overwrite).unwrap();
         let reopened = store.open().unwrap();
         assert_project_eq(&reopened, &overwrite);
+        let objects: Vec<_> = std::fs::read_dir(dir.path().join("objects")).unwrap().collect();
+        assert_eq!(objects.len(), 1, "retry should leave only the committed object");
     }
 }
 
