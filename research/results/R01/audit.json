@@ -1,0 +1,55 @@
+{
+  "mission": "R01",
+  "title": "Feature inventory / JMP parity audit",
+  "date": "2026-11-25",
+  "source_documents": [
+    "FEATURE_PARITY.md",
+    "STATISTICAL_ENGINE.md",
+    "DESIGN_OF_EXPERIMENTS.md",
+    "QUALITY_ENGINEERING.md",
+    "RELIABILITY_ENGINEERING.md",
+    "SIGNAL_PROCESSING.md",
+    "feature-registry/README.md",
+    "feature-registry/features.csv"
+  ],
+  "registry_snapshot": {
+    "rows": 165,
+    "unique_ids": true,
+    "domains": {"data": 24, "model": 20, "plot": 19, "doe": 19, "quality": 17, "stats": 16, "reliability": 15, "advanced": 13, "workflow": 10, "dsp": 9, "specialty": 3},
+    "priority_counts": {"P0": 55, "P1": 37, "P2": 70, "P3": 3},
+    "dependency_graph": {"acyclic": true, "missing_referenced_ids": []},
+    "status_values": ["seed"],
+    "empty_source_url_rows": 165,
+    "empty_evidence_path_rows": 165
+  },
+  "structural_checks": [
+    {"check": "unique_ids", "result": "pass", "detail": "165 rows, no duplicate ids"},
+    {"check": "column_consistency", "result": "pass", "detail": "all rows have all 10 columns"},
+    {"check": "dependency_references_exist", "result": "pass", "detail": "every depends_on id resolves"},
+    {"check": "dependency_graph_acyclic", "result": "pass", "detail": "no cycles detected"},
+    {"check": "priority_dependency_order", "result": "pass", "detail": "no P0/P1 row depends on a higher-numbered-priority row"},
+    {"check": "csv_schema", "result": "pass", "detail": "header matches feature-registry/README.md schema"}
+  ],
+  "gaps": [
+    {"gap": "source_url blank for all 165 rows", "severity": "high", "action": "Fill with official JMP/JMP Pro documentation URLs after online verification; do not invent"},
+    {"gap": "No exact JMP product version/doc date recorded", "severity": "high", "action": "Record doc version and retrieval date; require online access"},
+    {"gap": "Method conventions, options and defaults not recorded per method", "severity": "high", "action": "Per-entry spec notes or additional CSV columns (README permits this)"},
+    {"gap": "Input/output schema (data roles, modeling types, result tables) not recorded", "severity": "high", "action": "Reconcile against STATISTICAL_ENGINE.md contract; capture per-method specs"},
+    {"gap": "Effort/risk and validation level not recorded", "severity": "medium", "action": "Add to feature specs or registry columns"},
+    {"gap": "No claims about validated status; all rows seed", "severity": "medium", "action": "Keep status seed; advance only via VALIDATION_STRATEGY evidence"},
+    {"gap": "DSP and AI rows (dsp.*, workflow.ai) are explicit extensions, not JMP parity items", "severity": "medium", "action": "Keep as extensions with documented provenance; do not count as parity"},
+    {"gap": "Specialty (P3) rows lack vendor reference URLs", "severity": "low", "action": "Audit against official docs before any parity claim"}
+  ],
+  "blocked_online_verification": [
+    "Official JMP capabilities documentation (https://www.jmp.com/en/software/capabilities, https://www.jmp.com/en/support/jmp-documentation) — not reachable in sandbox; all per-method parity claims deferred",
+    "Per-method JMP option/default reconciliation against current online docs — requires network access",
+    "Candidate library version pinning (statrs, faer, Anofox, R survival, Lifelines, PyDOE, PyOptEx, AlgDesign, RustFFT, etc.) — versions/revisions cannot be confirmed offline",
+    "NIST handbook/reference example reconciliation for quality/reliability entries — requires access to NIST docs"
+  ],
+  "claim_labels": {
+    "documented": "Registry structure, priority distribution, workflow docs, FEATURE_PARITY lifecycle rules — directly from repository docs/CSV",
+    "source_inspected": "CSV/dependency-graph checks executed against the repo file",
+    "prototype_tested": "none — no prototype or numeric comparison was run in this mission",
+    "independently_verified": "none — no independent numerical or doc verification was possible offline"
+  }
+}
