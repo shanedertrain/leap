@@ -1,0 +1,110 @@
+{
+  "contract_id": "provisional-adapter-contract-r05",
+  "schema_version": "0.1.0-provisional",
+  "status": "provisional",
+  "scope": "R05 provisional adapter contract for R04-R06; not frozen for production",
+  "shared_synthetic_dataset_schema": {
+    "name": "r05-synthetic-v1",
+    "generator": {
+      "script": "research/results/R05/synthetic_generator.py",
+      "generator_version": "1",
+      "seed": 20261123,
+      "deterministic": true,
+      "notes": "Deterministic synthetic data only; no private/user datasets. R04/R06 must use this schema; checksums recorded by the generator."
+    },
+    "columns": [
+      {"name": "id", "physical_type": "uint64", "logic": "stable_row_id", "required": true},
+      {"name": "x_f64", "physical_type": "float64", "logic": "continuous", "unit": "units"},
+      {"name": "y_f64", "physical_type": "float64", "logic": "continuous", "unit": "units"},
+      {"name": "group", "physical_type": "string", "logic": "nominal", "categories": ["A", "B", "C"]},
+      {"name": "ts_ns", "physical_type": "int64_nanoseconds", "logic": "timestamp", "timezone": "UTC"},
+      {"name": "flag", "physical_type": "boolean", "logic": "indicator"}
+    ],
+    "row_count_presets": {"small": 1000, "medium": 100000, "large": 1000000},
+    "nulls_policy": "explicit null representation; NaN/infinity distinct from null and sentinel-coded missing",
+    "checksum_algorithm": "sha256"
+  },
+  "logical_row_ids": {
+    "type": "uint64",
+    "allocation": "monotonic",
+    "reuse": "never reused after deletion",
+    "overflow_rule": "fail explicitly at 2^64-1; do not wrap",
+    "identity_scope": "stable within a dataset across compaction, sort, filter, joins; never change for a live row"
+  },
+  "immutable_snapshots": {
+    "definition": "An immutable snapshot pins a DatasetVersion: sorted set of (RowId, ColumnId, value) at commit time.",
+    "fields": ["dataset_id", "version_id", "parent_versions", "row_count", "column_schema_hash", "checksum", "created_at_utc", "metadata"],
+    "rules": [
+      "Snapshots are never mutated in place; edits create a new patch/batch relative to a base snapshot.",
+      "A fit or query must pin the snapshot version it read; it must not observe compaction/sort of a newer version.",
+      "Old snapshots remain pinned while referenced by analyses, plots or recovery records."
+    ]
+  },
+  "edit_patches": {
+    "definition": "A patch is a typed, reversible delta against a base snapshot.",
+    "operations": ["cell_set", "cell_delete", "row_insert", "row_delete", "metadata_edit"],
+    "operation_status": {
+      "cell_set": "prototype_tested",
+      "cell_delete": "prototype_tested",
+      "row_insert": "prototype_tested",
+      "row_delete": "prototype_tested",
+      "metadata_edit": "prototype_tested"
+    },
+    "cell_set": {"key": ["row_id", "column_id"], "base_snapshot_id": "string", "value": "any"},
+    "cell_delete": {"key": ["row_id", "column_id"], "base_snapshot_id": "string", "effect": "sets the cell to explicit missing; the prior value is recoverable from the base snapshot or undo"},
+    "metadata_edit": {"key": "string", "value": "any", "base_snapshot_id": "string", "effect": "versioned dataset-level metadata edit; every snapshot carries the metadata map"},
+    "insert_id_rule": "row_insert allocates a fresh monotonic uint64 row id never reused",
+    "delete_rule": "row_delete marks the row deleted in the new version; the id is never reused",
+    "validation": [
+      "validate all patch operations against base snapshot before commit",
+      "reject patches whose base snapshot version is stale relative to a concurrent commit, or resolve explicitly",
+      "no silent overwrite of concurrently edited data"
+    ]
+  },
+  "undo_redo": {
+    "command_model": "Undo/redo stores reversible commands (or references to immutable versions).",
+    "rules": [
+      "A new edit after undo invalidates the redo branch",
+      "history is bounded; garbage collection only of versions unreachable from pinned snapshots, analyses or recovery records",
+      "undo/redo replays patches against the snapshot chain, never against mutable state alone"
+    ]
+  },
+  "crash_safe_save_reopen": {
+    "layout": {
+      "project.json": "format/version and discovery metadata",
+      "metadata.sqlite": "authoritative committed manifest, transactional history",
+      "objects/": "immutable content-addressed objects for data/results/plots/models",
+      "tmp/": "staging; never authoritative"
+    },
+    "write_protocol": [
+      "write temp objects on the same filesystem",
+      "flush and close",
+      "fsync object bytes where the platform supports it",
+      "atomically rename into place",
+      "commit the manifest transaction only after all referenced objects are durable"
+    ],
+    "recovery_rules": [
+      "On open, validate referenced objects; ignore/clean orphan staged files",
+      "never delete an object reachable from a committed or pinned snapshot",
+      "crash at any point recovers either the valid old or new version, never a torn state"
+    ]
+  },
+  "query_adapter_boundary": {
+    "rule": "Query adapter owns the bridge to Arrow/DataFusion/Polars; canonical model stays engine-independent.",
+    "rules": [
+      "Dataset reads carry projection, predicate, version, ordering and resource/cancellation context",
+      "Expose an iterator/stream, not an unconditional materialized vector",
+      "Verify Arrow version compatibility and ownership before claiming zero-copy; record copies and peak RSS"
+    ]
+  },
+  "open_questions": [
+    "Exact Arrow chunk layout and zero-copy claims pending offline verification (blocked without network/crates).",
+    "DataFusion vs Polars decision requires measured workloads; not decided by this contract.",
+    "Crash-consistency fsync/rename semantics per platform require ADR evidence."
+  ],
+  "claims_status": {
+    "schema_and_semantics": "documented (DATA_MODEL.md)",
+    "prototype_semantics": "prototype_tested for cell_set, cell_delete, row_insert, row_delete, metadata_edit, snapshot immutability, undo/redo invalidation, stable row ids and crash-safe save/reopen (pure-stdlib prototype; Arrow-native path not executed)",
+    "arrow_native_performance": "blocked/deferred (no network/crates in sandbox)"
+  }
+}
