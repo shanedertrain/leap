@@ -1,1 +1,4 @@
-//! Leap statistical application crate: leap-plot (GPL-3.0-or-later).
+//! Leap plotting & SVG export crate (GPL-3.0-or-later).
+pub mod brush;
+pub mod charts;
+pub mod svg;
