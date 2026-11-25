@@ -1,0 +1,74 @@
+{
+  "environment": {
+    "arch": "x86_64",
+    "os": "linux",
+    "profile": "debug (cargo run default profile)",
+    "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18)"
+  },
+  "generated_by": "src/bin/bench.rs",
+  "median_of": 5,
+  "notes": "Median of 5 runs on this machine/sandbox; not a production perf claim. 10k rows synthetic r05-synthetic-v1 (seed 20261123).",
+  "raw_runs_ms": {
+    "compaction": [
+      131.037493,
+      134.26948099999998,
+      133.317854,
+      134.31990299999998,
+      136.52023
+    ],
+    "edit_apply_overlay": [
+      26.038893,
+      26.105585,
+      26.723622,
+      26.404726999999998,
+      27.395747
+    ],
+    "parquet_write_read": [
+      59.849257,
+      59.822999,
+      72.10509599999999,
+      71.072387,
+      72.34533499999999
+    ],
+    "save_reopen": [
+      122.725097,
+      123.333958,
+      118.56353299999999,
+      119.990343,
+      119.53964
+    ],
+    "snapshot_build": [
+      104.33034099999999,
+      85.338162,
+      84.23858100000001,
+      85.338499,
+      85.64936800000001
+    ],
+    "sort_stable_y_f64": [
+      13.136158,
+      13.198496,
+      13.616247,
+      13.447255,
+      12.822421
+    ],
+    "undo_redo": [
+      26.758433,
+      25.940033,
+      43.760872,
+      44.591462,
+      42.646028
+    ]
+  },
+  "row_count": 10000,
+  "runs": 5,
+  "timings_ms_median": {
+    "compaction": 134.26948099999998,
+    "edit_apply_overlay": 26.404726999999998,
+    "parquet_write_read": 71.072387,
+    "save_reopen": 119.990343,
+    "snapshot_build": 85.338499,
+    "sort_stable_y_f64": 13.198496,
+    "undo_redo": 42.646028
+  },
+  "tool": "r05-data-model prototype"
+}

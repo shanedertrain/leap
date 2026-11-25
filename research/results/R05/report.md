@@ -70,3 +70,20 @@ Proceed with the provisional contract as the R04–R06 shared synthetic-schema a
 - Boundary: R04/R06 consume the synthetic schema and provisional contract; no production code in this task.
 
 Blocked/deferred (exact next steps): install/fetch pyarrow + arrow-rs/DataFusion/Polars sources (needs network; not available). No version numbers or benchmark numbers are invented here; any reader needing exact versions must fetch crates.io/docs directly before G2.
+
+## Rust prototype (2026-08-18 worktree, sandbox offline)
+
+Status labeling: the Rust path below is **prototype_tested** for semantics (11 tests passing) and measured timings (median of 5 runs, `rust_benchmarks.json`); performance claims are prototype-level, not production-grade.
+
+Scope of the Rust prototype (`prototypes/r05-data-model/`, crate `r05-data-model`, workspace member):
+- Immutable Arrow `RecordBatch` snapshots pinned to a `DatasetVersion` (dataset_id, version_id, parent_versions, metadata map, row_count, checksum), stable monotonic uint64 row ids, never reused.
+- Sparse edit overlays (cell_set/cell_delete for non-id columns, row_exclude flags) against a base snapshot; stale-base rejection; undo/redo with redo-branch invalidation and bounded history (`MAX_HISTORY = 100`); compaction materializes the effective batch into a new immutable snapshot (exclusions dropped, cell edits applied, row ids preserved and unique).
+- Content-addressed Parquet objects: parquet bytes staged in `tmp/`, fsync'd, sha256-hashed, atomically renamed into `objects/<hash>.parquet`; manifest in transactional SQLite (`metadata.sqlite`), `current_version` set only after all referenced objects are durable; crash-safe commit with atomic rename; orphan staged-file/object cleanup on reopen; checksum verification on load.
+
+Simulated crash recovery (`CrashPoint::AfterObjectsBeforeCommit`, `CrashPoint::InsideTransaction`): objects durable but the manifest transaction never commits; reopening yields the old committed snapshot (never a torn state), and the orphaned v2 object is cleaned on open. Both crash points are covered by failing-then-recovering tests.
+
+Commands (offline):
+- `cargo test -p r05-data-model --offline --locked` — 11 tests, all pass (snapshot immutability, sort stability of row IDs, undo/redo + redo invalidation, stale-base rejection, cell delete + undo restore, row-id uniqueness/monotonicity after exclusion+compaction, 10k-row snapshot/edit/undo/redo/compaction flow, parquet save/reopen round-trip, save/reopen twice, both crash recoveries).
+- `cargo run -p r05-data-model --offline --locked --bin bench` — writes `research/results/R05/rust_benchmarks.json` (median of 5 runs; timings on this machine, debug profile): snapshot_build ~85 ms, edit_apply_overlay ~26 ms, undo_redo ~27-43 ms, compaction ~131 ms, sort_stable_y_f64 ~13 ms, parquet_write_read ~61-71 ms, save_reopen ~119 ms at 10k rows.
+
+Dependencies: arrow 55, parquet 55, rusqlite 0.35 (bundled), serde/serde_json, sha2, tempfile — all workspace-declared; nothing else added.
