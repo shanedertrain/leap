@@ -53,5 +53,5 @@ fi
 
 # Check Rust workspace if Cargo.toml exists
 if [[ -f Cargo.toml ]]; then
-  cargo test --offline
+  cargo test --workspace --offline --locked
 fi

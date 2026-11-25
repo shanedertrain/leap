@@ -1,0 +1,9 @@
+[package]
+name = "r06-plot-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+plotters.workspace = true
+serde.workspace = true
+serde_json.workspace = true

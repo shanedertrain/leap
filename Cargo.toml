@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+  "prototypes/bench-fixtures",
+  "prototypes/r02-numerics",
+  "prototypes/r04-desktop-ui",
+  "prototypes/r05-data-model",
+  "prototypes/r06-plot-engine",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+arrow = { version = "55", default-features = false, features = ["prettyprint", "ipc", "csv"] }
+parquet = { version = "55", default-features = false, features = ["arrow", "snap", "zstd"] }
+rusqlite = { version = "0.35", features = ["bundled"] }
+faer = "0.21"
+statrs = "0.18"
+egui = "0.31"
+egui_plot = "0.31"
+plotters = { version = "0.3", default-features = false, features = ["svg_backend", "line_series", "point_series"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+csv = "1"
+rand = "0.9"
+sha2 = "0.10"
+tempfile = "3"

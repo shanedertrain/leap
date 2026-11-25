@@ -1,0 +1,13 @@
+[package]
+name = "bench-fixtures"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+arrow.workspace = true
+parquet.workspace = true
+csv.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

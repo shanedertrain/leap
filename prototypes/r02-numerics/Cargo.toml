@@ -1,0 +1,10 @@
+[package]
+name = "r02-numerics"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+faer.workspace = true
+statrs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
