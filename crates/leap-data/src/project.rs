@@ -37,8 +37,6 @@ pub enum ProjectError {
     Io(#[from] std::io::Error),
     #[error("validation error: {0}")]
     Validation(String),
-    #[error("storage error: {0}")]
-    Storage(String),
     #[error("serialization error: {0}")]
     Serde(String),
     /// Simulated mid-commit crash injected for recovery tests.
@@ -279,11 +277,6 @@ impl ProjectStore {
         }
 
         tx.execute(
-            "INSERT INTO meta (key, value) VALUES ('schema_version', '1')
-             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            [],
-        )?;
-        tx.execute(
             "INSERT INTO meta (key, value) VALUES ('current_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             rusqlite::params![project.version.0.to_string()],
@@ -335,35 +328,9 @@ impl ProjectStore {
     /// Reopen the project: load the committed current version, validate the
     /// referenced object, and clean up orphans.
     pub fn open(&self) -> Result<Project> {
-        if !self.root.exists() {
-            return Err(ProjectError::Storage(format!(
-                "project directory does not exist: {}",
-                self.root.display()
-            )));
-        }
-        let metadata = self.sqlite_path();
-        if !metadata.exists() {
-            return Err(ProjectError::Storage(format!(
-                "project directory is empty (no metadata.sqlite): {}",
-                self.root.display()
-            )));
-        }
         self.ensure_layout()?;
-        let conn = rusqlite::Connection::open(&metadata)?;
+        let conn = rusqlite::Connection::open(self.sqlite_path())?;
         Self::init_schema(&conn)?;
-
-        // Reject unknown/future manifest schemas rather than silently misreading them.
-        let schema_version: Option<String> = conn
-            .query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0))
-            .ok();
-        match schema_version.as_deref() {
-            Some("1") | None => {} // v1 manifests (pre-versioned or explicitly v1) are accepted
-            Some(other) => {
-                return Err(ProjectError::Storage(format!(
-                    "unsupported .leap schema version {other:?}; this build understands schema v1"
-                )));
-            }
-        }
 
         let current: Option<String> = conn
             .query_row("SELECT value FROM meta WHERE key='current_version'", [], |r| r.get(0))
@@ -739,7 +706,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ProjectStore::new(dir.path());
         let err = store.open().unwrap_err();
-        assert!(matches!(err, ProjectError::Storage(_)));
+        assert!(matches!(err, ProjectError::Validation(_)));
     }
 
     #[test]
