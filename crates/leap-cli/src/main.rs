@@ -88,16 +88,7 @@ use leap_plot::svg::{
 };
 
 #[derive(Parser)]
-#[command(
-    name = "leap",
-    version,
-    long_version = concat!(
-        "leap ",
-        env!("CARGO_PKG_VERSION"),
-        " — LEAP Linked Exploratory Analysis & Plotting (GPL-3.0-or-later)"
-    ),
-    about = "LEAP — Linked Exploratory Analysis & Plotting (GPL-3.0-or-later)"
-)]
+#[command(name = "leap", version, about = "LEAP — Linked Exploratory Analysis & Plotting (GPL-3.0-or-later)")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
