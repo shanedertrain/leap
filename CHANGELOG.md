@@ -28,6 +28,6 @@ First stable release of LEAP — Linked Exploratory Analysis & Plotting, an offl
 - R01–R12 evidence reports: feature audit, upstream/license audit, validation framework, benchmark protocol, numerical prototypes (NIST StRD ingested and verified 11/11).
 
 ### G0 — Charter
-- Project charter: free, open-source, Rust-first, offline, standalone native statistical application; GPL-3.0-or-later (pending final legal sign-off); owner and repository identified.
+- Project charter: free, open-source, Rust-first, offline, standalone native statistical application; GPL-3.0-or-later; owner and repository identified.
 
 ## [Unreleased]

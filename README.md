@@ -34,7 +34,6 @@ cargo build --release --offline --locked
 ## Documentation
 
 - [LICENSE](LICENSE) — GPL-3.0-or-later full text
-- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — third-party attribution and license texts
 - [CHANGELOG.md](CHANGELOG.md) — 1.0.0 milestone history (G0–G6)
 - [docs/](docs/) — build and release documentation (see `docs/REPRODUCIBLE_BUILD.md` for the exact offline reproducible build recipe)
 - [MASTER_PLAN.md](MASTER_PLAN.md) — gates, sequencing, definition of done
