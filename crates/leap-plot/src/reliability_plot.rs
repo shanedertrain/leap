@@ -209,8 +209,10 @@ fn ln_gamma(x: f64) -> f64 {
         1.5056327351493116e-7,
     ];
     if x < 0.5 {
-        // Reflection formula.
-        return (std::f64::consts::PI / x.sin()).ln() - ln_gamma(1.0 - x);
+        // Reflection formula: ln Γ(x) = ln(π / sin(πx)) - ln Γ(1 - x).
+        return std::f64::consts::PI.ln()
+            - (std::f64::consts::PI * x).sin().ln()
+            - ln_gamma(1.0 - x);
     }
     let x = x - 1.0;
     let mut acc = LANCZOS[0];
@@ -352,11 +354,14 @@ pub fn kaplan_meier(obs: &[ReliabilityObs]) -> Vec<KMPoint> {
             if ln_s >= 0.0 {
                 (s, s)
             } else {
-                let se_ln_log = se_sq_sum.sqrt() / ln_s.abs();
+                // Standard log-log CI: ln(-ln S) is approximated normal with
+                // se = sqrt(sum d_i / (n_i (n_i - d_i))).
+                let se = se_sq_sum.sqrt();
                 let l = (-ln_s).ln(); // ln(-ln S)
                 let z = 1.959_964_f64;
-                let l_lo = l - z * se_ln_log;
-                let l_hi = l + z * se_ln_log;
+                let l_lo = l - z * se;
+                let l_hi = l + z * se;
+                // Larger ln(-ln S) <=> smaller S.
                 let upper_s = (-(l_lo).exp()).exp();
                 let lower_s = (-(l_hi).exp()).exp();
                 (lower_s.max(0.0), upper_s.min(1.0))
@@ -553,12 +558,58 @@ fn median_rank_positions(n: usize) -> Vec<f64> {
         .collect()
 }
 
+fn ln_1m_f(f: f64) -> f64 {
+    (1.0 - f).ln()
+}
+
 fn transform_weibull(f: f64) -> f64 {
     (-ln_1m_f(f)).ln()
 }
 
-fn ln_1m_f(f: f64) -> f64 {
-    (1.0 - f).ln()
+/// Standard normal CDF via Abramowitz & Stegun 7.1.26 (error <= 1.5e-7).
+fn norm_cdf(x: f64) -> f64 {
+    fn erf(z: f64) -> f64 {
+        let sign = if z < 0.0 { -1.0 } else { 1.0 };
+        let z = z.abs();
+        let t = 1.0 / (1.0 + 0.3275911 * z);
+        let poly = 0.254829592 * t
+            - 0.284496736 * t.powi(2)
+            + 1.421413741 * t.powi(3)
+            - 1.453152027 * t.powi(4)
+            + 1.061405429 * t.powi(5);
+        sign * (1.0 - poly * (-z * z).exp())
+    }
+    0.5 * (1.0 + erf(x / std::f64::consts::SQRT_2))
+}
+
+fn norm_pdf(x: f64) -> f64 {
+    (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
+}
+
+/// Inverse standard normal CDF Φ^{-1}(p) by Newton-Raphson on the A&S
+/// approximation. Accuracy ~1e-6, plenty for plotting positions.
+fn inv_norm_cdf(p: f64) -> f64 {
+    if p <= 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if p >= 1.0 {
+        return f64::INFINITY;
+    }
+    let (p, neg) = if p < 0.5 { (1.0 - p, true) } else { (p, false) };
+    let mut x = 2.5 * (p - 0.5);
+    for _ in 0..60 {
+        let f = norm_cdf(x) - p;
+        let fp = norm_pdf(x);
+        if fp == 0.0 {
+            break;
+        }
+        let dx = f / fp;
+        x -= dx;
+        if dx.abs() < 1e-12 {
+            break;
+        }
+    }
+    if neg { -x } else { x }
 }
 
 /// Fit y = a + b*x by least squares; returns (a, b, se_a, se_b, n, sxx, xbar).
@@ -611,7 +662,11 @@ pub fn render_weibull_prob_svg(
     let mut ys = Vec::with_capacity(n);
     for (i, o) in sorted.iter().enumerate() {
         let f = positions[i];
-        xs.push(transform_weibull(f));
+        // Weibull paper: x = ln(-ln(1-F)); Lognormal paper: x = Φ^{-1}(F).
+        xs.push(match kind {
+            WeibullProbKind::Weibull => transform_weibull(f),
+            WeibullProbKind::Lognormal => inv_norm_cdf(f),
+        });
         ys.push(o.time.ln());
     }
 
@@ -640,12 +695,12 @@ pub fn render_weibull_prob_svg(
         .max(yb_hi_x)
         + 0.1 * (y_max_points - y_min_points).max(0.1);
 
-    let kind_name = match kind {
-        WeibullProbKind::Weibull => "Weibull",
-        WeibullProbKind::Lognormal => "Lognormal",
+    let (kind_name, x_var) = match kind {
+        WeibullProbKind::Weibull => ("Weibull", "ln(-ln(1-F))"),
+        WeibullProbKind::Lognormal => ("Lognormal", "Φ^{-1}(F)"),
     };
     let title = options.title.as_deref().unwrap_or("Probability Paper Plot").to_string();
-    let x_label = options.x_label.as_deref().unwrap_or("ln(-ln(1-F))").to_string();
+    let x_label = options.x_label.as_deref().unwrap_or(x_var).to_string();
     let y_label = options.y_label.as_deref().unwrap_or("ln(life)").to_string();
 
     let mut buffer = String::new();
@@ -723,7 +778,7 @@ pub fn render_weibull_prob_svg(
         }
 
         // Annotation with kind + fit info.
-        let ann = format!("{kind_name} fit: ln(t) = {a:.3} + {b:.3}*ln(-ln(1-F))");
+        let ann = format!("{kind_name} fit: ln(t) = {a:.3} + {b:.3}*{x_var}");
         let ann_style = (FONT, 11, FontStyle::Bold, &plotters::style::BLACK).into_text_style(&root);
         chart
             .plotting_area()
@@ -1033,7 +1088,7 @@ mod tests {
         for p in &pts {
             assert!(p.s <= 1.0 && p.s >= 0.0);
             assert!(p.lower <= p.s && p.upper >= p.s);
-            assert!(p.s <= s_prev || s_prev - p.s >= 0.0);
+            assert!(p.s <= s_prev + 1e-12, "S must be non-increasing: {s_prev} -> {}", p.s);
             s_prev = p.s;
         }
         let s_final = pts.last().unwrap().s;
@@ -1083,6 +1138,8 @@ mod tests {
         assert!(svg.contains("Fitted line"));
         let svg2 = render_weibull_prob_svg(&obs, WeibullProbKind::Lognormal, &ReliabilityPlotOptions::default()).unwrap();
         assert!(svg2.contains("Lognormal fit"));
+        assert!(svg2.contains("Φ^{-1}(F)"));
+        assert!(!svg2.contains("ln(-ln(1-F)) *1"));
     }
 
     #[test]
@@ -1140,6 +1197,13 @@ mod tests {
             &ReliabilityPlotOptions::default()
         )
         .is_err());
+    }
+
+    #[test]
+    fn inv_norm_cdf_sane() {
+        assert!((inv_norm_cdf(0.975) - 1.959964).abs() < 0.005, "{}", inv_norm_cdf(0.975));
+        assert!((inv_norm_cdf(0.001) - (-3.090232)).abs() < 0.005, "{}", inv_norm_cdf(0.001));
+        assert!((inv_norm_cdf(0.5) - 0.0).abs() < 1e-6);
     }
 
     #[test]
