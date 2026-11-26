@@ -788,6 +788,11 @@ pub struct ReliabilityState {
     pub alt_ref: String,
     /// ALT slope text input.
     pub alt_slope_text: String,
+    /// Name of the active time column last loaded via
+    /// [`ReliabilityState::load_table_columns`]. `None` means demo preset.
+    pub active_source: Option<String>,
+    /// Name of the optional active event-indicator column. `None` means none.
+    pub active_event_col: Option<String>,
 }
 
 impl Default for ReliabilityState {
@@ -803,8 +808,149 @@ impl Default for ReliabilityState {
             alt_current: "1.5".to_string(),
             alt_ref: "120".to_string(),
             alt_slope_text: "2.5".to_string(),
+            active_source: None,
+            active_event_col: None,
         }
     }
+}
+
+// ── active-table binding ─────────────────────────────────────────────────
+
+impl ReliabilityState {
+    /// Load an active table time column (plus an optional 0/1 event indicator)
+    /// into the KM / Life Test survival inputs.
+    ///
+    /// Returns `false` (leaving state unchanged) when `times` is empty, any time
+    /// is non-finite or <= 0, or the event vector length mismatches the times.
+    /// All observations are placed in the single "Table" group; without events
+    /// every observation is treated as an event.
+    pub fn load_table_columns(
+        &mut self,
+        time_col: &str,
+        times: &[f64],
+        events: Option<&[f64]>,
+    ) -> bool {
+        if times.is_empty() {
+            return false;
+        }
+        if times.iter().any(|t| !t.is_finite() || *t <= 0.0) {
+            return false;
+        }
+        if let Some(ev) = events {
+            if ev.len() != times.len() {
+                return false;
+            }
+            if ev.iter().any(|e| !e.is_finite()) {
+                return false;
+            }
+        }
+        let obs: Vec<SurvivalObs> = times
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| {
+                let event = events.map(|ev| ev[i] > 0.5).unwrap_or(true);
+                SurvivalObs {
+                    time: t,
+                    event,
+                    group: "Table".to_string(),
+                }
+            })
+            .collect();
+        self.survival = obs;
+        self.active_source = Some(time_col.to_string());
+        true
+    }
+}
+
+/// Compact "Data Source" bar above [`show`]. The bar picks between the demo
+/// preset and an active Data Table column for Time (with an optional event
+/// indicator column); choosing "Demo Preset" resets the panel to demo defaults.
+pub fn show_with_table(
+    ui: &mut Ui,
+    panel: &mut ReliabilityState,
+    numeric_cols: &[(String, Vec<f64>)],
+) {
+    let demo_label = "Demo Preset".to_string();
+    let mut picked_time: Option<usize> = None;
+    let mut picked_event: Option<usize> = None;
+    let current_time = panel.active_source.clone().unwrap_or_else(|| demo_label.clone());
+    let current_event = panel
+        .active_event_col
+        .clone()
+        .unwrap_or_else(|| "(none)".to_string());
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Data Source:").strong().small());
+        ui.label("Time:");
+        let current_time_label = current_time.clone();
+        egui::ComboBox::from_id_salt("rel_source_time")
+            .selected_text(current_time_label.clone())
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(current_time_label == demo_label, &demo_label)
+                    .clicked()
+                {
+                    picked_time = Some(0);
+                }
+                for (i, (name, _)) in numeric_cols.iter().enumerate() {
+                    if ui.selectable_label(current_time_label == *name, name).clicked() {
+                        picked_time = Some(i + 1);
+                    }
+                }
+            });
+        ui.label("Events:");
+        let current_event_label = current_event.clone();
+        egui::ComboBox::from_id_salt("rel_source_event")
+            .selected_text(current_event_label.clone())
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(current_event_label == "(none)", "(none)").clicked() {
+                    picked_event = Some(0);
+                }
+                for (i, (name, _)) in numeric_cols.iter().enumerate() {
+                    if ui.selectable_label(current_event_label == *name, name).clicked() {
+                        picked_event = Some(i + 1);
+                    }
+                }
+            });
+    });
+
+    let reload_with_current = |panel: &mut ReliabilityState| {
+        if let Some(time_name) = panel.active_source.clone() {
+            if let Some((_, times)) = numeric_cols.iter().find(|(n, _)| n == &time_name) {
+                let events: Option<&[f64]> = panel
+                    .active_event_col
+                    .as_ref()
+                    .and_then(|ev_name| numeric_cols.iter().find(|(n, _)| n == ev_name))
+                    .map(|(_, v)| v.as_slice());
+                panel.load_table_columns(&time_name, times, events);
+            }
+        }
+    };
+
+    if let Some(i) = picked_time {
+        if i == 0 {
+            *panel = ReliabilityState::default();
+        } else if let Some((name, times)) = numeric_cols.get(i - 1) {
+            let events = panel
+                .active_event_col
+                .as_ref()
+                .and_then(|ev_name| numeric_cols.iter().find(|(n, _)| n == ev_name))
+                .map(|(_, v)| v.as_slice());
+            panel.load_table_columns(name, times, events);
+            if panel.active_source.is_none() {
+                // load_table_columns rejected; leave active_source untouched.
+            }
+        }
+    }
+    if let Some(i) = picked_event {
+        let new_event_name = if i == 0 {
+            None
+        } else {
+            numeric_cols.get(i - 1).map(|(n, _)| n.clone())
+        };
+        panel.active_event_col = new_event_name;
+        reload_with_current(panel);
+    }
+    show(ui, panel);
 }
 
 // ── rendering ────────────────────────────────────────────────────────────
@@ -1250,5 +1396,45 @@ mod tests {
             frame(&ctx, &mut state, 0.0);
         }
     }
-}
+    #[test]
+    fn load_table_columns_loads_survival_inputs() {
+        let mut state = ReliabilityState::default();
+        let times = vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
+        let events = vec![1.0, 1.0, 0.0, 1.0, 1.0, 0.0];
+        assert!(state.load_table_columns("time_col", &times, Some(&events)));
+        assert_eq!(state.survival.len(), 6);
+        assert!(state.survival[0].event);
+        assert!(!state.survival[2].event);
+        assert!(state.survival.iter().all(|o| o.group == "Table"));
+        assert_eq!(state.active_source.as_deref(), Some("time_col"));
+        // No events: all treated as events.
+        assert!(state.load_table_columns("time_col", &times, None));
+        assert!(state.survival.iter().all(|o| o.event));
+        // Invalid loads are rejected and leave state unchanged.
+        let before = state.survival.clone();
+        assert!(!state.load_table_columns("bad", &[0.0, 1.0], None));
+        assert!(!state.load_table_columns("bad", &times, Some(&events[..3])));
+        assert_eq!(state.survival.len(), before.len());
+        assert!(state.survival[0].time != 0.0);
+    }
 
+    #[test]
+    fn show_with_table_renders_source_bar_and_panel() {
+        let ctx = egui::Context::default();
+        let mut state = ReliabilityState::default();
+        let cols = vec![
+            ("times".to_string(), vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0]),
+            ("events".to_string(), vec![1.0, 0.0, 1.0, 1.0, 0.0, 1.0]),
+        ];
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1024.0, 900.0))),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show_with_table(ui, &mut state, &cols));
+        });
+        assert_eq!(state.active_source, None);
+        assert!(!state.survival.is_empty());
+    }
+}

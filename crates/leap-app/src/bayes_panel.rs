@@ -215,8 +215,11 @@ pub struct BayesPanel {
     // LMM
     pub reml: bool,
     pub n_groups: usize,
-    /// Memoized MCMC fit keyed on (chains, draws, seed).
-    mcmc_cache: Option<(usize, usize, u64, McmcFitResult)>,
+    /// Active table binding for the MCMC OLS fit: (y_name, x_name, y, x).
+    /// `None` means the deterministic demo data is used.
+    pub table_xy: Option<(String, String, Vec<f64>, Vec<f64>)>,
+    /// Memoized MCMC fit keyed on (chains, draws, seed, data hash).
+    mcmc_cache: Option<(usize, usize, u64, u64, McmcFitResult)>,
     /// Memoized LMM summary keyed on (reml, n_groups).
     lmm_cache: Option<(bool, usize, LmmSummary)>,
 }
@@ -250,6 +253,7 @@ impl BayesPanel {
             mcmc_seed: 7,
             reml: true,
             n_groups: 8,
+            table_xy: None,
             mcmc_cache: None,
             lmm_cache: None,
         }
@@ -296,16 +300,33 @@ impl BayesPanel {
         }
     }
 
-    /// Multi-chain HMC posterior fit (via `leap-stats`) on deterministic
-    /// demo regression data.
+    /// Multi-chain HMC posterior fit (via `leap-stats`) on the bound table
+    /// data when present, otherwise on the deterministic demo regression data.
     pub fn mcmc_fit(&mut self) -> Option<McmcFitResult> {
-        let key = (self.mcmc_chains, self.mcmc_draws, self.mcmc_seed);
-        if let Some((c, d, s, fit)) = &self.mcmc_cache {
-            if (*c, *d, *s) == key {
+        let data_hash = self
+            .table_xy
+            .as_ref()
+            .map(|(_, _, y, x)| {
+                let mut h = 0x243F_6A88_85A3_08D3u64;
+                for v in y.iter().chain(x.iter()) {
+                    h = h.wrapping_mul(0x100_0000_01b3).wrapping_add(v.to_bits());
+                }
+                h
+            })
+            .unwrap_or(0);
+        let key = (self.mcmc_chains, self.mcmc_draws, self.mcmc_seed, data_hash);
+        if let Some((c, d, s, h, fit)) = &self.mcmc_cache {
+            if (*c, *d, *s, *h) == key {
                 return Some(fit.clone());
             }
         }
-        let (x, y) = demo_mcmc_data(self.mcmc_seed);
+        let (x, y) = match &self.table_xy {
+            Some((_, _, ys, xs)) => {
+                let x: Vec<Vec<f64>> = xs.iter().map(|&v| vec![1.0, v]).collect();
+                (x, ys.clone())
+            }
+            None => demo_mcmc_data(self.mcmc_seed),
+        };
         let data = leap_stats::bayes_mcmc::RegressionData::new(x, y).ok()?;
         let config = HmcConfig {
             chains: self.mcmc_chains.max(2),
@@ -315,8 +336,59 @@ impl BayesPanel {
             ..Default::default()
         };
         let fit = fit_ols(&data, &config).ok()?;
-        self.mcmc_cache = Some((key.0, key.1, key.2, fit.clone()));
+        self.mcmc_cache = Some((key.0, key.1, key.2, key.3, fit.clone()));
         Some(fit)
+    }
+
+    /// Load active table columns into the MCMC OLS / Normal comparison inputs.
+    ///
+    /// `y` (response) and `x` (covariate) must be the same length, >= 8, and
+    /// contain only finite values; otherwise `false` is returned and the panel
+    /// is left unchanged. The fitted covariate becomes the single x
+    /// covariate of the regression; the Normal comparison arms are derived by
+    /// splitting on the median of `x` (lower/upper half), setting `mean_a`,
+    /// `n_norm_a`, `mean_b`, `n_norm_b` and a pooled `sigma_noise`.
+    pub fn load_table_xy(&mut self, y_name: &str, y: &[f64], x_name: &str, x: &[f64]) -> bool {
+        if y.len() != x.len() || y.len() < 8 {
+            return false;
+        }
+        let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(y.len());
+        for (&yi, &xi) in y.iter().zip(x.iter()) {
+            if !yi.is_finite() || !xi.is_finite() {
+                return false;
+            }
+            pairs.push((yi, xi));
+        }
+        let mut xs: Vec<f64> = pairs.iter().map(|p| p.1).collect();
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med_x = xs[xs.len() / 2];
+        let (mut lo_y, mut hi_y): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
+        for (yi, xi) in &pairs {
+            if *xi < med_x {
+                lo_y.push(*yi);
+            } else {
+                hi_y.push(*yi);
+            }
+        }
+        if lo_y.is_empty() || hi_y.is_empty() {
+            let mid = pairs.len() / 2;
+            lo_y = pairs[..mid].iter().map(|p| p.0).collect();
+            hi_y = pairs[mid..].iter().map(|p| p.0).collect();
+        }
+        let mean = |v: &Vec<f64>| v.iter().sum::<f64>() / v.len() as f64;
+        let pooled_var = {
+            let all_mean = mean(&pairs.iter().map(|p| p.0).collect::<Vec<f64>>());
+            pairs.iter().map(|p| (p.0 - all_mean) * (p.0 - all_mean)).sum::<f64>() / pairs.len().max(1) as f64
+        };
+        self.n_norm_a = lo_y.len() as u32;
+        self.mean_a = mean(&lo_y);
+        self.n_norm_b = hi_y.len() as u32;
+        self.mean_b = mean(&hi_y);
+        self.sigma_noise = pooled_var.sqrt().max(1e-3);
+        let ys: Vec<f64> = pairs.iter().map(|p| p.0).collect();
+        let xs: Vec<f64> = pairs.iter().map(|p| p.1).collect();
+        self.table_xy = Some((y_name.to_string(), x_name.to_string(), ys, xs));
+        true
     }
 
     /// LMM fit (via `leap-stats`) on deterministic demo group data.
@@ -388,6 +460,111 @@ fn theme_accent(ui: &Ui) -> Color32 {
 
 fn theme_muted() -> Color32 {
     Color32::from_rgb(0x8a, 0x91, 0x9f)
+}
+
+/// Compact "Data Source" bar above [`show`]. The bar selects between the demo
+/// preset and active Data Table columns; choosing "Demo Preset" resets the
+/// panel to its demo defaults. When the table is active, `Y` and `X` combos
+/// pick the active columns (bound via [`BayesPanel::load_table_xy`]).
+pub fn show_with_table(
+    ui: &mut Ui,
+    panel: &mut BayesPanel,
+    numeric_cols: &[(String, Vec<f64>)],
+) {
+    let demo_label = "Demo Preset".to_string();
+    let demo_active = panel.table_xy.is_none();
+    let current_label = match &panel.table_xy {
+        Some((y_name, x_name, _, _)) => format!("Active Table ({y_name} ~ {x_name})"),
+        None => demo_label.clone(),
+    };
+    let mut picked_demo: Option<bool> = None;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Data Source:").strong().small());
+        let demo_active_clone = demo_active;
+        let demo_label_clone = demo_label.clone();
+        egui::ComboBox::from_id_salt("bayes_source_bar")
+            .selected_text(current_label)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(demo_active_clone, &demo_label_clone).clicked() {
+                    picked_demo = Some(true);
+                }
+                if ui.selectable_label(!demo_active_clone, "Active Table").clicked() {
+                    picked_demo = Some(false);
+                }
+            });
+    });
+
+    let current_y = panel
+        .table_xy
+        .as_ref()
+        .map(|(y, _, _, _)| y.clone())
+        .unwrap_or_else(|| numeric_cols.first().map(|(n, _)| n.clone()).unwrap_or_default());
+    let current_x = panel
+        .table_xy
+        .as_ref()
+        .map(|(_, x, _, _)| x.clone())
+        .unwrap_or_else(|| {
+            numeric_cols
+                .get(1)
+                .map(|(n, _)| n.clone())
+                .or_else(|| numeric_cols.first().map(|(n, _)| n.clone()))
+                .unwrap_or_default()
+        });
+
+    let picked_y = pick_column_combo(ui, "bayes_source_y", "Y:", numeric_cols, &current_y);
+    let picked_x = pick_column_combo(ui, "bayes_source_x", "X:", numeric_cols, &current_x);
+
+    if picked_demo == Some(true) {
+        *panel = BayesPanel::new();
+    } else {
+        let default_y = numeric_cols.first().map(|(n, _)| n.clone()).unwrap_or_default();
+        let default_x = numeric_cols
+            .get(1)
+            .map(|(n, _)| n.clone())
+            .or_else(|| numeric_cols.first().map(|(n, _)| n.clone()))
+            .unwrap_or_else(|| default_y.clone());
+        let should_load = picked_y.is_some()
+            || picked_x.is_some()
+            || (picked_demo == Some(false) && panel.table_xy.is_none());
+        let y_name = picked_y
+            .or_else(|| panel.table_xy.as_ref().map(|(y, _, _, _)| y.clone()))
+            .unwrap_or(default_y);
+        let x_name = picked_x
+            .or_else(|| panel.table_xy.as_ref().map(|(_, x, _, _)| x.clone()))
+            .unwrap_or(default_x);
+        if should_load && !y_name.is_empty() && !x_name.is_empty() {
+            if let Some((_, y_values)) = numeric_cols.iter().find(|(n, _)| n == &y_name) {
+                if let Some((_, x_values)) = numeric_cols.iter().find(|(n, _)| n == &x_name) {
+                    panel.load_table_xy(&y_name, y_values, &x_name, x_values);
+                }
+            }
+        }
+    }
+    show(ui, panel);
+}
+
+fn pick_column_combo(
+    ui: &mut Ui,
+    salt: &str,
+    label: &str,
+    numeric_cols: &[(String, Vec<f64>)],
+    current: &str,
+) -> Option<String> {
+    let mut picked: Option<String> = None;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let current_label = current.to_string();
+        egui::ComboBox::from_id_salt(salt)
+            .selected_text(current_label.clone())
+            .show_ui(ui, |ui| {
+                for (name, _) in numeric_cols {
+                    if ui.selectable_label(current_label == *name, name).clicked() {
+                        picked = Some(name.clone());
+                    }
+                }
+            });
+    });
+    picked
 }
 
 /// Show the Bayesian & Mixed Models panel.
@@ -780,5 +957,63 @@ mod tests {
             !src_lc.contains("design-expert") && !src_lc.contains("design expert"),
             "third-party phrase found"
         );
+    }
+    #[test]
+    fn load_table_xy_binds_mcmc_and_normal_inputs() {
+        let mut panel = BayesPanel::new();
+        let y: Vec<f64> = (0..40).map(|i| 1.0 + 0.002 * i as f64 * (i as f64).sin().abs()).collect();
+        let x: Vec<f64> = (0..40).map(|i| (i as f64) / 40.0 * 2.0 - 1.0).collect();
+        assert!(panel.load_table_xy("y_col", &y, "x_col", &x));
+        let (y_name, x_name, ys, xs) = panel.table_xy.clone().unwrap();
+        assert_eq!(y_name, "y_col");
+        assert_eq!(x_name, "x_col");
+        assert_eq!(ys, y);
+        assert_eq!(xs, x);
+        assert_eq!(panel.n_norm_a as usize + panel.n_norm_b as usize, 40);
+        let mean_a = panel.mean_a;
+        let mean_b = panel.mean_b;
+        assert!(mean_a.is_finite() && mean_b.is_finite());
+        assert!(panel.sigma_noise > 0.0);
+        // Normal comparison summary is computable with the bound inputs.
+        assert!(panel.conjugate_summary().is_some());
+        // Rejecting: length mismatch / wrong length / non-finite.
+        let mut bad = panel.clone();
+        assert!(!bad.load_table_xy("a", &y[..20], "b", &x));
+        assert!(!bad.load_table_xy("a", &y[..5], "b", &x[..5]));
+        let mut nonfinite = y.clone();
+        nonfinite[3] = f64::NAN;
+        assert!(!bad.load_table_xy("a", &nonfinite, "b", &x));
+    }
+
+    #[test]
+    fn mcmc_fit_uses_bound_table_data() {
+        let mut panel = BayesPanel::new();
+        panel.mcmc_chains = 2;
+        panel.mcmc_draws = 100;
+        let y: Vec<f64> = (0..40).map(|i| 1.5 + 0.8 * ((i as f64) / 40.0 - 0.5)).collect();
+        let x: Vec<f64> = (0..40).map(|i| (i as f64) / 40.0 * 2.0 - 1.0).collect();
+        assert!(panel.load_table_xy("y", &y, "x", &x));
+        let fit = panel.mcmc_fit().expect("mcmc fit should work on bound data");
+        assert_eq!(fit.param_names.len(), 3); // intercept + beta + log_sigma
+        assert!(fit.mean.first().map(|m| m.is_finite()).unwrap_or(false));
+    }
+
+    #[test]
+    fn show_with_table_renders_source_bar_and_panel() {
+        let ctx = egui::Context::default();
+        let mut panel = BayesPanel::new();
+        let cols = vec![
+            ("y_col".to_string(), (0..40).map(|i| 1.0 + 0.05 * i as f64).collect::<Vec<f64>>()),
+            ("x_col".to_string(), (0..40).map(|i| (i as f64) / 40.0 * 2.0 - 1.0).collect::<Vec<f64>>()),
+        ];
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), screen())),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show_with_table(ui, &mut panel, &cols));
+        });
+        assert!(panel.table_xy.is_none());
     }
 }

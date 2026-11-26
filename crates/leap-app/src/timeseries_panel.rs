@@ -214,6 +214,71 @@ impl TimeSeriesPanel {
     pub fn set_selector_value(&mut self, value: usize) {
         self.selected_series = value.min(self.series_count().saturating_sub(1));
     }
+
+    /// Load an active table numeric column as the active series. The column is
+    /// stored (replacing any existing entry with the same name) and selected.
+    /// Returns `false` when the series is rejected (too short or contains
+    /// non-finite values); the panel is left unchanged in that case.
+    pub fn load_table_series(&mut self, col_name: &str, values: &[f64]) -> bool {
+        if values.len() < 4 || values.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
+        if let Some(entry) = self.dataset_series.iter_mut().find(|(n, _)| n == col_name) {
+            entry.1 = values.to_vec();
+        } else {
+            self.dataset_series.push((col_name.to_string(), values.to_vec()));
+        }
+        let idx = self.dataset_series.iter().position(|(n, _)| n == col_name);
+        if let Some(i) = idx {
+            self.selected_series = i + 1;
+        }
+        true
+    }
+}
+
+/// Compact "Data Source" bar above [`show`]. The bar selects between the demo
+/// preset and an active Data Table column; choosing "Demo Preset" resets the
+/// panel to its demo defaults.
+pub fn show_with_table(
+    ui: &mut Ui,
+    panel: &mut TimeSeriesPanel,
+    numeric_cols: &[(String, Vec<f64>)],
+) {
+    let demo_label = "Demo Preset".to_string();
+    let mut picked: Option<usize> = None;
+    let current = if panel.selected_series == 0 {
+        demo_label.clone()
+    } else {
+        panel
+            .dataset_series
+            .get(panel.selected_series - 1)
+            .map(|(n, _)| n.clone())
+            .unwrap_or_else(|| demo_label.clone())
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Data Source:").strong().small());
+        let current_label = current.clone();
+        egui::ComboBox::from_id_salt("timeseries_source_bar")
+            .selected_text(current_label.clone())
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(current_label == demo_label, &demo_label).clicked() {
+                    picked = Some(0);
+                }
+                for (i, (name, _)) in numeric_cols.iter().enumerate() {
+                    if ui.selectable_label(current_label == *name, name).clicked() {
+                        picked = Some(i + 1);
+                    }
+                }
+            });
+    });
+    if let Some(i) = picked {
+        if i == 0 {
+            *panel = TimeSeriesPanel::new();
+        } else if let Some((name, values)) = numeric_cols.get(i - 1) {
+            panel.load_table_series(name, values);
+        }
+    }
+    show(ui, panel);
 }
 
 // ---------------------------------------------------------------------------
@@ -968,5 +1033,43 @@ mod tests {
         assert_eq!(state.active_series().len(), 50);
         state.set_selector_value(0);
         assert_eq!(state.active_series().len(), 96); // demo
+    }
+    #[test]
+    fn load_table_series_loads_active_column() {
+        let mut state = TimeSeriesPanel::new();
+        let values: Vec<f64> = (0..40).map(|i| (i as f64 * 0.25).sin()).collect();
+        assert!(state.load_table_series("my_col", &values));
+        assert_eq!(state.series_count(), 2);
+        assert_eq!(state.selected_series, 1);
+        assert_eq!(state.active_series(), values);
+        // Re-loading the same column replaces, not duplicates.
+        let updated: Vec<f64> = (0..40).map(|i| (i as f64 * 0.5 + 1.0).sin()).collect();
+        assert!(state.load_table_series("my_col", &updated));
+        assert_eq!(state.series_count(), 2);
+        assert_eq!(state.selected_series, 1);
+        assert_eq!(state.active_series(), updated);
+        // Invalid loads are rejected.
+        assert!(!state.load_table_series("bad", &[1.0, 2.0]));
+        assert!(!state.load_table_series("bad", &(0..20).map(|_| f64::NAN).collect::<Vec<f64>>()));
+    }
+
+    #[test]
+    fn show_with_table_renders_source_bar_and_panel() {
+        let ctx = egui::Context::default();
+        let mut state = TimeSeriesPanel::new();
+        let cols = vec![
+            ("seriesA".to_string(), (0..60).map(|i| (i as f64 * 0.2).sin()).collect::<Vec<f64>>()),
+            ("seriesB".to_string(), (0..60).map(|i| (i as f64 * 0.4 + 1.0).cos()).collect::<Vec<f64>>()),
+        ];
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), screen())),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show_with_table(ui, &mut state, &cols));
+        });
+        assert_eq!(state.selected_series, 0);
+        assert_eq!(state.active_series().len(), 96);
     }
 }
