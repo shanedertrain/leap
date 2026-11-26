@@ -47,6 +47,14 @@ pub struct LiveStateSnapshot {
     pub is_stale: bool,
     pub has_ols_fit: bool,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub open_report_count: usize,
+    #[serde(default)]
+    pub hidden_count: usize,
+    #[serde(default)]
+    pub labeled_count: usize,
+    #[serde(default)]
+    pub table_script_count: usize,
 }
 
 /// Top-level JSON scenario file passed via `--script <path>`.
@@ -98,6 +106,27 @@ pub enum HarnessStep {
         by: Vec<String>,
     },
     CloseDialogs,
+    HideSelected,
+    UnhideAll,
+    LabelSelected,
+    RunTableScript {
+        id: String,
+    },
+    TriggerReportAction {
+        /// The report action to trigger (e.g. "save_residuals", "save_script_to_table",
+        /// "export_svg", "export_json", "toggle_ci_pi").
+        ///
+        /// NOTE: the brief's example field `action: String` cannot be used here — the
+        /// enum serializes with `#[serde(tag = "action")]`, so a field named `action`
+        /// conflicts with the internal tag and does not compile ("variant field name
+        /// `action` conflicts with internal tag"). The variant therefore uses the
+        /// documented alternative name `action_name`; the scenario JSON keeps the
+        /// `"action": "trigger_report_action"` tag and an `action_name` field.
+        action_name: String,
+    },
+    DoeMakeTable,
+    TileWindows,
+    CloseReports,
     /// Open (or close with "none") a G5 engineering workbench tab.
     OpenEngineeringTab { tab: String },
     SetGraphBuilder {
@@ -352,10 +381,10 @@ impl HarnessApp {
                 self.app.clear_selection();
             }
             HarnessStep::ExcludeSelected => {
-                self.app.sidebar_mut().exclude_selected();
+                self.app.exclude_selected();
             }
             HarnessStep::ClearExclusions => {
-                self.app.sidebar_mut().clear_exclusions();
+                self.app.clear_exclusions();
             }
             HarnessStep::FitOls { x, y } => {
                 if let Err(e) = self.app.fit_ols(&x, &y) {
@@ -389,6 +418,36 @@ impl HarnessApp {
             },
             HarnessStep::CloseDialogs => {
                 self.app.close_dialogs();
+            }
+            HarnessStep::HideSelected => {
+                self.app.hide_selected();
+            }
+            HarnessStep::UnhideAll => {
+                self.app.unhide_all();
+            }
+            HarnessStep::LabelSelected => {
+                self.app.label_selected();
+            }
+            HarnessStep::RunTableScript { id } => {
+                if let Err(e) = self.app.run_table_script(&id) {
+                    self.fail(ctx, format!("run_table_script {id:?} failed: {e}"));
+                }
+            }
+            HarnessStep::TriggerReportAction { action_name: action } => {
+                if let Err(e) = self.app.trigger_report_action(&action) {
+                    self.fail(ctx, format!("trigger_report_action {action:?} failed: {e}"));
+                }
+            }
+            HarnessStep::DoeMakeTable => {
+                if !self.app.doe_make_table() {
+                    self.fail(ctx, "doe_make_table failed (no design available)".to_string());
+                }
+            }
+            HarnessStep::TileWindows => {
+                self.app.tile_open_reports();
+            }
+            HarnessStep::CloseReports => {
+                self.app.close_all_reports();
             }
             HarnessStep::OpenEngineeringTab { tab } => {
                 let known = matches!(
