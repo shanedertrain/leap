@@ -589,6 +589,14 @@ pub enum AnalysisPlatform {
     GageRr,
     /// Reliability / survival analysis (G5 Engineering Beta).
     ReliabilitySurvival,
+    /// Mixed-effects models (G7).
+    MixedModels,
+    /// Time-series / DSP (G7).
+    TimeSeriesDsp,
+    /// Bayesian inference (G7).
+    BayesianInference,
+    /// Plugin runner (G7, ADR-0005).
+    PluginRunner,
 }
 
 /// Role of a column in a role-based launch dialog (ADR-0006).
@@ -702,6 +710,73 @@ pub struct CensoredObs {
     pub censor: CensorKind,
     pub weight: f64,
     pub group: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// G7 contracts: ADR-0005 Plugin types and Bayesian priors
+// ---------------------------------------------------------------------------
+
+/// Capability a plugin may request (ADR-0005).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginCapability {
+    ReadTable,
+    EmitTable,
+    EmitMetrics,
+}
+
+/// Trust state of a plugin (ADR-0005).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginTrustState {
+    Untrusted,
+    TrustedPinned,
+}
+
+/// Plugin manifest (ADR-0005). `sha256` is the expected content hash of the
+/// plugin command payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginManifest {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub capabilities: Vec<PluginCapability>,
+    pub timeout_ms: u64,
+    pub max_output_bytes: usize,
+    pub sha256: String,
+}
+
+/// Plugin request (ADR-0005). Wire format is plain JSON.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginRequest {
+    pub protocol_version: u32,
+    pub plugin_id: String,
+    pub method: String,
+    pub params: serde_json::Value,
+    pub rows: Vec<Vec<CellValue>>,
+    pub columns: Vec<String>,
+}
+
+/// Plugin response (ADR-0005). `table` carries optional emitted rows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginResponse {
+    pub ok: bool,
+    pub metrics: serde_json::Value,
+    pub table: Option<Vec<Vec<CellValue>>>,
+    pub warnings: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Bayesian prior over a model parameter (G7).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BayesPrior {
+    Normal { mean: f64, sd: f64 },
+    HalfCauchy { scale: f64 },
+    Beta { alpha: f64, beta: f64 },
+    Gamma { shape: f64, rate: f64 },
 }
 
 // ---------------------------------------------------------------------------
@@ -1194,6 +1269,10 @@ mod tests {
             AnalysisPlatform::ProcessCapability,
             AnalysisPlatform::GageRr,
             AnalysisPlatform::ReliabilitySurvival,
+            AnalysisPlatform::MixedModels,
+            AnalysisPlatform::TimeSeriesDsp,
+            AnalysisPlatform::BayesianInference,
+            AnalysisPlatform::PluginRunner,
         ];
         // Exhaustive match: any new variant must be handled here.
         let names: Vec<&'static str> = all.iter().map(|p| match p {
@@ -1208,10 +1287,83 @@ mod tests {
             AnalysisPlatform::ProcessCapability => "process_capability",
             AnalysisPlatform::GageRr => "gage_rr",
             AnalysisPlatform::ReliabilitySurvival => "reliability_survival",
+            AnalysisPlatform::MixedModels => "mixed_models",
+            AnalysisPlatform::TimeSeriesDsp => "time_series_dsp",
+            AnalysisPlatform::BayesianInference => "bayesian_inference",
+            AnalysisPlatform::PluginRunner => "plugin_runner",
         }).collect();
         for (p, n) in all.iter().zip(names.iter()) {
             roundtrip(p);
             assert_eq!(to_string(p).unwrap(), format!("\"{n}\""));
         }
+    }
+
+    #[test]
+    fn g7_plugin_types_serde_roundtrip() {
+        for c in [PluginCapability::ReadTable, PluginCapability::EmitTable, PluginCapability::EmitMetrics] {
+            roundtrip(&c);
+        }
+        for t in [PluginTrustState::Untrusted, PluginTrustState::TrustedPinned] {
+            roundtrip(&t);
+        }
+        assert_eq!(to_string(&PluginCapability::ReadTable).unwrap(), "\"read_table\"");
+        assert_eq!(to_string(&PluginTrustState::TrustedPinned).unwrap(), "\"trusted_pinned\"");
+
+        let manifest = PluginManifest {
+            id: "plugin.example.echo".to_string(),
+            name: "Example Echo".to_string(),
+            version: "1.0.0".to_string(),
+            command: "/usr/bin/echo-plugin".to_string(),
+            args: vec!["--mode".to_string(), "batch".to_string()],
+            capabilities: vec![PluginCapability::ReadTable, PluginCapability::EmitTable],
+            timeout_ms: 5000,
+            max_output_bytes: 1_048_576,
+            sha256: "0".repeat(64),
+        };
+        roundtrip(&manifest);
+
+        let request = PluginRequest {
+            protocol_version: 1,
+            plugin_id: "plugin.example.echo".to_string(),
+            method: "run".to_string(),
+            params: serde_json::json!({"flag": true, "n": 3}),
+            rows: vec![
+                vec![CellValue::Float(1.5), CellValue::Text("a".to_string())],
+                vec![CellValue::Int(2), CellValue::Null],
+            ],
+            columns: vec!["x".to_string(), "y".to_string()],
+        };
+        roundtrip(&request);
+
+        let response = PluginResponse {
+            ok: true,
+            metrics: serde_json::json!({"elapsed_ms": 12}),
+            table: Some(vec![vec![CellValue::Float(3.5)]]),
+            warnings: vec!["degraded".to_string()],
+            error: None,
+        };
+        roundtrip(&response);
+        let failed = PluginResponse {
+            ok: false,
+            metrics: serde_json::json!({}),
+            table: None,
+            warnings: Vec::new(),
+            error: Some("boom".to_string()),
+        };
+        roundtrip(&failed);
+    }
+
+    #[test]
+    fn g7_bayes_prior_serde_roundtrip() {
+        for prior in [
+            BayesPrior::Normal { mean: 0.0, sd: 1.0 },
+            BayesPrior::HalfCauchy { scale: 2.5 },
+            BayesPrior::Beta { alpha: 2.0, beta: 5.0 },
+            BayesPrior::Gamma { shape: 3.0, rate: 1.5 },
+        ] {
+            roundtrip(&prior);
+        }
+        assert_eq!(to_string(&BayesPrior::HalfCauchy { scale: 1.0 }).unwrap(), "{\"half_cauchy\":{\"scale\":1.0}}");
+        assert_eq!(to_string(&BayesPrior::Beta { alpha: 1.0, beta: 2.0 }).unwrap(), "{\"beta\":{\"alpha\":1.0,\"beta\":2.0}}");
     }
 }

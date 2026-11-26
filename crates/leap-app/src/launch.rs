@@ -90,7 +90,11 @@ pub fn role_layout(platform: AnalysisPlatform) -> Vec<RoleSpec> {
         | AnalysisPlatform::SpcControlChart
         | AnalysisPlatform::ProcessCapability
         | AnalysisPlatform::GageRr
-        | AnalysisPlatform::ReliabilitySurvival => Vec::new(),
+        | AnalysisPlatform::ReliabilitySurvival
+        | AnalysisPlatform::MixedModels
+        | AnalysisPlatform::TimeSeriesDsp
+        | AnalysisPlatform::BayesianInference
+        | AnalysisPlatform::PluginRunner => Vec::new(),
     }
 }
 
@@ -107,6 +111,10 @@ pub fn platform_label(platform: AnalysisPlatform) -> &'static str {
         AnalysisPlatform::ProcessCapability => "Process Capability",
         AnalysisPlatform::GageRr => "Gage R&R",
         AnalysisPlatform::ReliabilitySurvival => "Reliability / Survival",
+        AnalysisPlatform::MixedModels => "Mixed Models",
+        AnalysisPlatform::TimeSeriesDsp => "Time Series / DSP",
+        AnalysisPlatform::BayesianInference => "Bayesian Inference",
+        AnalysisPlatform::PluginRunner => "Plugin Runner",
     }
 }
 
