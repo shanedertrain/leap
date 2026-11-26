@@ -220,10 +220,15 @@ fn solve_dense(mat: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
 }
 
 /// Roots of `1 - sum_{i=1}^{p} c_i z^i = 0` (AR-style polynomial), as (re, im).
-fn ar_poly_roots(c: &[f64]) -> Vec<(f64, f64)> {
+///
+/// Returns an error when the eigenvalue decomposition fails (faer returns
+/// `EvdError::NoConvergence` for non-finite input or when its iteration limit
+/// is exhausted). The failure must not be silently turned into "no roots":
+/// `all(...)` on an empty root set would report stationary / invertible.
+fn ar_poly_roots(c: &[f64]) -> Result<Vec<(f64, f64)>, LeapError> {
     let p = c.len();
     if p == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // Eigenvalues of the companion matrix of z^p - c1 z^{p-1} - ... - cp = 0
     // are the reciprocals of the roots of `1 - sum c_i z^i = 0`.
@@ -234,18 +239,25 @@ fn ar_poly_roots(c: &[f64]) -> Vec<(f64, f64)> {
     for j in 0..p {
         m[(p - 1, j)] = c[j];
     }
-    let evals = m.eigenvalues_from_real().unwrap_or_default();
-    evals
-        .iter()
-        .filter(|e| {
-            let mag = e.re * e.re + e.im * e.im;
-            mag > 1e-12
-        })
-        .map(|e| {
-            let denom = e.re * e.re + e.im * e.im;
-            (e.re / denom, -e.im / denom)
-        })
-        .collect()
+    let evals = m.eigenvalues_from_real().map_err(|e| {
+        LeapError::Numerical(format!("AR/MA polynomial root computation failed: {e:?}"))
+    })?;
+    let mut roots = Vec::with_capacity(evals.len());
+    for e in evals.iter() {
+        if !e.re.is_finite() || !e.im.is_finite() {
+            return Err(LeapError::Numerical(format!(
+                "AR/MA polynomial root is non-finite: ({}, {})",
+                e.re, e.im
+            )));
+        }
+        let mag = e.re * e.re + e.im * e.im;
+        // A zero companion eigenvalue corresponds to a root at infinity, so
+        // there is no finite reciprocal root to report.
+        if mag > 1e-12 {
+            roots.push((e.re / mag, -e.im / mag));
+        }
+    }
+    Ok(roots)
 }
 
 /// Yule-Walker initialization of phi (OLS fallback).
@@ -577,13 +589,13 @@ pub fn fit_arima(
     let bic = -2.0 * log_likelihood + k as f64 * (n as f64).ln();
 
     // AR stationarity: roots of 1 - sum phi_i z^i outside unit circle
-    let ar_roots = ar_poly_roots(&phi);
+    let ar_roots = ar_poly_roots(&phi)?;
     let ar_stationary = ar_roots.iter().all(|&(re, im)| (re * re + im * im) > 1.0 + 1e-9);
 
     // MA invertibility: roots of 1 + sum theta_j z^j outside unit circle
     //   = roots of 1 - sum (-theta_j) z^j
     let ma_neg: Vec<f64> = theta.iter().map(|&t| -t).collect();
-    let ma_roots = ar_poly_roots(&ma_neg);
+    let ma_roots = ar_poly_roots(&ma_neg)?;
     let ma_invertible = ma_roots.iter().all(|&(re, im)| (re * re + im * im) > 1.0 + 1e-9);
 
     Ok(ArimaResult {
@@ -628,18 +640,21 @@ pub fn forecast(
     let eps = &result.residuals;
     let d = result.d;
 
-    // psi-weights (needed for i = h..m+h-1)
-    let jmax = (m + horizon - 1).min(2000);
+    // Psi-weights are needed for indices 1..=m+horizon-1 by the finite-history
+    // point forecasts, and for 0..=horizon-1 by the forecast-error covariance.
+    // Compute exactly that range instead of silently truncating it: dropping
+    // high-index weights understates forecast variances and intervals.
+    let jmax = m.saturating_add(horizon).saturating_sub(1);
     let psi = psi_weights(phi, theta, jmax);
 
-    // Deepest-level (level d) forecasts: w_{T+h} = sum_{i=h}^{min(m+h-1,jmax)} psi_i eps_{T+h-i}
+    // Deepest-level (level d) forecasts: w_{T+h} = sum_{i=h}^{m+h-1} psi_i eps_{T+h-i}
     let mut w_mean = vec![0.0; horizon];
     let mut w_cov = vec![vec![0.0; horizon]; horizon];
     for (h_idx, w_mean_h) in w_mean.iter_mut().enumerate() {
         let h = h_idx + 1;
         token.check()?;
         let mut pred = 0.0;
-        let upper = (m + h - 1).min(jmax);
+        let upper = m.saturating_add(h).saturating_sub(1);
         for i in h..=upper {
             let idx = m + h - i - 1; // residual index (0-based)
             if idx < m {
@@ -874,12 +889,21 @@ mod tests {
     }
 
     #[test]
+    fn ar_poly_roots_propagates_eigen_failure() {
+        // Non-finite companion entries make faer's EVD return NoConvergence.
+        // The old wrapper silently produced an empty root set, which made the
+        // stationarity / invertibility `all(...)` checks vacuously true.
+        assert!(ar_poly_roots(&[f64::NAN]).is_err());
+        assert!(ar_poly_roots(&[f64::INFINITY]).is_err());
+    }
+
+    #[test]
     fn stationarity_check_flags_nonstationary() {
         let y = gen_ar1(0.9, 300, 3);
         let spec = ArimaSpec::new(1, 0, 0).unwrap();
         let r = fit_arima(&y, &spec, &CancelToken::new()).unwrap();
         assert!(r.ar_stationary);
-        let roots = ar_poly_roots(&[1.2]);
+        let roots = ar_poly_roots(&[1.2]).unwrap();
         assert!(!roots.iter().all(|&(re, im)| re * re + im * im > 1.0 + 1e-9));
     }
 
@@ -936,6 +960,36 @@ mod tests {
         // integrated level-0 variance is a sum that adds extra terms).
         let w1_diag = r.sigma2 * 1.0; // psi[0]^2 = 1 for h=1
         assert!(fc[0].variance >= w1_diag * 0.9);
+    }
+
+    #[test]
+    fn long_history_forecast_uses_all_psi_weights() {
+        // m + horizon - 1 > 2000 used to be truncated. With a unit AR root
+        // every psi weight is 1, so dropping any past residual term changes
+        // the point forecast by exactly the number of dropped terms.
+        let m = 2001;
+        let r = ArimaResult {
+            phi: vec![1.0],
+            theta: Vec::new(),
+            sigma2: 1.0,
+            mean: 0.0,
+            n_used: m,
+            log_likelihood: 0.0,
+            aic: 0.0,
+            aicc: 0.0,
+            bic: 0.0,
+            k: 1,
+            ar_stationary: false,
+            ma_invertible: true,
+            ar_roots: vec![(1.0, 0.0)],
+            ma_roots: Vec::new(),
+            residuals: vec![1.0; m],
+            d: 0,
+            anchors: vec![0.0],
+        };
+        let fc = forecast(&r, 2, &CancelToken::new()).unwrap();
+        assert!((fc[0].mean - m as f64).abs() < 1e-9, "h=1 mean={}", fc[0].mean);
+        assert!((fc[1].mean - m as f64).abs() < 1e-9, "h=2 mean={}", fc[1].mean);
     }
 
     #[test]
