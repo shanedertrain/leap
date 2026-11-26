@@ -10,6 +10,8 @@
 //! GPL-3.0-or-later. Clean-room implementation; no third-party product names.
 
 
+use std::collections::HashMap;
+
 use egui::{Color32, FontId, RichText, Ui};
 use leap_core::{AnalysisPlatform, AnalysisRole, ColumnMeta, ModelingType};
 use serde::{Deserialize, Serialize};
@@ -227,6 +229,57 @@ impl RoleAssignments {
     }
 }
 
+/// Hashable key for the per-platform last-run assignment cache.
+///
+/// [`AnalysisPlatform`] lives in `leap-core`, which is outside this change's
+/// scope and does not derive `Hash`/`Ord`. This newtype gives it a stable
+/// `HashMap` key so [`AnalysisLaunchDialog::last_assignments`] can use the
+/// requested map shape without modifying shared domain types. Swapping in
+/// `HashMap<AnalysisPlatform, RoleAssignments>` later only requires deriving
+/// `Hash` on the platform enum in leap-core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlatformKey(pub AnalysisPlatform);
+
+impl std::hash::Hash for PlatformKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Stable discriminant: the shared enum is not `Hash`, so hash a local
+        // integer tag that cannot depend on field ordering or memory layout.
+        platform_tag(self.0).hash(state);
+    }
+}
+
+fn platform_tag(platform: AnalysisPlatform) -> u8 {
+    match platform {
+        AnalysisPlatform::Distribution => 0,
+        AnalysisPlatform::FitYByX => 1,
+        AnalysisPlatform::FitModel => 2,
+        AnalysisPlatform::Multivariate => 3,
+        AnalysisPlatform::Contingency => 4,
+        AnalysisPlatform::GraphBuilder => 5,
+        AnalysisPlatform::DoeDesigner => 6,
+        AnalysisPlatform::SpcControlChart => 7,
+        AnalysisPlatform::ProcessCapability => 8,
+        AnalysisPlatform::GageRr => 9,
+        AnalysisPlatform::ReliabilitySurvival => 10,
+        AnalysisPlatform::MixedModels => 11,
+        AnalysisPlatform::TimeSeriesDsp => 12,
+        AnalysisPlatform::BayesianInference => 13,
+        AnalysisPlatform::PluginRunner => 14,
+    }
+}
+
+impl From<AnalysisPlatform> for PlatformKey {
+    fn from(platform: AnalysisPlatform) -> Self {
+        Self(platform)
+    }
+}
+
+impl PlatformKey {
+    pub fn platform(self) -> AnalysisPlatform {
+        self.0
+    }
+}
+
 /// Shared role-based launch dialog state.
 #[derive(Debug, Clone)]
 pub struct AnalysisLaunchDialog {
@@ -235,17 +288,10 @@ pub struct AnalysisLaunchDialog {
     pub active_role: Option<AnalysisRole>,
     /// Role → assigned columns. A column occupies at most one zone.
     pub assignments: RoleAssignments,
-    /// Last successful Run assignments per platform: `(platform, assignments)` pairs.
-    ///
-    /// NOTE(scope-blocker, ADR-0006): the task calls for a
-    /// `std::collections::HashMap<AnalysisPlatform, RoleAssignments>`, but
-    /// `leap_core::AnalysisPlatform` derives neither `Hash` nor `Ord` (only
-    /// `PartialEq, Eq, Serialize, Deserialize`), and adding the missing
-    /// trait is outside the allowed files. A `Vec<(AnalysisPlatform, RoleAssignments)>`
-    /// with the same lookup semantics (one entry per platform) is used
-    /// instead; swapping the field type for the requested `HashMap` variant
-    /// requires adding `Hash` to the platform enum (one line) in leap-core.
-    pub last_assignments: Vec<(AnalysisPlatform, RoleAssignments)>,
+    /// Last successful Run assignments per platform. Keyed by a stable
+    /// [`PlatformKey`] wrapper because the shared platform enum does not yet
+    /// implement `Hash` (see [`PlatformKey`]).
+    pub last_assignments: HashMap<PlatformKey, RoleAssignments>,
 }
 
 impl AnalysisLaunchDialog {
@@ -255,7 +301,7 @@ impl AnalysisLaunchDialog {
             search: String::new(),
             active_role: None,
             assignments: RoleAssignments::default(),
-            last_assignments: Vec::new(),
+            last_assignments: HashMap::new(),
         };
         // Default the active role to the first zone of the platform.
         d.active_role = role_layout(platform).first().map(|s| s.role);
@@ -282,10 +328,9 @@ impl AnalysisLaunchDialog {
     /// Returns true when a stored assignment existed and was restored.
     pub fn recall_last(&mut self) -> bool {
         let allowed: Vec<AnalysisRole> = role_layout(self.platform).iter().map(|s| s.role).collect();
-        let Some((_, saved)) = self
+        let Some(saved) = self
             .last_assignments
-            .iter()
-            .find(|(p, _)| *p == self.platform)
+            .get(&PlatformKey(self.platform))
             .cloned()
         else {
             return false;
@@ -305,15 +350,8 @@ impl AnalysisLaunchDialog {
 
     /// Record the current assignments as the last run for the active platform.
     pub fn record_last(&mut self) {
-        if let Some(entry) = self
-            .last_assignments
-            .iter_mut()
-            .find(|(p, _)| *p == self.platform)
-        {
-            entry.1 = self.assignments.clone();
-        } else {
-            self.last_assignments.push((self.platform, self.assignments.clone()));
-        }
+        self.last_assignments
+            .insert(PlatformKey(self.platform), self.assignments.clone());
     }
 
     pub fn set_search(&mut self, search: impl Into<String>) {
@@ -970,10 +1008,29 @@ mod tests {
         d.assignments = RoleAssignments::default();
         assert!(d.recall_last());
         assert!(d.assignments_for(AnalysisRole::YResponse).is_empty());
-        assert_eq!(
-            d.last_assignments.iter().filter(|(p, _)| *p == AnalysisPlatform::FitYByX).count(),
-            1
-        );
+        let key = PlatformKey(AnalysisPlatform::FitYByX);
+        assert_eq!(d.last_assignments.len(), 1);
+        assert!(d.last_assignments.contains_key(&key));
+        assert_eq!(d.last_assignments[&key].x, vec!["group".to_string()]);
+    }
+
+    #[test]
+    fn last_assignments_are_isolated_per_platform() {
+        let mut d = AnalysisLaunchDialog::new(AnalysisPlatform::FitYByX);
+        d.assign_column(AnalysisRole::YResponse, "temperature");
+        d.assign_column(AnalysisRole::XFactor, "group");
+        d.record_last();
+
+        d.set_platform(AnalysisPlatform::Distribution);
+        d.assignments = RoleAssignments::default();
+        d.assign_column(AnalysisRole::YResponse, "rank");
+        d.record_last();
+
+        assert_eq!(d.last_assignments.len(), 2);
+        assert!(d.recall_last(), "Distribution recall uses its own entry");
+        assert_eq!(d.assignments_for(AnalysisRole::YResponse), vec!["rank".to_string()]);
+        assert_eq!(d.last_assignments[&PlatformKey(AnalysisPlatform::FitYByX)].x, vec!["group".to_string()]);
+        assert_eq!(d.last_assignments[&PlatformKey(AnalysisPlatform::Distribution)].y, vec!["rank".to_string()]);
     }
 
     #[test]
@@ -1025,8 +1082,9 @@ mod tests {
         assert_eq!(req.y, vec!["temperature".to_string()]);
         // Run must record last assignments for the active platform.
         assert_eq!(d.last_assignments.len(), 1);
-        assert_eq!(d.last_assignments[0].0, AnalysisPlatform::Distribution);
-        assert_eq!(d.last_assignments[0].1.y, vec!["temperature".to_string()]);
+        let key = PlatformKey(AnalysisPlatform::Distribution);
+        assert_eq!(d.last_assignments[&key].y, vec!["temperature".to_string()]);
+        assert_eq!(key.platform(), AnalysisPlatform::Distribution);
     }
 
     #[test]

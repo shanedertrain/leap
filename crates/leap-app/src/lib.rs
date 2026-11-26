@@ -1842,6 +1842,29 @@ impl LeapApp {
             MenuAction::SwitchProfile => {}
             MenuAction::CycleTheme => {}
             MenuAction::ToggleHighContrast => {}
+            // Workspace visibility is applied by the menu bar/apply_event.
+            MenuAction::ToggleSidebar | MenuAction::ToggleToolbar => {}
+            MenuAction::RowsClearSelection => self.clear_selection(),
+            MenuAction::Undo => {
+                let _ = self.undo();
+            }
+            MenuAction::Redo => {
+                let _ = self.redo();
+            }
+            // Remaining workbench taxonomy actions are emitted for app-level
+            // wiring as those features land; the menu itself stays functional.
+            MenuAction::ExportCsv
+            | MenuAction::RowsInvertSelection
+            | MenuAction::RowsExcludeSelected
+            | MenuAction::RowsClearExclusions
+            | MenuAction::RowsHideSelected
+            | MenuAction::RowsUnhideAll
+            | MenuAction::RowsLabelSelected
+            | MenuAction::RowsClearLabels
+            | MenuAction::ColsCycleModelingType
+            | MenuAction::WindowTileReports
+            | MenuAction::WindowCloseAllReports
+            | MenuAction::WindowFocusTable => {}
             MenuAction::DoeClassicalFactorial => {
                 self.doe_panel.kind = doe_panel::DesignKind::FullFactorial;
                 self.open_engineering_tab("doe");
