@@ -71,6 +71,11 @@ pub enum MenuAction {
     ReliabilityKaplanMeier,
     ReliabilityLifeTest,
     ReliabilityCoxAlt,
+    // -- G7 Expansion ─────────────────────────────────────────────────
+    MixedModels,
+    TimeSeriesDsp,
+    BayesianInference,
+    PluginsExtensions,
 }
 
 impl MenuAction {
@@ -100,6 +105,10 @@ impl MenuAction {
             MenuAction::ReliabilityKaplanMeier => "",
             MenuAction::ReliabilityLifeTest => "",
             MenuAction::ReliabilityCoxAlt => "",
+            MenuAction::MixedModels => "",
+            MenuAction::TimeSeriesDsp => "",
+            MenuAction::BayesianInference => "",
+            MenuAction::PluginsExtensions => "",
         }
     }
 
@@ -128,6 +137,10 @@ impl MenuAction {
             MenuAction::ReliabilityKaplanMeier => (Key::M, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
             MenuAction::ReliabilityLifeTest => (Key::L, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
             MenuAction::ReliabilityCoxAlt => (Key::X, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
+            MenuAction::MixedModels => (Key::N, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
+            MenuAction::TimeSeriesDsp => (Key::S, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
+            MenuAction::BayesianInference => (Key::B, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
+            MenuAction::PluginsExtensions => (Key::E, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
         }
     }
 
@@ -156,6 +169,10 @@ impl MenuAction {
             MenuAction::ReliabilityKaplanMeier => "Kaplan-Meier",
             MenuAction::ReliabilityLifeTest => "Life Test",
             MenuAction::ReliabilityCoxAlt => "Cox PH / ALT",
+            MenuAction::MixedModels => "Mixed Models",
+            MenuAction::TimeSeriesDsp => "Time Series & DSP",
+            MenuAction::BayesianInference => "Bayesian Inference",
+            MenuAction::PluginsExtensions => "Plugins & Extensions",
         }
     }
 }
@@ -293,6 +310,7 @@ struct MenuEntry {
 const FILE_MENU: &[MenuEntry] = &[
     MenuEntry { action: MenuAction::LoadDemoData },
     MenuEntry { action: MenuAction::ImportFile },
+    MenuEntry { action: MenuAction::PluginsExtensions },
 ];
 
 const ANALYSE_MENU: &[MenuEntry] = &[
@@ -320,6 +338,12 @@ const RELIABILITY_MENU: &[MenuEntry] = &[
     MenuEntry { action: MenuAction::ReliabilityKaplanMeier },
     MenuEntry { action: MenuAction::ReliabilityLifeTest },
     MenuEntry { action: MenuAction::ReliabilityCoxAlt },
+];
+
+const ADVANCED_MENU: &[MenuEntry] = &[
+    MenuEntry { action: MenuAction::MixedModels },
+    MenuEntry { action: MenuAction::TimeSeriesDsp },
+    MenuEntry { action: MenuAction::BayesianInference },
 ];
 
 const TABLES_MENU: &[MenuEntry] = &[
@@ -401,6 +425,15 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
             });
             ui.menu_button("Reliability & Survival", |ui| {
                 for entry in RELIABILITY_MENU {
+                    if ui.button(entry.action.label()).clicked() {
+                        events.push(entry.action);
+                        ui.close_menu();
+                    }
+                }
+            });
+            ui.separator();
+            ui.menu_button("Advanced", |ui| {
+                for entry in ADVANCED_MENU {
                     if ui.button(entry.action.label()).clicked() {
                         events.push(entry.action);
                         ui.close_menu();

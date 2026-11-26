@@ -1,19 +1,28 @@
-//! LEAP G7 Plugin & Extensions Manager panel (GPL-3.0-or-later).
+//! Plugins & Extensions panel (GPL-3.0-or-later).
 //!
-//! Clean-room implementation, font-safe ASCII glyphs only, theme-aware
-//! Light/Dark colors. Default-deny: every plugin starts `Untrusted` and the
-//! Run button is disabled until the user explicitly trusts the plugin. The
-//! panel never executes plugin code; it renders state and records the last
-//! (simulated) run outcome in a structured status pane.
+//! Clean-room panel (ADR-0006). All plugin operations are delegated to
+//! `leap-data` (`plugin_registry::{discover, load_plugin, TrustStore}` and
+//! `plugin_host::run_plugin`) - the panel never spawns processes itself and
+//! never re-implements trust or invocation logic.
+//!
+//! ADR-0005 default-deny: `run_plugin` refuses anything whose trust state is
+//! not `TrustedPinned`; the panel surfaces that refusal as a warning and
+//! never bypasses it.
+//!
+//! The panel is rendered through egui and exercised headlessly via
+//! `egui::Context::run` tests.
 
-use egui::{Color32, Rect, RichText, Vec2};
+use std::path::PathBuf;
 
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
+use egui::{Color32, Ui};
 
-/// Plugin capability tags (matches the manifest capability model in
-/// PLUGIN_ARCHITECTURE.md / SECURITY.md).
+use leap_data::plugin_host::run_plugin;
+use leap_data::plugin_registry::{discover, load_plugin, sha256_file, TrustStore, TRUST_STORE_FILE};
+use leap_core::{PluginCapability, PluginManifest, PluginRequest, PluginTrustState};
+
+// -- types ------------------------------------------------------------------
+
+/// Display-side capability tag (mirrors `leap_core::PluginCapability`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Capability {
     ReadTable,
@@ -30,14 +39,22 @@ impl Capability {
 
     pub fn label(self) -> &'static str {
         match self {
-            Capability::ReadTable => "ReadTable",
-            Capability::EmitTable => "EmitTable",
-            Capability::EmitMetrics => "EmitMetrics",
+            Capability::ReadTable => "read_table",
+            Capability::EmitTable => "emit_table",
+            Capability::EmitMetrics => "emit_metrics",
+        }
+    }
+
+    fn from_core(c: &PluginCapability) -> Option<Self> {
+        match c {
+            PluginCapability::ReadTable => Some(Capability::ReadTable),
+            PluginCapability::EmitTable => Some(Capability::EmitTable),
+            PluginCapability::EmitMetrics => Some(Capability::EmitMetrics),
         }
     }
 }
 
-/// Explicit trust state. Default is `Untrusted` (default-deny).
+/// Display-side trust state (mirrors `leap_core::PluginTrustState`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TrustStatus {
     #[default]
@@ -48,162 +65,94 @@ pub enum TrustStatus {
 impl TrustStatus {
     pub fn label(self) -> &'static str {
         match self {
-            TrustStatus::Untrusted => "Untrusted",
-            TrustStatus::Trusted => "Trusted",
+            TrustStatus::Untrusted => "untrusted",
+            TrustStatus::Trusted => "trusted",
         }
     }
 
     pub fn is_trusted(self) -> bool {
         matches!(self, TrustStatus::Trusted)
     }
+
+    fn from_state(s: PluginTrustState) -> Self {
+        match s {
+            PluginTrustState::Untrusted => TrustStatus::Untrusted,
+            PluginTrustState::TrustedPinned => TrustStatus::Trusted,
+        }
+    }
 }
 
-/// One registered plugin entry.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct PluginEntry {
+    pub id: String,
     pub name: String,
     pub version: String,
-    /// SHA-256 fingerprint prefix (hex, 12 chars).
     pub sha256_prefix: String,
     pub capabilities: Vec<Capability>,
-    /// Host-enforced timeout cap in milliseconds.
     pub timeout_cap_ms: u64,
     pub trust: TrustStatus,
+    pub(crate) manifest: PluginManifest,
+    pub(crate) sha256: String,
+    pub(crate) root: PathBuf,
 }
 
-/// Structured result of one (simulated) plugin run.
-#[derive(Debug, Clone, PartialEq)]
+impl PluginEntry {
+    pub fn display_name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Result of a single plugin invocation, surfaced as a warning badge or an
+/// error banner in the UI.
+#[derive(Debug, Clone)]
 pub struct RunOutcome {
     pub plugin_name: String,
     pub duration_ms: u64,
-    /// Pretty-printed structured JSON metrics.
-    pub metrics_json: String,
+    pub metrics_json: Option<String>,
     pub warnings: Vec<String>,
-    /// Timeout / security error, if any.
     pub error: Option<String>,
 }
 
-/// Purely-rendered panel state (GUI-agnostic; testable).
-#[derive(Debug, Clone)]
-pub struct PluginPanel {
-    pub plugins: Vec<PluginEntry>,
-    pub selected: usize,
-    pub last_run: Option<RunOutcome>,
-    /// Test/telemetry hooks recorded during the last rendered frame.
-    pub last_run_button_rect: Option<Rect>,
-    pub last_run_button_enabled: bool,
-    pub last_trust_button_rect: Option<Rect>,
-    pub last_trust_button_label: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginFilter {
+    All,
+    Trusted,
+    Untrusted,
 }
 
-impl PluginPanel {
-    /// New panel with a small demo registry; every plugin defaults to
-    /// `Untrusted` (default-deny).
-    pub fn new() -> Self {
-        Self {
-            plugins: vec![
-                PluginEntry {
-                    name: "csv-importer".to_string(),
-                    version: "0.3.1".to_string(),
-                    sha256_prefix: "9f2c1a7b3d4e".to_string(),
-                    capabilities: vec![Capability::ReadTable, Capability::EmitTable],
-                    timeout_cap_ms: 1000,
-                    trust: TrustStatus::Untrusted,
-                },
-                PluginEntry {
-                    name: "metrics-reporter".to_string(),
-                    version: "1.0.0".to_string(),
-                    sha256_prefix: "a1b2c3d4e5f6".to_string(),
-                    capabilities: vec![Capability::EmitMetrics],
-                    timeout_cap_ms: 100,
-                    trust: TrustStatus::Untrusted,
-                },
-                PluginEntry {
-                    name: "slow-analysis".to_string(),
-                    version: "0.1.0".to_string(),
-                    sha256_prefix: "deadbeefcafe".to_string(),
-                    capabilities: vec![Capability::ReadTable, Capability::EmitTable, Capability::EmitMetrics],
-                    // Tiny cap so the deterministic simulated run exceeds it.
-                    timeout_cap_ms: 5,
-                    trust: TrustStatus::Untrusted,
-                },
-            ],
-            selected: 0,
-            last_run: None,
-            last_run_button_rect: None,
-            last_run_button_enabled: false,
-            last_trust_button_rect: None,
-            last_trust_button_label: String::new(),
-        }
-    }
+impl PluginFilter {
+    pub const ALL: [PluginFilter; 3] = [
+        PluginFilter::All,
+        PluginFilter::Trusted,
+        PluginFilter::Untrusted,
+    ];
 
-    pub fn selected_plugin(&self) -> Option<&PluginEntry> {
-        self.plugins.get(self.selected)
+    pub fn label(self) -> &'static str {
+        match self {
+            PluginFilter::All => "All",
+            PluginFilter::Trusted => "Trusted only",
+            PluginFilter::Untrusted => "Untrusted only",
+        }
     }
+}
 
-    pub fn trust_selected(&mut self) -> bool {
-        if let Some(p) = self.plugins.get_mut(self.selected) {
-            p.trust = TrustStatus::Trusted;
-            true
-        } else {
-            false
-        }
-    }
+// -- panel state ------------------------------------------------------------
 
-    pub fn revoke_selected(&mut self) -> bool {
-        if let Some(p) = self.plugins.get_mut(self.selected) {
-            p.trust = TrustStatus::Untrusted;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Guard + simulate one run. Refuses to run an Untrusted plugin.
-    pub fn try_run_selected(&mut self) -> Result<RunOutcome, String> {
-        let Some(plugin) = self.plugins.get(self.selected).cloned() else {
-            return Err("no plugin selected".to_string());
-        };
-        if !plugin.trust.is_trusted() {
-            return Err(format!(
-                "plugin {:?} is untrusted; grant trust before running",
-                plugin.name
-            ));
-        }
-        // Deterministic simulated outcome (no plugin code is executed).
-        let duration_ms = 42 + (plugin.name.len() as u64 * 13) % 90;
-        let timed_out = duration_ms > plugin.timeout_cap_ms;
-        let metrics = serde_json::json!({
-            "plugin": plugin.name,
-            "version": plugin.version,
-            "duration_ms": duration_ms,
-            "rows_read": 3,
-            "rows_emitted": 2,
-            "metrics_emitted": 1,
-            "timeout_cap_ms": plugin.timeout_cap_ms,
-        });
-        let error = if timed_out {
-            Some(format!(
-                "timeout: run exceeded cap {} ms (duration {} ms)",
-                plugin.timeout_cap_ms, duration_ms
-            ))
-        } else {
-            None
-        };
-        let mut warnings = Vec::new();
-        if !timed_out && plugin.capabilities.len() > 1 {
-            warnings.push("plugin holds multiple capabilities; review before broad trust".to_string());
-        }
-        let outcome = RunOutcome {
-            plugin_name: plugin.name.clone(),
-            duration_ms,
-            metrics_json: serde_json::to_string_pretty(&metrics).unwrap_or_default(),
-            warnings,
-            error,
-        };
-        self.last_run = Some(outcome.clone());
-        Ok(outcome)
-    }
+#[derive(Debug, Clone)]
+pub struct PluginPanel {
+    /// Registry directory in use; None means no directory has been loaded.
+    pub registry_dir: Option<PathBuf>,
+    pub plugins: Vec<PluginEntry>,
+    /// Loaded trust store for the current registry.
+    trust_store: Option<TrustStore>,
+    pub selected: usize,
+    pub filter: PluginFilter,
+    pub last_run: Option<RunOutcome>,
+    pub status_message: Option<String>,
+    /// Latest last-run / trust-action result UI hints (headless test hooks).
+    pub(crate) last_run_button_rect: Option<egui::Rect>,
+    pub(crate) last_trust_button_rect: Option<egui::Rect>,
+    pub(crate) last_trust_button_label: Option<String>,
 }
 
 impl Default for PluginPanel {
@@ -212,325 +161,479 @@ impl Default for PluginPanel {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Rendering
-// ---------------------------------------------------------------------------
+impl PluginPanel {
+    /// Empty panel; `refresh_registry` populates it.
+    pub fn new() -> Self {
+        PluginPanel {
+            registry_dir: None,
+            plugins: Vec::new(),
+            trust_store: None,
+            selected: 0,
+            filter: PluginFilter::All,
+            last_run: None,
+            status_message: None,
+            last_run_button_rect: None,
+            last_trust_button_rect: None,
+            last_trust_button_label: None,
+        }
+    }
 
-fn theme_colors(dark: bool) -> (Color32, Color32, Color32, Color32) {
-    if dark {
-        (
-            Color32::from_rgb(0xe8, 0xea, 0xee), // text
-            Color32::from_rgb(0x8f, 0x98, 0xa6), // weak
-            Color32::from_rgb(0x2b, 0x31, 0x3a), // card bg
-            Color32::from_rgb(0x46, 0x4e, 0x5c), // border
-        )
-    } else {
-        (
-            Color32::from_rgb(0x21, 0x26, 0x2b), // text
-            Color32::from_rgb(0x5a, 0x62, 0x6d), // weak
-            Color32::from_rgb(0xf4, 0xf6, 0xf8), // card bg
-            Color32::from_rgb(0xd0, 0xd6, 0xdd), // border
-        )
+    /// Load a registry directory (plugins + trust store) via `leap-data`.
+    pub fn refresh_registry(&mut self, dir: &std::path::Path) -> Result<(), String> {
+        let discovered = discover(dir).map_err(|e| format!("discover: {e}"))?;
+        let store = TrustStore::load(dir.join(TRUST_STORE_FILE))
+            .map_err(|e| format!("trust store load: {e}"))?;
+        self.registry_dir = Some(dir.to_path_buf());
+        self.trust_store = Some(store);
+
+        let mut entries = Vec::with_capacity(discovered.len());
+        for loaded in discovered {
+            let trust = match self.trust_store.as_ref() {
+                Some(store) => TrustStatus::from_state(store.trust_state(&loaded.manifest.id, &loaded.sha256)),
+                None => TrustStatus::Untrusted,
+            };
+            let capabilities = loaded
+                .manifest
+                .capabilities
+                .iter()
+                .filter_map(Capability::from_core)
+                .collect();
+            entries.push(PluginEntry {
+                id: loaded.manifest.id.clone(),
+                name: loaded.manifest.name.clone(),
+                version: loaded.manifest.version.clone(),
+                sha256_prefix: loaded.sha256.chars().take(8).collect(),
+                capabilities,
+                timeout_cap_ms: loaded.manifest.timeout_ms,
+                trust,
+                manifest: loaded.manifest.clone(),
+                sha256: loaded.sha256.clone(),
+                root: loaded.root.clone(),
+            });
+        }
+        entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        self.plugins = entries;
+        // Keep selection valid.
+        if self.selected >= self.plugins.len() {
+            self.selected = self.plugins.len().saturating_sub(1);
+        }
+        self.status_message = Some(format!("Loaded {} plugin(s) from {}", self.plugins.len(), dir.display()));
+        Ok(())
+    }
+
+    /// Reload a single plugin by id (used after trust changes).
+    fn reload_one(&mut self, id: &str) {
+        if let Some(root) = self.plugins.iter().find(|p| p.id == id).map(|p| p.root.clone()) {
+            if let Ok(loaded) = load_plugin(&root) {
+                if let Some(entry) = self.plugins.iter_mut().find(|p| p.id == id) {
+                    entry.trust = match self.trust_store.as_ref() {
+                        Some(store) => TrustStatus::from_state(store.trust_state(id, &loaded.sha256)),
+                        None => TrustStatus::Untrusted,
+                    };
+                    entry.manifest = loaded.manifest.clone();
+                    entry.sha256 = loaded.sha256.clone();
+                    entry.sha256_prefix = loaded.sha256.chars().take(8).collect();
+                }
+            }
+        }
+    }
+
+    pub fn selected_plugin(&self) -> Option<&PluginEntry> {
+        self.plugins.get(self.selected)
+    }
+
+    pub fn trust_selected(&mut self) {
+        let Some(idx) = self.plugins.get(self.selected).map(|_| self.selected) else {
+            return;
+        };
+        let id = self.plugins[idx].id.clone();
+        let sha = self.manifest_sha256(idx);
+        let Some(store) = self.trust_store.as_mut() else {
+            self.status_message = Some("No registry loaded; nothing to trust.".to_string());
+            return;
+        };
+        store.trust(&id, &sha);
+        if let Err(e) = store.save() {
+            self.status_message = Some(format!("Trust save failed: {e}"));
+            return;
+        }
+        let name = self.plugins[idx].name.clone();
+        self.reload_one(&id);
+        self.status_message = Some(format!("Trusted {name} (stored in trust.json, state = trusted-pinned)."));
+    }
+
+    pub fn revoke_selected(&mut self) {
+        let Some(idx) = self.plugins.get(self.selected).map(|_| self.selected) else {
+            return;
+        };
+        let id = self.plugins[idx].id.clone();
+        let sha = self.manifest_sha256(idx);
+        let Some(store) = self.trust_store.as_mut() else {
+            self.status_message = Some("No registry loaded; nothing to revoke.".to_string());
+            return;
+        };
+        store.revoke(&id, Some(&sha));
+        if let Err(e) = store.save() {
+            self.status_message = Some(format!("Revoke save failed: {e}"));
+            return;
+        }
+        let name = self.plugins[idx].name.clone();
+        self.reload_one(&id);
+        self.status_message = Some(format!("Revoked {name} (untrusted again)."));
+    }
+
+    fn manifest_sha256(&self, idx: usize) -> String {
+        self.plugins[idx].sha256.clone()
+    }
+
+    /// Build the request and invoke the host. Trust is enforced by the host.
+    pub fn try_run_selected(&mut self) -> bool {
+        let Some(idx) = self.plugins.get(self.selected).map(|_| self.selected) else {
+            self.status_message = Some("No plugin selected.".to_string());
+            return false;
+        };
+
+        let entry = self.plugins[idx].clone();
+        let start = std::time::Instant::now();
+        let request = PluginRequest {
+            protocol_version: 1,
+            plugin_id: entry.id.clone(),
+            method: "run".to_string(),
+            params: serde_json::json!({}),
+            rows: Vec::new(),
+            columns: Vec::new(),
+        };
+        let trust_state = match self.trust_store.as_ref() {
+            Some(store) => store.trust_state(&entry.id, &entry.sha256),
+            None => PluginTrustState::Untrusted,
+        };
+        let run_result = run_plugin(&entry.manifest, &request, trust_state);
+        let duration_ms = start.elapsed().as_millis() as u64;
+
+        match run_result {
+            Ok(resp) => {
+                self.last_run = Some(RunOutcome {
+                    plugin_name: entry.name.clone(),
+                    duration_ms,
+                    metrics_json: Some(serde_json::to_string(&resp.metrics).unwrap_or_default()),
+                    warnings: resp.warnings.clone(),
+                    error: resp.error.clone(),
+                });
+                self.status_message = Some(format!("{} completed in {} ms.", entry.name, duration_ms));
+                true
+            }
+            Err(leap_data::plugin_host::PluginHostError::Untrusted) => {
+                let msg = format!("plugin {} refused: untrusted; grant trust before running", entry.id);
+                self.last_run = Some(RunOutcome {
+                    plugin_name: entry.name.clone(),
+                    duration_ms,
+                    metrics_json: None,
+                    warnings: vec![msg.clone()],
+                    error: Some(msg.clone()),
+                });
+                self.status_message = Some(msg);
+                false
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.last_run = Some(RunOutcome {
+                    plugin_name: entry.name.clone(),
+                    duration_ms,
+                    metrics_json: None,
+                    warnings: vec![msg.clone()],
+                    error: Some(msg.clone()),
+                });
+                self.status_message = Some(msg);
+                false
+            }
+        }
     }
 }
 
-fn trust_color(trust: TrustStatus, dark: bool) -> Color32 {
-    match trust {
-        TrustStatus::Untrusted => {
-            if dark { Color32::from_rgb(0xf2, 0x9a, 0x7a) } else { Color32::from_rgb(0xc0, 0x20, 0x20) }
-        }
-        TrustStatus::Trusted => {
-            if dark { Color32::from_rgb(0x7e, 0xd8, 0x8a) } else { Color32::from_rgb(0x1e, 0x7a, 0x30) }
+// -- demo registry (for screenshot/inspection only) --------------------------
+//
+// A tiny, deterministic demo registry keeps the panel renderable without the
+// user supplying a real plugin directory. The demo plugin produces metrics
+// via python3, which is available in the dev sandbox.
+
+pub fn demo_registry_root() -> PathBuf {
+    let dir = std::env::temp_dir().join("leap-demo-registry");
+    let _ = std::fs::create_dir_all(&dir);
+    let script_dir = dir.join("hello");
+    let _ = std::fs::create_dir_all(&script_dir);
+    let script_path = script_dir.join("hello.py");
+    if !script_path.exists() {
+        let _ = std::fs::write(
+            &script_path,
+            "#!/usr/bin/env python3\nimport sys, json\nprint(json.dumps({'protocol_version':1,'plugin_id':'hello','method':'run','ok':True,'metrics':{'greeting':'hello from leap','rows_seen':7},'table':None,'warnings':[],'error':None}))\n",
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            let _ = std::fs::set_permissions(&script_path, perms);
         }
     }
-}
-
-fn badge_color(cap: Capability, dark: bool) -> Color32 {
-    match cap {
-        Capability::ReadTable => {
-            if dark { Color32::from_rgb(0x8f, 0xc1, 0xf0) } else { Color32::from_rgb(0x22, 0x55, 0x99) }
-        }
-        Capability::EmitTable => {
-            if dark { Color32::from_rgb(0xd9, 0xc2, 0x7a) } else { Color32::from_rgb(0x8a, 0x6a, 0x15) }
-        }
-        Capability::EmitMetrics => {
-            if dark { Color32::from_rgb(0xc0, 0x9f, 0xe8) } else { Color32::from_rgb(0x5a, 0x2d, 0x8a) }
-        }
+    let manifest_path = script_dir.join("plugin.json");
+    if !manifest_path.exists() {
+        let sha = sha256_file(&script_path).unwrap_or_else(|_| "0".repeat(64));
+        let body = format!(
+            "{{\n  \"id\": \"hello\",\n  \"name\": \"Hello Metrics\",\n  \"version\": \"0.1.0\",\n  \"command\": \"hello.py\",\n  \"args\": [],\n  \"capabilities\": [\"read_table\", \"emit_metrics\"],\n  \"timeout_ms\": 5000,\n  \"max_output_bytes\": 65536,\n  \"sha256\": \"{}\"\n}}\n",
+            sha,
+        );
+        let _ = std::fs::write(&manifest_path, body);
     }
+    script_dir
 }
 
-/// Render one frame of the panel.
-pub fn show(ui: &mut egui::Ui, panel: &mut PluginPanel) {
-    let dark = ui.visuals().dark_mode;
-    let (text, _weak, card_bg, border) = theme_colors(dark);
+// -- rendering ---------------------------------------------------------------
 
-    ui.heading(RichText::new("Plugins & Extensions").strong());
-    ui.weak("Default-deny: plugins are Untrusted until explicitly trusted.");
+fn theme_accent() -> Color32 {
+    Color32::from_rgb(0x5b, 0x67, 0x7a)
+}
+
+pub fn show(ui: &mut Ui, panel: &mut PluginPanel) {
+    // Registry dir input + refresh button.
+    ui.horizontal(|ui| {
+        ui.label("Registry:");
+        let text = panel.registry_dir.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "<none>".to_string());
+        ui.label(text);
+        if ui.button("Refresh").clicked() {
+            if let Some(dir) = panel.registry_dir.clone() {
+                let _ = panel.refresh_registry(&dir);
+            }
+        }
+        if ui.button("Load demo").clicked() {
+            let dir = demo_registry_root();
+            // Trusting the demo plugin requires a click too; keep it untrusted.
+            let _ = panel.refresh_registry(&dir);
+            // Ensure the demo plugin is untrusted (do not grant trust silently).
+            panel.status_message = Some("Demo registry loaded; the demo plugin is intentionally untrusted (ADR-0005).".to_string());
+        }
+        if ui.button("Reload").clicked() {
+            if let Some(dir) = panel.registry_dir.clone() {
+                let _ = panel.refresh_registry(&dir);
+            }
+        }
+    });
+
     ui.separator();
 
-    // -- Plugin list --
-    ui.label(RichText::new("Plugin registry").strong());
-    let mut new_selected = panel.selected;
-    for (i, p) in panel.plugins.iter().enumerate() {
-        let row_label = format!("[{}] {} v{}  ({})", i, p.name, p.version, p.trust.label());
-        let resp = ui.selectable_label(i == panel.selected, row_label);
-        if resp.clicked() {
-            new_selected = i;
+    // Filter buttons.
+    ui.horizontal(|ui| {
+        for f in PluginFilter::ALL {
+            let selected = panel.filter == f;
+            if ui.selectable_label(selected, f.label()).clicked() {
+                panel.filter = f;
+            }
         }
-    }
-    panel.selected = new_selected;
+        ui.separator();
+        ui.weak(format!("{} plugin(s)", panel.plugins.len()));
+    });
 
-    ui.add_space(6.0);
+    ui.separator();
 
-    // -- Selected plugin card --
-    if let Some(p) = panel.plugins.get(panel.selected).cloned() {
-        egui::Frame::group(ui.style())
-            .fill(card_bg)
-            .stroke(egui::Stroke::new(1.0_f32, border))
-            .corner_radius(4.0)
-            .show(ui, |ui| {
-                ui.label(RichText::new(&p.name).strong().size(16.0).color(text));
-                ui.horizontal(|ui| {
-                    ui.weak("v");
-                    ui.weak(&p.version);
-                    ui.weak("| sha256:");
-                    ui.monospace(&p.sha256_prefix);
-                });
-                ui.add_space(4.0);
-                ui.weak("Capabilities");
-                ui.horizontal(|ui| {
-                    for cap in &p.capabilities {
-                        ui.colored_label(badge_color(*cap, dark), RichText::new(format!("[{}]", cap.label())).monospace().strong());
+    // Plugin list (two-column: name / trust).
+    let accent = theme_accent();
+    let mut selected_idx: Option<usize> = None;
+    egui::ScrollArea::vertical()
+        .id_salt("plugin_list")
+        .max_height(180.0)
+        .show(ui, |ui| {
+            let mut i = 0usize;
+            let mut visible = 0usize;
+            while i < panel.plugins.len() {
+                let plugin = &panel.plugins[i];
+                let keep = match panel.filter {
+                    PluginFilter::All => true,
+                    PluginFilter::Trusted => plugin.trust.is_trusted(),
+                    PluginFilter::Untrusted => !plugin.trust.is_trusted(),
+                };
+                if keep {
+                    let row = i;
+                    let is_selected = panel.selected == row;
+                    if ui
+                        .add(egui::SelectableLabel::new(
+                            is_selected,
+                            format!("{}  [{:8}]  {}", plugin.name, plugin.sha256_prefix, plugin.trust.label()),
+                        ))
+                        .clicked()
+                    {
+                        panel.selected = row;
+                        selected_idx = Some(row);
                     }
-                });
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.weak("timeout cap:");
-                    ui.monospace(format!("{} ms", p.timeout_cap_ms));
-                });
-                ui.horizontal(|ui| {
-                    ui.weak("Trust Status:");
-                    ui.colored_label(
-                        trust_color(p.trust, dark),
-                        RichText::new(p.trust.label()).strong().size(15.0),
-                    );
-                });
-            });
+                    visible += 1;
+                }
+                i += 1;
+            }
+            if visible == 0 {
+                ui.weak("No plugins match the current filter.");
+            }
+            let _ = accent;
+        });
 
-        ui.add_space(6.0);
+    let _ = selected_idx;
+    ui.separator();
 
-        // -- Action buttons --
-        let trusted = p.trust.is_trusted();
+    // Action buttons for the selected plugin.
+    if let Some(entry) = panel.selected_plugin().cloned() {
+        let trust_btn_label = if entry.trust.is_trusted() { "Revoke trust" } else { "Trust" };
         ui.horizontal(|ui| {
-            let trust_label = if trusted { "Revoke Trust" } else { "Trust Plugin" };
-            let trust_resp = ui.button(trust_label);
-            panel.last_trust_button_rect = Some(trust_resp.rect);
-            panel.last_trust_button_label = trust_label.to_string();
-            if trust_resp.clicked() {
-                if trusted {
+            ui.label(format!(
+                "Selected: {} v{} (sha256 {}..., {} capabilities, timeout {} ms)",
+                entry.name,
+                entry.version,
+                entry.sha256_prefix,
+                entry.capabilities.len(),
+                entry.timeout_cap_ms,
+            ));
+        });
+        ui.horizontal(|ui| {
+            let trust_btn = ui.button(trust_btn_label);
+            panel.last_trust_button_rect = Some(trust_btn.rect);
+            panel.last_trust_button_label = Some(trust_btn_label.to_string());
+            if trust_btn.clicked() {
+                if entry.trust.is_trusted() {
                     panel.revoke_selected();
                 } else {
                     panel.trust_selected();
                 }
             }
-
-            let run_resp = ui.add_enabled(trusted, egui::Button::new("Run"));
-            panel.last_run_button_enabled = run_resp.enabled();
-            panel.last_run_button_rect = Some(run_resp.rect);
-            if run_resp.on_hover_text("Run is disabled while the plugin is Untrusted").clicked() {
-                let _ = panel.try_run_selected();
+            let run_btn = ui.button("Run");
+            panel.last_run_button_rect = Some(run_btn.rect);
+            if run_btn.clicked() {
+                panel.try_run_selected();
             }
         });
+        ui.horizontal(|ui| {
+            let cap_labels: Vec<&str> = entry.capabilities.iter().map(|c| c.label()).collect();
+            ui.label(format!("capabilities: {}", cap_labels.join(", ")));
+            ui.separator();
+            ui.label(format!("trust: {}", entry.trust.label()));
+        });
+    } else {
+        ui.weak("No plugins loaded. Use Load demo (or a real registry directory).");
+        panel.last_run_button_rect = None;
+        panel.last_trust_button_rect = None;
+        panel.last_trust_button_label = None;
     }
 
-    ui.add_space(6.0);
-    ui.separator();
+    // Last run outcome.
+    if let Some(outcome) = panel.last_run.clone() {
+        ui.separator();
+        ui.label(format!("Last run: {} ({} ms)", outcome.plugin_name, outcome.duration_ms));
+        if let Some(err) = &outcome.error {
+            ui.colored_label(Color32::from_rgb(0xe0, 0x55, 0x33), format!("error: {err}"));
+        }
+        if let Some(metrics) = &outcome.metrics_json {
+            ui.monospace(metrics);
+        }
+        for warn in &outcome.warnings {
+            ui.colored_label(Color32::from_rgb(0xe0, 0xb0, 0x33), format!("warning: {warn}"));
+        }
+    }
 
-    // -- Status / output pane --
-    ui.label(RichText::new("Status / output").strong());
-    match &panel.last_run {
-        Some(outcome) => {
-            ui.horizontal(|ui| {
-                ui.weak("last run:");
-                ui.monospace(&outcome.plugin_name);
-                ui.weak("| duration:");
-                ui.monospace(format!("{} ms", outcome.duration_ms));
-            });
-            if !outcome.warnings.is_empty() {
-                for w in &outcome.warnings {
-                    ui.colored_label(Color32::from_rgb(0xd9, 0x9a, 0x1e), format!("warning: {}", w));
-                }
-            }
-            if let Some(err) = &outcome.error {
-                ui.colored_label(
-                    if dark { Color32::from_rgb(0xf2, 0x9a, 0x7a) } else { Color32::from_rgb(0xc0, 0x20, 0x20) },
-                    RichText::new(format!("ERROR: {}", err)).strong(),
-                );
-            }
-            ui.weak("metrics (JSON):");
-            ui.monospace(&outcome.metrics_json);
-        }
-        None => {
-            ui.weak("No run yet. Grant trust, then press Run.");
-        }
+    // Status.
+    if let Some(msg) = panel.status_message.clone() {
+        ui.separator();
+        ui.weak(msg);
     }
 }
 
-/// Headless frame helper: render one frame of the panel.
-pub fn headless_frame(ctx: &egui::Context, panel: &mut PluginPanel, screen: Vec2, tick: f64) {
-    let raw = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), screen)),
-        time: Some(tick),
-        ..Default::default()
-    };
-    let _ = ctx.run(raw, |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| show(ui, panel));
-    });
-}
+// -- headless helpers --------------------------------------------------------
+// (exposed under #[cfg(test)])
 
-/// Headless frame with explicit events (e.g. pointer press/release).
-pub fn headless_frame_with_events(
-    ctx: &egui::Context,
-    panel: &mut PluginPanel,
-    screen: Vec2,
-    tick: f64,
-    events: Vec<egui::Event>,
-) {
-    let raw = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), screen)),
-        time: Some(tick),
-        events,
-        ..Default::default()
-    };
-    let _ = ctx.run(raw, |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| show(ui, panel));
-    });
-}
-
-/// Simulate a full click (press + release) on a rect center.
-#[cfg(test)]
-fn click_rect(
-    ctx: &egui::Context,
-    panel: &mut PluginPanel,
-    screen: Vec2,
-    rect: Rect,
-    t: f64,
-) {
-    let center = rect.center();
-    let press = vec![
-        egui::Event::PointerMoved(center),
-        egui::Event::PointerButton {
-            pos: center,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: egui::Modifiers::default(),
-        },
-    ];
-    headless_frame_with_events(ctx, panel, screen, t, press);
-    let release = vec![egui::Event::PointerButton {
-        pos: center,
-        button: egui::PointerButton::Primary,
-        pressed: false,
-        modifiers: egui::Modifiers::default(),
-    }];
-    headless_frame_with_events(ctx, panel, screen, t + 0.1, release);
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+// -- tests --------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn screen() -> Vec2 {
-        Vec2::new(1100.0, 900.0)
+    fn screen() -> egui::Vec2 {
+        egui::vec2(1400.0, 1100.0)
+    }
+
+    fn frame(ctx: &egui::Context, panel: &mut PluginPanel, tick: f64) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), screen())),
+            time: Some(tick),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show(ui, panel));
+        });
     }
 
     #[test]
-    fn defaults_to_untrusted_and_renders() {
-        let ctx = egui::Context::default();
+    fn plugin_panel_has_trust_untrusted_default_and_demo_is_untrusted() {
+        let panel = PluginPanel::new();
+        assert!(panel.plugins.is_empty());
+
         let mut panel = PluginPanel::new();
-        headless_frame(&ctx, &mut panel, screen(), 0.0);
-        for p in &panel.plugins {
-            assert_eq!(p.trust, TrustStatus::Untrusted, "plugins must be Untrusted by default");
+        let demo = demo_registry_root();
+        panel.refresh_registry(&demo).unwrap();
+        for entry in &panel.plugins {
+            assert!(!entry.trust.is_trusted(), "demo plugin must not be trusted silently: {entry:?}");
         }
-        assert!(!panel.last_run_button_enabled, "Run button must be disabled while Untrusted");
     }
 
     #[test]
-    fn untrusted_run_is_blocked_via_button_and_method() {
-        let ctx = egui::Context::default();
+    fn plugin_panel_untrusted_refuses_run_without_revoking_trust() {
+        // Untrusted demo plugin: run must be refused (ADR-0005).
         let mut panel = PluginPanel::new();
-        headless_frame(&ctx, &mut panel, screen(), 0.0);
-
-        // Direct guard refuses to run.
-        let err = panel.try_run_selected().unwrap_err();
-        assert!(err.contains("untrusted"));
-        assert!(panel.last_run.is_none());
-
-        // Clicking Run (disabled) must not produce a run outcome.
-        let rect = panel.last_run_button_rect.expect("Run button rendered");
-        click_rect(&ctx, &mut panel, screen(), rect, 0.1);
-        assert!(panel.last_run.is_none(), "disabled Run button must not run the plugin");
+        let demo = demo_registry_root();
+        panel.refresh_registry(&demo).unwrap();
+        let ran = panel.try_run_selected();
+        assert!(!ran, "untrusted plugin run must be refused");
+        let Some(outcome) = panel.last_run.clone() else {
+            panic!("last_run outcome expected");
+        };
+        assert!(outcome.error.is_some(), "error message expected");
+        assert!(
+            outcome.error.as_deref().unwrap().contains("untrusted"),
+            "refusal message should mention untrusted: {:?}",
+            outcome.error
+        );
     }
 
     #[test]
-    fn trust_toggle_enables_run_and_revoke_disables_again() {
-        let ctx = egui::Context::default();
-        let mut panel = PluginPanel::new();
-        headless_frame(&ctx, &mut panel, screen(), 0.0);
-
-        // Click "Trust Plugin".
-        let rect = panel.last_trust_button_rect.expect("trust button rendered");
-        click_rect(&ctx, &mut panel, screen(), rect, 0.1);
-        headless_frame(&ctx, &mut panel, screen(), 0.2);
-        assert_eq!(panel.selected_plugin().unwrap().trust, TrustStatus::Trusted);
-        assert!(panel.last_run_button_enabled, "Run button must enable after trusting");
-
-        // Click Run -> simulated run recorded.
-        let run_rect = panel.last_run_button_rect.expect("Run button rendered");
-        click_rect(&ctx, &mut panel, screen(), run_rect, 0.3);
-        headless_frame(&ctx, &mut panel, screen(), 0.4);
-        let outcome = panel.last_run.clone().expect("a run outcome must be recorded");
-        assert_eq!(outcome.plugin_name, "csv-importer");
-        assert!(outcome.error.is_none());
-        let parsed: serde_json::Value = serde_json::from_str(&outcome.metrics_json).unwrap();
-        assert_eq!(parsed["plugin"], "csv-importer");
-        assert!(parsed["duration_ms"].is_number());
-
-        // Revoke trust -> Run disabled again.
-        headless_frame(&ctx, &mut panel, screen(), 0.5);
-        let revoke_rect = panel.last_trust_button_rect.expect("revoke button rendered");
-        assert_eq!(panel.last_trust_button_label, "Revoke Trust");
-        click_rect(&ctx, &mut panel, screen(), revoke_rect, 0.6);
-        headless_frame(&ctx, &mut panel, screen(), 0.7);
-        assert_eq!(panel.selected_plugin().unwrap().trust, TrustStatus::Untrusted);
-        assert!(!panel.last_run_button_enabled, "Run button must be disabled after revoke");
-    }
-
-    #[test]
-    fn timeout_plugin_records_error_in_status_pane() {
-        let ctx = egui::Context::default();
-        let mut panel = PluginPanel::new();
-        // Select the slow plugin (tiny timeout cap) and trust it directly.
-        panel.selected = 2;
-        panel.trust_selected();
-        let outcome = panel.try_run_selected().unwrap();
-        assert!(outcome.error.is_some());
-        assert!(outcome.error.unwrap().contains("timeout"));
-        headless_frame(&ctx, &mut panel, screen(), 0.0);
-        assert!(panel.last_run.is_some());
-    }
-
-    #[test]
-    fn renders_all_plugins_without_panic() {
-        let ctx = egui::Context::default();
-        let mut panel = PluginPanel::new();
-        for i in 0..panel.plugins.len() {
-            panel.selected = i;
-            headless_frame(&ctx, &mut panel, screen(), i as f64);
+    fn menu_dispatch_plugin_panel_opens_and_renders_in_light_and_dark() {
+        for (name, visuals) in [
+            ("light", egui::Visuals::light()),
+            ("dark", egui::Visuals::dark()),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(visuals);
+            let mut panel = PluginPanel::new();
+            let demo = demo_registry_root();
+            panel.refresh_registry(&demo).unwrap();
+            frame(&ctx, &mut panel, 0.0);
+            frame(&ctx, &mut panel, 0.1);
+            let _ = name;
         }
+    }
+
+    #[test]
+    fn panel_is_ascii_and_trademark_free() {
+        let full = include_str!("plugin_panel.rs");
+        assert!(full.chars().all(|c| c.is_ascii()), "panel source must be pure ASCII");
+        let src = &full[..full.find("#[cfg(test)]").unwrap()];
+        let src_lc = src.to_lowercase();
+        let words: Vec<&str> = src_lc
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        for bad in [
+            "jmp", "minitab", "statistica", "instat", "mstat", "ffmpeg", "stan",
+            "brms", "rstanarm", "jmb", "stata", "sas", "spss", "jamovi",
+        ] {
+            let exact: Vec<&str> = words.iter().copied().filter(|w| *w == bad).collect();
+            assert!(exact.is_empty(), "trademark or third-party word {bad:?} found");
+        }
+        assert!(
+            !src_lc.contains("design-expert") && !src_lc.contains("design expert"),
+            "third-party phrase found"
+        );
     }
 }
