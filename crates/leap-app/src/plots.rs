@@ -1043,16 +1043,11 @@ impl InteractiveGraphBuilder {
         } else {
             Color32::from_rgb(0x9a, 0xa3, 0xaf)
         };
-        let legend_text = if dark { Color32::from_rgb(0xe0, 0xe4, 0xea) } else { Color32::from_rgb(0x3c, 0x42, 0x4b) };
-        let _ = legend_text;
-
         let group_colors = builder_group_colors(&points);
         let color_keys: Vec<String> = group_colors.iter().map(|(k, _)| k.clone()).collect();
-        let use_box = spec.layer == crate::report::GraphLayer::Box;
-        let _ = use_box;
 
         if wrap_levels.len() <= 1 {
-            self.render_one_plot(ui, panel, &points, None, 0, dark, line_color, faint_color, selection, spec.layer, &color_keys, &group_colors);
+            self.render_one_plot(ui, panel, &points, 0, dark, line_color, faint_color, selection, spec.layer, &color_keys, &group_colors);
         } else {
             let row_count = wrap_levels.len().div_ceil(2);
             for r in 0..row_count {
@@ -1068,7 +1063,7 @@ impl InteractiveGraphBuilder {
                                     .filter(|p| p.wrap_key == level)
                                     .cloned()
                                     .collect();
-                                self.render_one_plot(ui, panel, &facet, level.as_deref(), idx, dark, line_color, faint_color, selection, spec.layer, &color_keys, &group_colors);
+                                self.render_one_plot(ui, panel, &facet, idx, dark, line_color, faint_color, selection, spec.layer, &color_keys, &group_colors);
                             });
                         }
                     }
@@ -1082,7 +1077,6 @@ impl InteractiveGraphBuilder {
         ui: &mut egui::Ui,
         panel: &mut crate::report::GraphBuilderPanel,
         facet: &[BuilderPoint],
-        _level: Option<&str>,
         idx: usize,
         dark: bool,
         line_color: Color32,
@@ -1389,7 +1383,6 @@ impl InteractiveGraphBuilder {
                 painter.rect_stroke(rect, 2.0, Stroke::new(1.5_f32, BRUSH_STROKE_COLOR), egui::StrokeKind::Inside);
             }
         }
-        let _ = dark;
     }
 
     fn apply_brush_builder(&mut self, points: &[(f64, f64, RowId)], selection: &mut leap_core::SelectionSet) {
@@ -1559,6 +1552,58 @@ mod builder_tests {
             circle_count >= 28,
             "expected each visible point rendered in a facet, got {} circles",
             circle_count
+        );
+    }
+
+    #[test]
+    fn builder_drag_brush_selects_inside_rect_and_click_clears() {
+        let columns = test_columns();
+        let rows = test_rows(20);
+        let row_ids: Vec<u64> = (0..20u64).collect();
+        let states = test_states(20, &[], &[], &[]);
+        let mut builder = InteractiveGraphBuilder::new();
+        let mut panel = panel_with_xy();
+        panel.set_layer(crate::report::GraphLayer::Scatter);
+        let mut selection = SelectionSet::new();
+
+        let prepped = builder_prep_rows(&panel, &columns, &rows, &row_ids, &states);
+        let brush_points: Vec<(f64, f64, RowId)> =
+            prepped.iter().map(|p| (p.x, p.y, p.row_id)).collect();
+
+        // Drag from (2,4) to (6,0): selects exactly the records inside.
+        builder.brush_start = Some((2.0, 4.0));
+        builder.brush_end = Some((6.0, 0.0));
+        builder.apply_brush_builder(&brush_points, &mut selection);
+
+        let mut expected: Vec<RowId> = prepped
+            .iter()
+            .filter(|p| (2.0..=6.0).contains(&p.x) && (0.0..=4.0).contains(&p.y))
+            .map(|p| p.row_id)
+            .collect();
+        expected.sort();
+        let mut got: Vec<RowId> = selection.iter().collect();
+        got.sort();
+        assert_eq!(got, expected, "drag rect must select exactly the enclosed rows");
+        assert!(!got.is_empty(), "the test rect must enclose at least one row");
+        assert!(builder.brush_start.is_none(), "brush state must reset after apply");
+        assert!(builder.brush_end.is_none());
+
+        // A degenerate (zero-area) drag behaves like a plain click: clears.
+        builder.brush_start = Some((5.0, 5.0));
+        builder.brush_end = Some((5.0, 5.0));
+        builder.apply_brush_builder(&brush_points, &mut selection);
+        assert!(selection.is_empty(), "degenerate drag clears the selection");
+
+        // In-flight brush rect is painted over the canvas while dragging.
+        builder.brush_start = Some((0.0, 0.0));
+        builder.brush_end = Some((10.0, 5.0));
+        let output = run_builder_headless(
+            &mut builder, &mut panel, &columns, &rows, &row_ids, &states, &mut selection,
+        );
+        assert!(!output.shapes.is_empty(), "in-flight brush must render");
+        assert!(
+            builder.brush_start.is_some(),
+            "render must not cancel an in-flight brush"
         );
     }
 
