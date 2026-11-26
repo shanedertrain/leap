@@ -924,55 +924,82 @@ impl InteractiveGraphBuilder {
             }
         });
 
-        ui.horizontal(|ui| {
-            // Left column palette (~185px).
+        ui.separator();
+        let total_w = ui.available_width();
+        let left_w = 178.0_f32;
+        let right_zones_w = 165.0_f32;
+        let canvas_w = (total_w - left_w - right_zones_w - 32.0).clamp(320.0, 620.0);
+
+        ui.horizontal_top(|ui| {
+            // Left column palette (~178px).
             ui.vertical(|ui| {
+                ui.set_min_width(left_w);
+                ui.set_max_width(left_w);
                 ui.strong("Columns");
-                ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search"));
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                    let query = self.search.to_lowercase();
-                    for col in columns {
-                        if !query.is_empty() && !col.name.to_lowercase().contains(&query) {
-                            continue;
-                        }
-                        let swatch_color = match col.modeling_type {
-                            leap_core::ModelingType::Continuous => Color32::from_rgb(0x2a, 0x9d, 0x8f),
-                            leap_core::ModelingType::Ordinal => Color32::from_rgb(0xe9, 0xa1, 0x3b),
-                            leap_core::ModelingType::Nominal => Color32::from_rgb(0x7b, 0x61, 0xff),
-                        };
-                        ui.horizontal(|ui| {
-                            let (rect, _r) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                            ui.painter().circle_filled(rect.center(), 5.0, swatch_color);
-                            if ui.button(&col.name).clicked() {
-                                self.assign_column(panel, col.name.clone());
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .desired_width(left_w - 8.0)
+                        .hint_text("Search"),
+                );
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("gb_columns_scroll")
+                    .auto_shrink([false, false])
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        let query = self.search.to_lowercase();
+                        for col in columns {
+                            if !query.is_empty() && !col.name.to_lowercase().contains(&query) {
+                                continue;
                             }
-                        });
-                    }
-                });
+                            let swatch_color = match col.modeling_type {
+                                leap_core::ModelingType::Continuous => Color32::from_rgb(0x2a, 0x9d, 0x8f),
+                                leap_core::ModelingType::Ordinal => Color32::from_rgb(0xe9, 0xa1, 0x3b),
+                                leap_core::ModelingType::Nominal => Color32::from_rgb(0x7b, 0x61, 0xff),
+                            };
+                            ui.horizontal(|ui| {
+                                let (rect, _r) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                                ui.painter().circle_filled(rect.center(), 4.5, swatch_color);
+                                if ui.button(&col.name).clicked() {
+                                    self.assign_column(panel, col.name.clone());
+                                }
+                            });
+                        }
+                    });
             });
 
             ui.separator();
 
-            // Right spatial canvas.
+            // Center spatial canvas (explicit width so Color/Wrap never clip).
             ui.vertical(|ui| {
+                ui.set_min_width(canvas_w);
+                ui.set_max_width(canvas_w);
                 ui.horizontal(|ui| {
                     self.drop_zone(ui, panel, BuilderRole::Y);
                 });
+                self.render_canvas(ui, panel, columns, rows, row_ids, row_states, selection, canvas_w);
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        self.render_canvas(ui, panel, columns, rows, row_ids, row_states, selection);
-                        ui.horizontal(|ui| {
-                            self.drop_zone(ui, panel, BuilderRole::X);
-                        });
-                    });
-                    ui.vertical(|ui| {
-                        self.drop_zone(ui, panel, BuilderRole::Color);
-                        self.drop_zone(ui, panel, BuilderRole::Wrap);
-                    });
+                    self.drop_zone(ui, panel, BuilderRole::X);
                 });
                 if let Some(msg) = self.status_message.clone() {
                     ui.weak(msg);
                 }
+            });
+
+            ui.separator();
+
+            // Right drop-zones (Color / Wrap).
+            ui.vertical(|ui| {
+                ui.set_min_width(right_zones_w);
+                ui.strong("Roles");
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    self.drop_zone(ui, panel, BuilderRole::Color);
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    self.drop_zone(ui, panel, BuilderRole::Wrap);
+                });
             });
         });
     }
@@ -1024,6 +1051,7 @@ impl InteractiveGraphBuilder {
         row_ids: &[u64],
         row_states: &[leap_core::RowStateFlags],
         selection: &mut leap_core::SelectionSet,
+        canvas_w: f32,
     ) {
         let spec = panel.build_spec();
         if !spec.is_valid() {
@@ -1047,8 +1075,9 @@ impl InteractiveGraphBuilder {
         let color_keys: Vec<String> = group_colors.iter().map(|(k, _)| k.clone()).collect();
 
         if wrap_levels.len() <= 1 {
-            self.render_one_plot(ui, panel, &points, 0, dark, line_color, faint_color, selection, spec.layer, &color_keys, &group_colors);
+            self.render_one_plot(ui, panel, &points, 0, dark, line_color, faint_color, selection, spec.layer, &color_keys, &group_colors, canvas_w);
         } else {
+            let facet_w = ((canvas_w - 12.0) * 0.5).max(180.0);
             let row_count = wrap_levels.len().div_ceil(2);
             for r in 0..row_count {
                 ui.horizontal(|ui| {
@@ -1063,7 +1092,7 @@ impl InteractiveGraphBuilder {
                                     .filter(|p| p.wrap_key == level)
                                     .cloned()
                                     .collect();
-                                self.render_one_plot(ui, panel, &facet, idx, dark, line_color, faint_color, selection, spec.layer, &color_keys, &group_colors);
+                                self.render_one_plot(ui, panel, &facet, idx, dark, line_color, faint_color, selection, spec.layer, &color_keys, &group_colors, facet_w);
                             });
                         }
                     }
@@ -1085,6 +1114,7 @@ impl InteractiveGraphBuilder {
         layer: crate::report::GraphLayer,
         color_keys: &[String],
         group_colors: &[(String, Color32)],
+        plot_w: f32,
     ) {
         let x_name = panel.x_col.clone().unwrap_or_default();
         let y_name = panel.y_col.clone().unwrap_or_default();
@@ -1102,8 +1132,8 @@ impl InteractiveGraphBuilder {
             .collect();
 
         let mut plot = Plot::new(format!("builder_canvas_{idx}"))
-            .height(300.0)
-            .min_size(egui::vec2(240.0, 300.0))
+            .width(plot_w)
+            .height(330.0)
             .allow_drag(false)
             .allow_boxed_zoom(false)
             .allow_double_click_reset(false)

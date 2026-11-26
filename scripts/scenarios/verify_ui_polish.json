@@ -18,36 +18,21 @@
     },
     {
       "action": "select_rows",
-      "rows": [
-        0,
-        1,
-        2,
-        3,
-        4,
-        5
-      ]
+      "rows": [0, 1, 2, 3, 4, 5]
     },
     {
       "action": "exclude_selected"
     },
     {
       "action": "select_rows",
-      "rows": [
-        6,
-        7,
-        8
-      ]
+      "rows": [6, 7, 8]
     },
     {
       "action": "label_selected"
     },
     {
       "action": "select_rows",
-      "rows": [
-        9,
-        10,
-        11
-      ]
+      "rows": [9, 10, 11]
     },
     {
       "action": "hide_selected"
@@ -69,34 +54,21 @@
     },
     {
       "action": "run_launch",
-      "platform": "fit_y_by_x",
-      "y": [
-        "yield_pct"
-      ],
-      "x": [
-        "temperature_c"
-      ]
+      "platform": "distribution",
+      "y": ["yield_pct"]
     },
     {
       "action": "run_launch",
-      "platform": "distribution",
-      "y": [
-        "yield_pct"
-      ]
+      "platform": "fit_y_by_x",
+      "y": ["yield_pct"],
+      "x": ["temperature_c"]
     },
     {
       "action": "tile_windows"
     },
     {
       "action": "select_rows",
-      "rows": [
-        12,
-        13,
-        14,
-        15,
-        16,
-        17
-      ]
+      "rows": [12, 13, 14, 15, 16, 17]
     },
     {
       "action": "wait_frames",
@@ -109,6 +81,25 @@
     {
       "action": "screenshot",
       "path": "/tmp/leap-ui-polish-verify/polish_02_multi_reports_brushing.png"
+    },
+    {
+      "action": "trigger_report_action",
+      "action_name": "save_residuals"
+    },
+    {
+      "action": "trigger_report_action",
+      "action_name": "save_script_to_table"
+    },
+    {
+      "action": "trigger_report_action",
+      "action_name": "export_json"
+    },
+    {
+      "action": "trigger_report_action",
+      "action_name": "export_svg"
+    },
+    {
+      "action": "close_reports"
     },
     {
       "action": "set_theme",
@@ -133,6 +124,10 @@
     {
       "action": "screenshot",
       "path": "/tmp/leap-ui-polish-verify/polish_03_graph_builder_dark.png"
+    },
+    {
+      "action": "set_graph_builder",
+      "open": false
     },
     {
       "action": "open_engineering_tab",
@@ -162,6 +157,18 @@
       "path": "/tmp/leap-ui-polish-verify/polish_04_doe_make_table.png"
     },
     {
+      "action": "open_engineering_tab",
+      "tab": "none"
+    },
+    {
+      "action": "load_demo"
+    },
+    {
+      "action": "fit_ols",
+      "x": "temperature_c",
+      "y": "yield_pct"
+    },
+    {
       "action": "set_theme",
       "theme": "light"
     },
@@ -180,22 +187,6 @@
     {
       "action": "screenshot",
       "path": "/tmp/leap-ui-polish-verify/polish_05_modern_docked_parity.png"
-    },
-    {
-      "action": "trigger_report_action",
-      "action_name": "export_json"
-    },
-    {
-      "action": "trigger_report_action",
-      "action_name": "export_svg"
-    },
-    {
-      "action": "trigger_report_action",
-      "action_name": "save_residuals"
-    },
-    {
-      "action": "wait_frames",
-      "count": 3
     },
     {
       "action": "dump_state",

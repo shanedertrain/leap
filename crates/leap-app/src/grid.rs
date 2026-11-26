@@ -345,66 +345,122 @@ impl Grid {
     }
 
     fn render_grid(&mut self, ui: &mut egui::Ui) {
-        // Header row: column name + ModelingType + Units.
+        // Header row: pixel-aligned with body rows (`gutter_header_w()`).
         let available = ui.available_width();
         let cols = self.data.column_count();
+        let gutter_w = gutter_header_w();
         let col_w = if cols == 0 {
             0.0
         } else {
-            available / cols as f32
+            (available - gutter_w).max(0.0) / cols as f32
         };
         let dark_mode = ui.visuals().dark_mode;
+        let divider_color = if dark_mode {
+            egui::Color32::from_gray(52)
+        } else {
+            egui::Color32::from_gray(216)
+        };
         let mut pending: Vec<GridHeaderAction> = Vec::new();
-        ui.horizontal(|ui| {
-            // Row-number gutter header.
-            ui.allocate_ui(egui::vec2(gutter_header_w(), 24.0), |ui| {
-                ui.label("row").widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Row number column")
-                });
+
+        let (hdr_row_rect, _) =
+            ui.allocate_exact_size(egui::vec2(available, 26.0), egui::Sense::hover());
+        let hdr_bg = if dark_mode {
+            egui::Color32::from_rgb(36, 37, 43)
+        } else {
+            egui::Color32::from_rgb(236, 239, 244)
+        };
+        ui.painter()
+            .rect_filled(hdr_row_rect, egui::CornerRadius::ZERO, hdr_bg);
+
+        // Row-number gutter header.
+        let gutter_rect = egui::Rect::from_min_size(
+            hdr_row_rect.left_top(),
+            egui::vec2(gutter_w.min(available), hdr_row_rect.height()),
+        );
+        let gutter_resp = ui.interact(
+            gutter_rect,
+            ui.id().with("grid_hdr_gutter"),
+            egui::Sense::hover(),
+        );
+        ui.painter().with_clip_rect(gutter_rect).text(
+            egui::pos2(gutter_rect.left() + 6.0, gutter_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "row",
+            egui::FontId::proportional(11.0),
+            ui.visuals().weak_text_color(),
+        );
+        gutter_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Row number column")
+        });
+
+        let hdr_body_left = hdr_row_rect.left() + gutter_w;
+        for (col_idx, meta) in self.data.columns.iter().enumerate() {
+            let units = meta.units.as_deref().unwrap_or("-");
+            let ty = modeling_type_label(meta.modeling_type);
+            let header_text = if units != "-" && col_w >= 135.0 {
+                format!("{} ({})", meta.name, units)
+            } else {
+                meta.name.clone()
+            };
+            let a11y = format!("Column {}, modeling type {}, units {}", meta.name, ty, units);
+            let dot_color = match meta.modeling_type {
+                ModelingType::Continuous => {
+                    if dark_mode { egui::Color32::from_rgb(64, 200, 190) } else { egui::Color32::from_rgb(0, 120, 112) }
+                }
+                ModelingType::Ordinal => {
+                    if dark_mode { egui::Color32::from_rgb(255, 190, 80) } else { egui::Color32::from_rgb(150, 95, 10) }
+                }
+                ModelingType::Nominal => {
+                    if dark_mode { egui::Color32::from_rgb(205, 150, 255) } else { egui::Color32::from_rgb(95, 40, 160) }
+                }
+            };
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(hdr_body_left + col_idx as f32 * col_w, hdr_row_rect.top()),
+                egui::vec2(col_w, hdr_row_rect.height()),
+            );
+            let resp = ui.interact(
+                rect,
+                ui.id().with(("grid_hdr_col", col_idx)),
+                egui::Sense::click(),
+            );
+            let painter = ui.painter();
+            painter.line_segment(
+                [rect.left_top(), rect.left_bottom()],
+                egui::Stroke::new(1.0_f32, divider_color),
+            );
+            painter.circle_filled(rect.left_center() + egui::vec2(8.0, 0.0), 3.5, dot_color);
+            let menu_w = 20.0_f32;
+            let label_clip = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 16.0, rect.top()),
+                egui::pos2((rect.right() - menu_w - 2.0).max(rect.left() + 16.0), rect.bottom()),
+            );
+            painter.with_clip_rect(label_clip).text(
+                egui::pos2(label_clip.left(), rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                header_text,
+                egui::FontId::proportional(12.0),
+                ui.visuals().text_color(),
+            );
+            let resp = resp.on_hover_text(a11y.clone());
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Label, true, a11y.clone())
             });
-            for (col_idx, meta) in self.data.columns.iter().enumerate() {
-                let units = meta.units.as_deref().unwrap_or("-");
-                let ty = modeling_type_label(meta.modeling_type);
-                let header_text = format!("{}  {}  {}", meta.name, ty, units);
-                let a11y = format!("Column {}, modeling type {}, units {}", meta.name, ty, units);
-                let dot_color = match meta.modeling_type {
-                    ModelingType::Continuous => {
-                        if dark_mode { egui::Color32::from_rgb(64, 200, 190) } else { egui::Color32::from_rgb(0, 120, 112) }
-                    }
-                    ModelingType::Ordinal => {
-                        if dark_mode { egui::Color32::from_rgb(255, 190, 80) } else { egui::Color32::from_rgb(150, 95, 10) }
-                    }
-                    ModelingType::Nominal => {
-                        if dark_mode { egui::Color32::from_rgb(205, 150, 255) } else { egui::Color32::from_rgb(95, 40, 160) }
-                    }
-                };
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(col_w, 24.0), egui::Sense::click());
-                let painter = ui.painter();
-                painter.circle_filled(rect.left_center() + egui::vec2(8.0, 0.0), 4.0, dot_color);
-                painter.text(
-                    egui::pos2(rect.left() + 18.0, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    header_text,
-                    egui::FontId::proportional(12.0),
-                    ui.visuals().text_color(),
-                );
-                resp.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, a11y.clone())
-                });
-                resp.context_menu(|ui| header_menu_items(ui, col_idx, &mut pending));
-                // Visible, clickable header menu affordance in addition to the
-                // right-click context menu above.
+            resp.context_menu(|ui| header_menu_items(ui, col_idx, &mut pending));
+            // Visible, clickable header menu affordance pinned to the right edge.
+            if col_w >= 36.0 {
                 let menu_rect = egui::Rect::from_min_max(
-                    egui::pos2(rect.right() - 18.0, rect.top() + 3.0),
+                    egui::pos2(rect.right() - menu_w, rect.top() + 3.0),
                     egui::pos2(rect.right() - 2.0, rect.bottom() - 3.0),
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(menu_rect), |ui| {
-                    ui.menu_button("v", |ui| {
-                        header_menu_items(ui, col_idx, &mut pending);
+                    ui.push_id(("grid_hdr_menu_btn", col_idx), |ui| {
+                        ui.menu_button("v", |ui| {
+                            header_menu_items(ui, col_idx, &mut pending);
+                        });
                     });
                 });
             }
-        });
+        }
         self.pending_header_actions.extend(pending);
         ui.separator();
 
@@ -571,12 +627,17 @@ impl Grid {
 
                     for col in 0..cols {
                         rendered_cells += 1;
+                        let col_left = body_left + col as f32 * col_width;
+                        painter.line_segment(
+                            [
+                                egui::pos2(col_left, resp.rect.top()),
+                                egui::pos2(col_left, resp.rect.bottom()),
+                            ],
+                            egui::Stroke::new(1.0_f32, divider_color),
+                        );
                         let cell_rect = egui::Rect::from_min_size(
-                            egui::pos2(
-                                body_left + col as f32 * col_width + 4.0,
-                                resp.rect.top() + 2.0,
-                            ),
-                            egui::vec2(col_width - 8.0, ROW_HEIGHT - 4.0),
+                            egui::pos2(col_left + 10.0, resp.rect.top() + 2.0),
+                            egui::vec2((col_width - 20.0).max(4.0), ROW_HEIGHT - 4.0),
                         );
                         let edited_here =
                             capture.as_ref().map(|e| e.row == row && e.col == col).unwrap_or(false);
@@ -609,7 +670,7 @@ impl Grid {
                             } else {
                                 cell_text_color
                             };
-                            ui.painter().text(
+                            ui.painter().with_clip_rect(cell_rect).text(
                                 pos,
                                 align,
                                 txt,
@@ -1122,7 +1183,7 @@ mod tests {
                     }
                 }
                 egui::Shape::Text(text) => {
-                    if text.galley.text() == needle {
+                    if found.is_none() && text.galley.text() == needle {
                         let size = text.galley.size();
                         *found = Some(text.pos + egui::vec2(size.x * 0.5, size.y * 0.5));
                     }
@@ -1185,7 +1246,7 @@ mod tests {
         let mut grid = Grid::new(synthetic_grid(5));
         let out = headless_frame(&ctx, &mut grid, screen(), 0.0);
         // The header text starts just right of the modeling-type indicator dot.
-        let header = painted_text_center(&out, "x  continuous  unit")
+        let header = painted_text_center(&out, "x (unit)")
             .expect("column header text must be painted");
         let events = vec![
             egui::Event::PointerMoved(header),

@@ -268,6 +268,9 @@ pub struct LeapApp {
     interactive_gb: plots::InteractiveGraphBuilder,
     /// Stacking mode for open report windows (cascade or tiled).
     report_layout: ReportLayout,
+    /// One-shot flag telling `render_report_windows` to force `current_pos`
+    /// so `tile_open_reports()` repositions already-open windows side-by-side.
+    report_layout_dirty: bool,
     /// Report window id most recently focused via the quick toolbar.
     focused_report: Option<u64>,
     /// Optional dataset label (e.g. DOE design name) shown in the sidebar.
@@ -403,6 +406,7 @@ impl LeapApp {
             next_report_window_id: 1,
             interactive_gb: plots::InteractiveGraphBuilder::new(),
             report_layout: ReportLayout::default(),
+            report_layout_dirty: false,
             focused_report: None,
             dataset_label: None,
             status_message: None,
@@ -1802,12 +1806,12 @@ impl LeapApp {
         let n_total: usize = matrix.iter().map(|r| r.iter().sum::<usize>()).sum();
         let mut stats: Vec<(String, String)> = vec![
             ("n".to_string(), n_total.to_string()),
-            ("table".to_string(), format!("{} × {}", x_labels.len(), y_labels.len())),
+            ("table".to_string(), format!("{} x {}", x_labels.len(), y_labels.len())),
         ];
         let matrix_f: Vec<Vec<f64>> = matrix.iter().map(|r| r.iter().map(|&v| v as f64).collect()).collect();
         if let Ok(table) = leap_stats::contingency::ContingencyTable::new(matrix_f) {
             if let Ok(chi) = table.chi_square() {
-                stats.push(("χ²".to_string(), format!("{:.4}", chi.statistic)));
+                stats.push(("Chi^2".to_string(), format!("{:.4}", chi.statistic)));
                 stats.push(("df".to_string(), format!("{:.1}", chi.df)));
                 stats.push(("p".to_string(), format!("{:.4}", chi.p_value)));
             }
@@ -3183,6 +3187,7 @@ impl LeapApp {
     /// Arrange open report windows side-by-side (tiled).
     pub fn tile_open_reports(&mut self) {
         self.report_layout = ReportLayout::Tiled;
+        self.report_layout_dirty = true;
     }
 
     /// Close every open floating report window.
@@ -3614,29 +3619,18 @@ impl LeapApp {
             self.focused_report = Some(id);
         }
 
-        // Full-width central grid (no permanent right rail).
+        // Full-width central grid (no permanent right rail; Undo/Redo live in Quick Toolbar).
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("Undo").clicked() {
-                    self.undo();
-                }
-                if ui.button("Redo").clicked() {
-                    self.redo();
-                }
-                if ui.button("Fit OLS").clicked() {
-                    if let (Some(x), Some(y)) = (self.x_col.clone(), self.y_col.clone()) {
-                        let _ = self.fit_ols(&x, &y);
-                    }
-                }
-                if self.analysis.refit_requested {
-                    let _ = self.refit_if_stale();
-                    self.analysis.reset_refit_request();
-                }
-                if let Some(ref msg) = self.status_message {
-                    ui.weak(format!("· {msg}"));
-                }
-            });
-            ui.separator();
+            if self.analysis.refit_requested {
+                let _ = self.refit_if_stale();
+                self.analysis.reset_refit_request();
+            }
+            if let Some(ref msg) = self.status_message {
+                ui.horizontal(|ui| {
+                    ui.weak(msg);
+                });
+                ui.separator();
+            }
             self.grid.show_in_ui(ui);
         });
 
@@ -3649,17 +3643,23 @@ impl LeapApp {
         if self.report_windows.is_empty() { return; }
         let screen = ctx.screen_rect();
         let open_count = self.report_windows.iter().filter(|w| w.open).count().max(1);
-        let w_width = (screen.width() * 0.34).clamp(420.0, 620.0);
-        let w_height = (screen.height() * 0.62).clamp(360.0, 520.0);
+        let left_margin = 268.0_f32.min(screen.width() * 0.24);
+        let avail_w = (screen.width() - left_margin - 24.0).max(400.0);
+        let gap = 16.0_f32;
+        let tile_w = ((avail_w - gap * (open_count.saturating_sub(1)) as f32) / open_count as f32)
+            .clamp(380.0, 580.0);
+        let w_width = match self.report_layout {
+            ReportLayout::Tiled => tile_w,
+            ReportLayout::Cascade => (screen.width() * 0.34).clamp(420.0, 620.0),
+        };
+        let w_height = (screen.height() * 0.62).clamp(380.0, 560.0);
+        let force_pos = self.report_layout_dirty;
         let ids: Vec<u64> = self.report_windows.iter().filter(|w| w.open).map(|w| w.id).collect();
         for (i, id) in ids.iter().enumerate() {
             let idx = self.report_windows.iter().position(|w| w.id == *id).unwrap();
             let (x, y) = match self.report_layout {
-                ReportLayout::Tiled => {
-                    let col_w = (screen.width() - 24.0).max(w_width) / open_count as f32;
-                    (12.0 + i as f32 * col_w, 46.0)
-                }
-                ReportLayout::Cascade => (36.0 + i as f32 * 34.0, 54.0 + i as f32 * 36.0),
+                ReportLayout::Tiled => (left_margin + i as f32 * (tile_w + gap), 84.0),
+                ReportLayout::Cascade => (left_margin + i as f32 * 36.0, 84.0 + i as f32 * 36.0),
             };
             let title_for_window = self.report_windows[idx].title.clone();
             let mut open = self.report_windows[idx].open;
@@ -3667,25 +3667,28 @@ impl LeapApp {
             let states = self.row_states.clone();
             let ids_vec = self.ids.clone();
             let mut focus_after: Option<u64> = None;
-            egui::Window::new(&title_for_window)
+            let mut win = egui::Window::new(&title_for_window)
                 .id(egui::Id::new(("report_window", *id)))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
                 .default_pos(egui::pos2(x, y))
                 .default_width(w_width)
-                .default_height(w_height)
-                .show(ctx, |ui| {
-                    self.report_windows[idx].render_contents(
-                        ui,
-                        &mut sel,
-                        &states,
-                        &ids_vec,
-                    );
-                    if ui.response().clicked() {
-                        focus_after = Some(*id);
-                    }
-                });
+                .default_height(w_height);
+            if force_pos {
+                win = win.current_pos(egui::pos2(x, y));
+            }
+            win.show(ctx, |ui| {
+                self.report_windows[idx].render_contents(
+                    ui,
+                    &mut sel,
+                    &states,
+                    &ids_vec,
+                );
+                if ui.response().clicked() {
+                    focus_after = Some(*id);
+                }
+            });
             self.selection = sel.clone();
             self.linked.selection = sel.clone();
             self.grid.selection = sel.clone();
@@ -3704,6 +3707,7 @@ impl LeapApp {
                 let _ = self.apply_report_action(idx, action);
             }
         }
+        self.report_layout_dirty = false;
     }
 
     /// Dedicated floating Interactive Graph Builder window.
@@ -3712,10 +3716,10 @@ impl LeapApp {
             return;
         }
         let screen = ctx.screen_rect();
-        let w_width = 840.0f32.min(screen.width() - 80.0);
-        let w_height = 540.0f32.min(screen.height() - 80.0);
-        let x = (screen.width() - w_width) * 0.5;
-        let y = (screen.height() - w_height) * 0.30;
+        let w_width = 940.0f32.min(screen.width() - 60.0);
+        let w_height = 520.0f32.min(screen.height() - 100.0);
+        let x = ((screen.width() - w_width) * 0.5).max(20.0);
+        let y = ((screen.height() - w_height) * 0.25).max(84.0);
         let columns = self.columns.clone();
         let rows = self.rows.clone();
         let row_ids = self.ids.clone();
