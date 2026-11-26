@@ -1,0 +1,97 @@
+site_name: LEAP Documentation
+site_description: Free, open-source, 100% offline statistical engineering workbench (GPL-3.0-or-later)
+site_url: https://shanedertrain.github.io/leap/
+repo_url: https://github.com/shanedertrain/leap
+repo_name: shanedertrain/leap
+edit_uri: edit/main/docs/
+
+exclude_docs: |
+  CLI_REFERENCE.md
+  LIMITATIONS.md
+  MIGRATING_FROM_JMP.md
+  REPRODUCIBLE_BUILD.md
+  SUPPORT_MATRIX.md
+  USER_GUIDE.md
+
+theme:
+  name: material
+  palette:
+    - scheme: default
+      primary: teal
+      accent: cyan
+    - scheme: slate
+      primary: teal
+      accent: cyan
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.indexes
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.tabs.link
+    - toc.follow
+
+markdown_extensions:
+  - admonition
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.keys
+  - pymdownx.highlight
+  - pymdownx.inlinehilite
+  - tables
+  - attr_list
+  - md_in_html
+  - toc:
+      permalink: true
+
+extra_css:
+  - stylesheets/extra.css
+
+extra_javascript:
+  - javascripts/mathjax.js
+  - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
+
+nav:
+  - Home: index.md
+  - Getting Started:
+    - Installation & Builds: getting-started/installation.md
+    - 5-Minute Quick Start: getting-started/quickstart.md
+    - Migrating Workflows: getting-started/migration.md
+  - Workbench & UI:
+    - Workspace Profiles: workbench/profiles.md
+    - Data Table & Modeling Types: workbench/data-table.md
+    - Row States & Linked Brushing: workbench/row-states.md
+    - Formulas & Summary Tables: workbench/formulas-summary.md
+    - Workspaces (.leapw) & Projects (.leap): workbench/workspaces.md
+    - Themes & Accessibility: workbench/themes-accessibility.md
+    - Keyboard Shortcuts: workbench/shortcuts.md
+  - Visualization:
+    - Interactive Graph Builder: visualization/graph-builder.md
+    - Vector SVG & Table Scripts: visualization/svg-scripts.md
+  - Core Statistics:
+    - Overview: statistics/index.md
+    - Distribution: statistics/distribution.md
+    - Fit Y by X: statistics/fit-y-by-x.md
+    - Fit Model: statistics/fit-model.md
+    - Multivariate: statistics/multivariate.md
+    - Contingency: statistics/contingency.md
+  - Engineering Workbenches:
+    - Design of Experiments (DOE): engineering/doe.md
+    - Quality & Process: engineering/quality.md
+    - Reliability & Survival: engineering/reliability.md
+    - Advanced Modeling: engineering/advanced.md
+    - Plugins & Extensions: engineering/plugins.md
+  - CLI & Automation:
+    - CLI Reference: cli/reference.md
+    - Desktop Automation & Screenshots: cli/automation.md
+  - Reference:
+    - Numerical Verification: reference/numerical-verification.md
+    - Support Matrix & Limitations: reference/support-matrix.md
+    - Architecture & Offline Security: reference/architecture-security.md
