@@ -582,6 +582,13 @@ fn unknown_schema_version_in_manifest_is_never_silently_misread() {
             msg.contains("schema version") && msg.contains(unsupported),
             "the rejection must name {unsupported:?}, got: {msg}"
         );
+        // Rejecting must be read-only: the manifest still carries the future
+        // value, so a newer build can open it unchanged later.
+        assert_eq!(
+            read_schema_version(dir.path()).as_deref(),
+            Some(unsupported),
+            "a failed open must not rewrite the manifest's schema version"
+        );
     }
 
     // A manifest that predates the version key is still a valid v1 project.
@@ -651,6 +658,8 @@ fn missing_directory_returns_clean_storage_error() {
 
     let err = store.open().unwrap_err();
     assert_storage_open_error(&err, "does-not-exist");
+    // Opening must not conjure the directory it could not read.
+    assert!(!missing.exists(), "a failed open must not create the project directory");
 
     // The failure must not poison the store: a save followed by a reopen works.
     store.save(&sample_project()).unwrap();
@@ -665,6 +674,7 @@ fn empty_directory_returns_clean_storage_error() {
 
     let err = store.open().unwrap_err();
     assert_storage_open_error(&err, "metadata.sqlite");
+    assert!(!dir.path().join("metadata.sqlite").exists(), "a failed open must not commit a manifest");
 
     // Nothing was committed, and the directory is still usable afterwards.
     store.save(&sample_project()).unwrap();
