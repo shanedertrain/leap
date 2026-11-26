@@ -929,6 +929,9 @@ pub struct QualityPanel {
     pub gage_n_ops: usize,
     pub gage_trials: usize,
     pub gage_tolerance: f64,
+    /// Name of the active table column that was last loaded via
+    /// [`QualityPanel::load_table_column`]. `None` means demo preset.
+    pub active_source: Option<String>,
 }
 
 impl Default for QualityPanel {
@@ -948,6 +951,7 @@ impl Default for QualityPanel {
             gage_n_ops: 2,
             gage_trials: 3,
             gage_tolerance: 1.0,
+            active_source: None,
         }
     }
 }
@@ -1007,6 +1011,84 @@ impl QualityPanel {
             self.gage_tolerance,
         )
     }
+}
+
+// ---------------------------------------------------------------------------
+// Active-table binding
+// ---------------------------------------------------------------------------
+
+impl QualityPanel {
+    /// Load an active table column as SPC observations / capability observations.
+    ///
+    /// Non-finite entries are dropped; if fewer than two samples remain the
+    /// load is rejected (`false`). When the current LSL/USL strings are blank or
+    /// unparseable a sensible default (mean +/- 3*sd) is computed and applied.
+    /// The target string is likewise refreshed when blank or unparseable.
+    pub fn load_table_column(&mut self, col_name: &str, values: &[f64]) -> bool {
+        let vals: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+        if vals.len() < 2 {
+            return false;
+        }
+        self.spc_values = vals.clone();
+        self.capability_values = vals.clone();
+        let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+        let var = if vals.len() >= 2 {
+            vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (vals.len() - 1) as f64
+        } else {
+            0.0
+        };
+        let sd = var.max(0.0).sqrt();
+        if self.lsl.trim().parse::<f64>().is_err() {
+            self.lsl = format!("{:.4}", mean - 3.0 * sd);
+        }
+        if self.usl.trim().parse::<f64>().is_err() {
+            self.usl = format!("{:.4}", mean + 3.0 * sd);
+        }
+        if self.target.trim().parse::<f64>().is_err() {
+            self.target = format!("{:.4}", mean);
+        }
+        self.active_source = Some(col_name.to_string());
+        self.tab = QualityTab::Spc;
+        true
+    }
+}
+
+/// Compact "Data Source" bar followed by [`show`]. The bar selects between the
+/// demo preset and an active Data Table column (via `numeric_cols`); choosing
+/// "Demo Preset" resets the panel to its demo defaults.
+pub fn show_with_table(
+    ui: &mut egui::Ui,
+    panel: &mut QualityPanel,
+    numeric_cols: &[(String, Vec<f64>)],
+) {
+    let demo_label = "Demo Preset".to_string();
+    let mut picked: Option<usize> = None;
+    let current = panel.active_source.clone().unwrap_or_else(|| demo_label.clone());
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Data Source:").strong().small());
+        let current_label = current.clone();
+        egui::ComboBox::from_id_salt("quality_source_bar")
+            .selected_text(current_label.clone())
+            .show_ui(ui, |ui| {
+                let is_demo = current_label == demo_label;
+                if ui.selectable_label(is_demo, &demo_label).clicked() {
+                    picked = Some(0);
+                }
+                for (i, (name, _)) in numeric_cols.iter().enumerate() {
+                    if ui.selectable_label(current_label == *name, name).clicked() {
+                        picked = Some(i + 1);
+                    }
+                }
+            });
+    });
+    if let Some(i) = picked {
+        if i == 0 {
+            *panel = QualityPanel::default();
+        } else if let Some((name, values)) = numeric_cols.get(i - 1) {
+            panel.load_table_column(name, values);
+        }
+    }
+    show(ui, panel);
 }
 
 // ---------------------------------------------------------------------------
@@ -1391,5 +1473,54 @@ mod tests {
             panel.tab = QualityTab::GageRr;
             headless_frame(&ctx, &mut panel, screen(), 0.0);
         }
+    }
+    #[test]
+    fn load_table_column_loads_spc_and_capability() {
+        let mut panel = QualityPanel::default();
+        panel.lsl = String::new();
+        panel.usl = String::new();
+        panel.target = String::new();
+        let values: Vec<f64> = (0..40).map(|i| 2.0 + 0.1 * (i % 7) as f64).collect();
+        assert!(panel.load_table_column("colA", &values));
+        assert_eq!(panel.spc_values, values);
+        assert_eq!(panel.capability_values, values);
+        assert_eq!(panel.active_source.as_deref(), Some("colA"));
+        let lsl: f64 = panel.lsl.trim().parse().unwrap();
+        let usl: f64 = panel.usl.trim().parse().unwrap();
+        assert!(lsl < usl);
+        let mean = values.iter().sum::<f64>() / values.len() as f64;
+        assert!((lsl - (mean - 3.0 * 0.24)).abs() < 0.35);
+        assert!(panel.capability_result().is_some());
+    }
+
+    #[test]
+    fn load_table_column_rejects_empty_and_non_finite() {
+        let mut panel = QualityPanel::default();
+        assert!(!panel.load_table_column("bad1", &[]));
+        assert!(!panel.load_table_column("bad2", &[f64::NAN, f64::INFINITY]));
+        let before = panel.spc_values.clone();
+        assert!(!panel.load_table_column("bad3", &[1.0, f64::NAN]));
+        assert_eq!(panel.spc_values, before);
+    }
+
+    #[test]
+    fn show_with_table_renders_source_bar_and_panel() {
+        let ctx = egui::Context::default();
+        let mut panel = QualityPanel::default();
+        let cols = vec![
+            ("colA".to_string(), (0..30).map(|i| 1.0 + (i % 5) as f64).collect::<Vec<f64>>()),
+            ("colB".to_string(), (0..30).map(|i| (i as f64 * 0.1).sin()).collect::<Vec<f64>>()),
+        ];
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), screen())),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show_with_table(ui, &mut panel, &cols));
+        });
+        assert_eq!(panel.active_source, None);
+        // Headless: no panic, panel rendered; demo defaults intact.
+        assert!(!panel.spc_values.is_empty());
     }
 }

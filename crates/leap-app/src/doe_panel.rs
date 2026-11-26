@@ -17,6 +17,7 @@
 
 use egui::{Color32, RichText, Ui};
 use egui_plot::{Line, Plot, Points};
+use leap_core::{CellValue, ColumnMeta, ModelingType, Units};
 
 // -- types ------------------------------------------------------------------
 
@@ -509,6 +510,11 @@ pub struct DoePanel {
     pub last_generate_rect: Option<egui::Rect>,
     /// Screen rect of the Maximize button on the last frame.
     pub last_maximize_rect: Option<egui::Rect>,
+    /// Screen rect of the Make Data Table button on the last frame.
+    pub last_make_table_rect: Option<egui::Rect>,
+    /// Set to `true` when the user clicked the Make Data Table button.
+    /// Consumers should drain it with [`DoePanel::take_make_table_request`].
+    pub make_table_requested: bool,
 }
 
 impl Default for DoePanel {
@@ -558,7 +564,79 @@ impl DoePanel {
             last_slider_rects: Vec::new(),
             last_generate_rect: None,
             last_maximize_rect: None,
+            last_make_table_rect: None,
+            make_table_requested: false,
         }
+    }
+
+    /// Drain the pending Make Data Table request.
+    pub fn take_make_table_request(&mut self) -> bool {
+        let v = self.make_table_requested;
+        self.make_table_requested = false;
+        v
+    }
+
+    /// Turn the currently generated design into a ready-to-load LEAP Data Table.
+    ///
+    /// Returns `(name, columns, rows)` where `columns` are:
+    /// 1. `Run` (Ordinal / Int 1..=N),
+    /// 2. `Pattern` (Nominal / Text, e.g. `+-+`),
+    /// 3. one `Continuous` column per factor with actual uncoded factor levels,
+    /// 4. one `Response` (`Continuous`, `CellValue::Null`) column ready for measurements.
+    ///
+    /// Returns `None` when no design has been generated yet.
+    pub fn export_as_grid_data(&self) -> Option<(String, Vec<ColumnMeta>, Vec<Vec<CellValue>>)> {
+        let d = self.design.as_ref()?;
+        let k = d.factors.len();
+        if k == 0 || d.n_runs() == 0 {
+            return None;
+        }
+        let mut columns = Vec::with_capacity(2 + k + 1);
+        columns.push(ColumnMeta {
+            name: "Run".to_string(),
+            modeling_type: ModelingType::Ordinal,
+            units: Units::none(),
+            nullable: false,
+        });
+        columns.push(ColumnMeta {
+            name: "Pattern".to_string(),
+            modeling_type: ModelingType::Nominal,
+            units: Units::none(),
+            nullable: false,
+        });
+        for f in &d.factors {
+            columns.push(ColumnMeta {
+                name: f.name.clone(),
+                modeling_type: ModelingType::Continuous,
+                units: Units::none(),
+                nullable: false,
+            });
+        }
+        columns.push(ColumnMeta {
+            name: "Response".to_string(),
+            modeling_type: ModelingType::Continuous,
+            units: Units::none(),
+            nullable: true,
+        });
+
+        let mut rows = Vec::with_capacity(d.n_runs());
+        for (r, (coded, natural)) in d.coded.iter().zip(d.natural.iter()).enumerate() {
+            let mut row = Vec::with_capacity(2 + k + 1);
+            row.push(CellValue::Int((r + 1) as i64));
+            let pattern: String = coded
+                .iter()
+                .map(|&c| if c > 0.0 { '+' } else if c < 0.0 { '-' } else { '0' })
+                .collect();
+            row.push(CellValue::Text(pattern));
+            for v in natural {
+                row.push(CellValue::Float(*v));
+            }
+            row.push(CellValue::Null);
+            rows.push(row);
+        }
+
+        let name = format!("DOE {} ({})", d.kind.label(), d.n_runs());
+        Some((name, columns, rows))
     }
 
     pub fn set_factor_count(&mut self, n: usize) {
@@ -795,15 +873,25 @@ pub fn show(ui: &mut Ui, state: &mut DoePanel) {
         });
     }
 
-    let gen_rect = ui
-        .horizontal(|ui| {
-            if ui.button("Generate Design").clicked() {
-                state.generate();
+    let mut gen_rect = None;
+    let mut make_table_rect = None;
+    ui.horizontal(|ui| {
+        let gen_resp = ui.button("Generate Design");
+        if gen_resp.clicked() {
+            state.generate();
+            state.make_table_requested = false;
+        }
+        gen_rect = Some(gen_resp.rect);
+        if state.design.is_some() {
+            let mt = ui.button("Make Data Table");
+            if mt.clicked() {
+                state.make_table_requested = true;
             }
-        })
-        .response
-        .rect;
-    state.last_generate_rect = Some(gen_rect);
+            make_table_rect = Some(mt.rect);
+        }
+    });
+    state.last_generate_rect = gen_rect;
+    state.last_make_table_rect = make_table_rect;
 
     // -- Alias / efficiency ----------------------------------------------
     ui.separator();
@@ -1146,5 +1234,92 @@ mod tests {
             !src_lc.contains("design-expert") && !src_lc.contains("design expert"),
             "third-party phrase found"
         );
+    }
+    #[test]
+    fn export_as_grid_data_maps_design_to_table() {
+        let mut panel = DoePanel::new();
+        panel.set_factor_count(2);
+        panel.center_points = 0;
+        panel.generate();
+        let (name, columns, rows) = panel.export_as_grid_data().expect("must export");
+        assert!(!name.is_empty());
+        assert_eq!(columns.len(), 2 + 2 + 1);
+        assert_eq!(columns[0].name, "Run");
+        assert_eq!(columns[0].modeling_type, ModelingType::Ordinal);
+        assert_eq!(columns[1].name, "Pattern");
+        assert_eq!(columns[1].modeling_type, ModelingType::Nominal);
+        assert_eq!(columns[2].modeling_type, ModelingType::Continuous);
+        assert_eq!(columns[4].name, "Response");
+        assert_eq!(columns[4].modeling_type, ModelingType::Continuous);
+        assert!(columns[4].nullable);
+        assert_eq!(rows.len(), 4);
+        let d = panel.design.as_ref().unwrap();
+        for (r, row) in rows.iter().enumerate() {
+            match &row[0] {
+                CellValue::Int(v) => assert_eq!(*v, (r + 1) as i64),
+                other => panic!("Run must be Int, got {other:?}"),
+            }
+            let pattern = match &row[1] {
+                CellValue::Text(t) => t.clone(),
+                other => panic!("Pattern must be Text, got {other:?}"),
+            };
+            assert_eq!(pattern.len(), 2);
+            for (i, c) in d.coded[r].iter().enumerate() {
+                let expected = if *c > 0.0 { '+' } else if *c < 0.0 { '-' } else { '0' };
+                assert_eq!(pattern.chars().nth(i).unwrap(), expected);
+                match &row[2 + i] {
+                    CellValue::Float(v) => assert!((*v - d.natural[r][i]).abs() < 1e-12),
+                    other => panic!("factor cell must be Float, got {other:?}"),
+                }
+            }
+            assert!(matches!(row[4], CellValue::Null));
+        }
+    }
+
+    #[test]
+    fn export_as_grid_data_returns_none_without_design() {
+        let panel = DoePanel::new();
+        assert!(panel.export_as_grid_data().is_none());
+    }
+
+    #[test]
+    fn take_make_table_request_drains_flag() {
+        let mut panel = DoePanel::new();
+        assert!(!panel.make_table_requested);
+        assert!(!panel.take_make_table_request());
+        panel.make_table_requested = true;
+        assert!(panel.take_make_table_request());
+        assert!(!panel.make_table_requested);
+        assert!(!panel.take_make_table_request());
+    }
+
+    #[test]
+    fn make_data_table_button_sets_request_flag() {
+        let mut panel = DoePanel::new();
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut panel, 0.0);
+        assert!(panel.last_make_table_rect.is_none());
+        panel.generate();
+        frame(&ctx, &mut panel, 0.1);
+        let rect = panel.last_make_table_rect.expect("button visible once design generated");
+        let center = rect.center();
+        let press = egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        };
+        frame_with_events(&ctx, &mut panel, 0.2, vec![press]);
+        let release = egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        };
+        frame_with_events(&ctx, &mut panel, 0.3, vec![release]);
+        frame(&ctx, &mut panel, 0.4);
+        assert!(panel.make_table_requested);
+        assert!(panel.take_make_table_request());
+        assert!(!panel.make_table_requested);
     }
 }
