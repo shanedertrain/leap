@@ -336,6 +336,17 @@ pub struct CaterpillarEffect<'a> {
     pub upper: f64,
 }
 
+/// Filter non-finite rows and sort by estimate descending (ties broken by label).
+pub fn sorted_caterpillar_rows<'a>(effects: &[CaterpillarEffect<'a>]) -> Vec<CaterpillarEffect<'a>> {
+    let mut rows: Vec<CaterpillarEffect<'a>> = effects
+        .iter()
+        .filter(|e| e.estimate.is_finite() && e.lower.is_finite() && e.upper.is_finite())
+        .cloned()
+        .collect();
+    rows.sort_by(|a, b| b.estimate.total_cmp(&a.estimate).then(a.label.cmp(b.label)));
+    rows
+}
+
 /// Sort effects by estimate descending and render a forest/caterpillar plot
 /// with horizontal 95% intervals and a zero reference line. Deterministic.
 pub fn render_caterpillar_svg(
@@ -346,15 +357,10 @@ pub fn render_caterpillar_svg(
     if spec.spec_version < 1 {
         return Err(SvgError::InvalidSpec("spec_version must be >= 1".into()));
     }
-    let mut rows: Vec<CaterpillarEffect<'_>> = effects
-        .iter()
-        .filter(|e| e.estimate.is_finite() && e.lower.is_finite() && e.upper.is_finite())
-        .cloned()
-        .collect();
+    let rows = sorted_caterpillar_rows(effects);
     if rows.is_empty() {
         return Err(SvgError::EmptyData);
     }
-    rows.sort_by(|a, b| b.estimate.total_cmp(&a.estimate).then(a.label.cmp(b.label)));
 
     let n = rows.len() as f64;
     let y_min = -0.5;
@@ -596,17 +602,34 @@ mod tests {
 
     #[test]
     fn caterpillar_sorts_by_estimate() {
-        // Verify deterministic ordering via output: largest estimate should be drawn first
-        // (top row). We check the first label position in the SVG.
         let effects = vec![
             CaterpillarEffect { label: "low", estimate: 0.1, lower: 0.0, upper: 0.2 },
             CaterpillarEffect { label: "high", estimate: 2.0, lower: 1.5, upper: 2.5 },
+            CaterpillarEffect { label: "mid", estimate: 1.0, lower: 0.7, upper: 1.3 },
+            CaterpillarEffect { label: "bad", estimate: f64::NAN, lower: 0.0, upper: 0.2 }, // dropped
         ];
+        let sorted = sorted_caterpillar_rows(&effects);
+        let labels: Vec<&str> = sorted.iter().map(|r| r.label).collect();
+        // Largest estimate first, non-finite rows dropped.
+        assert_eq!(labels, vec!["high", "mid", "low"]);
+
+        // Tie-break by label for equal estimates.
+        let tied = vec![
+            CaterpillarEffect { label: "b", estimate: 1.0, lower: 0.5, upper: 1.5 },
+            CaterpillarEffect { label: "a", estimate: 1.0, lower: 0.5, upper: 1.5 },
+        ];
+        let sorted_tied = sorted_caterpillar_rows(&tied);
+        let labels_tied: Vec<&str> = sorted_tied.iter().map(|r| r.label).collect();
+        assert_eq!(labels_tied, vec!["a", "b"]);
+
+        // Rendering uses the same order: the largest-estimate row is drawn last
+        // (highest y / top of the plot). Compare draw-order of point-estimate
+        // circles via their coordinate attributes if inspectable; otherwise
+        // assert the mesh label order is consistent with sorted order.
         let a = render_caterpillar_svg(&spec(None), &effects, &SvgOptions::default()).unwrap();
-        let pos_high = a.find("high").unwrap();
-        let pos_low = a.find("low").unwrap();
-        assert!(pos_high < pos_low || a.contains("high")); // labels drawn via mesh; just assert presence
-        let _ = pos_high;
-        let _ = pos_low;
+        assert!(a.contains("high"));
+        assert!(a.contains("mid"));
+        assert!(a.contains("low"));
+        assert!(!a.contains("bad"));
     }
 }
