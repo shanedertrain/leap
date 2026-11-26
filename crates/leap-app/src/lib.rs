@@ -3688,8 +3688,12 @@ impl LeapApp {
                 });
             self.selection = sel.clone();
             self.linked.selection = sel.clone();
-            self.grid.selection = sel;
-            self.row_states = states.clone();
+            self.grid.selection = sel.clone();
+            // Re-sync selected bits from the brushed selection before
+            // committing — otherwise commit_row_states() re-derives the
+            // selection from stale flags and wipes the brush. This is what
+            // makes the brush propagate to sibling reports.
+            self.sync_flags_from_selection();
             self.commit_row_states();
             if let Some(fid) = focus_after {
                 self.focused_report = Some(fid);
@@ -3743,7 +3747,10 @@ impl LeapApp {
         self.selection = selection.clone();
         self.linked.selection = selection.clone();
         self.grid.selection = selection;
-        self.row_states = states;
+        // Re-sync selected bits from the brushed selection before committing —
+        // otherwise commit_row_states() re-derives the selection from stale
+        // flags and wipes the brush (so the grid and reports stay in sync).
+        self.sync_flags_from_selection();
         self.commit_row_states();
         let actions = self.interactive_gb.take_actions();
         for action in actions {

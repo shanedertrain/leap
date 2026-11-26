@@ -255,6 +255,50 @@ fn save_script_to_table_and_run_script_replays_cleanly() {
     assert_eq!(app.sidebar().scripts.len(), scripts_before_run, "run must not duplicate scripts");
 }
 
+#[test]
+fn brushed_selection_survives_report_window_render_frame() {
+    // Linked brushing regression: after rendering a report window, the
+    // brushed selection must be re-synced into row_states / sidebar / grid
+    // instead of being overwritten by commit_row_states() (which would
+    // re-derive selection from stale flags and wipe the brush).
+    let mut app = demo_app();
+    app.run_launch(leap_app::launch::LaunchRequest {
+        platform: leap_core::AnalysisPlatform::FitYByX,
+        y: vec!["yield_pct".to_string()],
+        x: vec!["temperature_c".to_string()],
+        by: vec![],
+        weight: None,
+        freq: None,
+    })
+    .expect("fit_y_by_x launch");
+
+    let sel = leap_core::SelectionSet::from_ids(
+        [app.ids()[1], app.ids()[2], app.ids()[4]].iter().map(|&raw| leap_core::RowId(raw)),
+    );
+    app.set_selection(sel);
+
+    let ctx = ctx();
+    let _ = frame(&mut app, &ctx, 1.0);
+
+    fn selected_ids(app: &LeapApp) -> Vec<u64> {
+        app.row_states()
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.is_selected())
+            .map(|(i, _)| app.ids()[i])
+            .collect()
+    }
+    let flag_ids = selected_ids(&app);
+    let state_sel: Vec<u64> = app.selection().iter().map(|r| r.0).collect();
+    let linked_sel: Vec<u64> = app.linked().selection.iter().map(|r| r.0).collect();
+    let grid_sel: Vec<u64> = app.grid().selection.iter().map(|r| r.0).collect();
+
+    assert_eq!(flag_ids, vec![app.ids()[1], app.ids()[2], app.ids()[4]]);
+    assert_eq!(state_sel, flag_ids, "app selection must follow the flags");
+    assert_eq!(linked_sel, flag_ids, "linked plots must follow the flags");
+    assert_eq!(grid_sel, flag_ids, "grid selection must follow the flags");
+}
+
 // ── 3. Interactive Graph Builder ─────────────────────────────────────────
 
 #[test]

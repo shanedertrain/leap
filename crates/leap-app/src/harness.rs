@@ -113,6 +113,15 @@ pub enum HarnessStep {
         id: String,
     },
     TriggerReportAction {
+        /// The report action to trigger (e.g. "save_residuals", "save_script_to_table",
+        /// "export_svg", "export_json", "toggle_ci_pi").
+        ///
+        /// NOTE: the brief's example field `action: String` cannot be used here — the
+        /// enum serializes with `#[serde(tag = "action")]`, so a field named `action`
+        /// conflicts with the internal tag and does not compile ("variant field name
+        /// `action` conflicts with internal tag"). The variant therefore uses the
+        /// documented alternative name `action_name`; the scenario JSON keeps the
+        /// `"action": "trigger_report_action"` tag and an `action_name` field.
         action_name: String,
     },
     DoeMakeTable,
