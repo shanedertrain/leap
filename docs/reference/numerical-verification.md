@@ -66,13 +66,11 @@ Every stochastic procedure in the core is seeded and deterministic:
 
 ## Reproducible verification
 
-LEAP verification is fully offline and locked. Do not run the project's check
-locally: **the gate runs the project's check on your merge; do not run it.**
-
-The offline verification used by the gate and by release checks:
+LEAP verification is 100% offline and lockfile-pinned. Run the complete test
+suite, release build, and GPL license audit locally at any time:
 
 ```bash
-cargo test --workspace --offline --locked
+bash scripts/check.sh
 cargo build --release --offline --locked
 python3 scripts/audit_licenses.py --check
 ```

@@ -13,7 +13,7 @@
     { "action": "assert_stable", "frames": 15 },
     { "action": "screenshot", "path": "docs/assets/screenshots/08_report_fit_y_by_x.png" },
     { "action": "close_reports" },
-    { "action": "run_launch", "platform": "fit_model", "y": ["yield_pct"], "x": ["temperature_c", "pressure_bar"] },
+    { "action": "run_launch", "platform": "fit_model", "y": ["defect_count"], "x": ["temperature_c", "pressure_bar"] },
     { "action": "wait_frames", "count": 3 },
     { "action": "assert_stable", "frames": 15 },
     { "action": "screenshot", "path": "docs/assets/screenshots/09_report_fit_model.png" },

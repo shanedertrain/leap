@@ -35,12 +35,19 @@ done
 
 # Auto-enable X11 fallback when Wayland monitors report asleep/locked.
 if [ "$USE_X11" -eq 0 ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
-  if command -v swaymsg >/dev/null 2>&1; then
+  if command -v hyprctl >/dev/null 2>&1; then
+    if hyprctl monitors -j 2>/dev/null | grep -qiE '"dpmsStatus":\s*(false|0)'; then
+      USE_X11=1
+    fi
+  elif command -v swaymsg >/dev/null 2>&1; then
     if swaymsg -t get_outputs 2>/dev/null | grep -qiE '"(focused|active)":\s*false|"on":\s*false'; then
       USE_X11=1
     fi
   fi
 fi
+
+cd "$ROOT"
+mkdir -p "$ROOT/docs/assets/screenshots"
 
 if [ -z "$BIN" ]; then
   BIN="$ROOT/target/release/leap-desktop"
