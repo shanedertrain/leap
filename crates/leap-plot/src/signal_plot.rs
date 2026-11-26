@@ -153,9 +153,9 @@ pub fn render_forecast_svg(
                 "forecast band at index {i}: median outside 80% band"
             )));
         }
-        if b.lo95 > b.median.max(b.hi95) || b.hi95 < b.median.min(b.lo95) {
+        if b.median < b.lo95 || b.median > b.hi95 {
             return Err(SvgError::InvalidSpec(format!(
-                "forecast band at index {i}: median outside band"
+                "forecast band at index {i}: median outside 95% band"
             )));
         }
         forecast_v.push(*b);
@@ -268,23 +268,24 @@ pub fn render_forecast_svg(
 // 2. Correlogram (ACF / PACF)
 // ---------------------------------------------------------------------------
 
-/// Compute Bartlett 95% significance bound for lag k (approx, assuming the
-/// correlogram values are positions 0..=k in `values`). Uses var(rho_k) ~
-/// (1/n) (1 + 2 * sum_{j<=k} rho_j^2).
-pub fn bartlett_bound(values: &[f64], k_idx: usize, n: usize) -> f64 {
-    if n < 2 {
+/// Compute the Bartlett 95% significance bound for the entry at `k_idx`.
+///
+/// `lags[i]` is the lag of `values[i]`; the sum of squares runs over every
+/// entry whose lag is in `[1, lags[k_idx]]` (i.e. lag 0 is excluded by design).
+/// Uses var(rho_k) ~ (1/n) (1 + 2 * sum_{j=1..k} rho_j^2), so the requested lag
+/// does not need to start at 0.
+pub fn bartlett_bound(lags: &[usize], values: &[f64], k_idx: usize, n: usize) -> f64 {
+    if n < 2 || k_idx >= lags.len() || k_idx >= values.len() {
         return 1.96;
     }
-    let mut var = 1.0 / n as f64;
-    // sum of squares for lags 1..=k (values[0] is typically the lag-0 value).
+    let k = lags[k_idx];
     let mut sum_sq = 0.0;
-    for (j, &v) in values.iter().enumerate().take(k_idx + 1) {
-        if j == 0 {
-            continue;
+    for j in 0..=k_idx {
+        if lags[j] >= 1 && lags[j] <= k {
+            sum_sq += values[j] * values[j];
         }
-        sum_sq += v * v;
     }
-    var += (2.0 * sum_sq) / n as f64;
+    let var = 1.0 / n as f64 + (2.0 * sum_sq) / n as f64;
     1.96 * var.sqrt()
 }
 
@@ -315,7 +316,7 @@ pub fn render_correlogram_svg(
     let mut upper_bounds = Vec::with_capacity(lags.len());
     let mut lower_bounds = Vec::with_capacity(lags.len());
     for (i, &lag) in lags.iter().enumerate() {
-        let b = bartlett_bound(&vals, i, n);
+        let b = bartlett_bound(lags, &vals, i, n);
         upper_bounds.push((lag as f64, b));
         lower_bounds.push((lag as f64, -b));
         let _ = lag;
@@ -419,8 +420,9 @@ pub fn render_correlogram_svg(
 // 3. Welch PSD
 // ---------------------------------------------------------------------------
 
-/// Deterministic Welch PSD estimate (one-sided, Hann window, 50% overlap
-/// unless `overlap` is given). Returns `(freq_hz, psd_db)` pairs.
+/// Deterministic Welch PSD estimate (one-sided: interior bins doubled, Hann
+/// window, 50% overlap unless `overlap` is given). Returns `(freq_hz, psd_db)`
+/// pairs.
 pub fn welch_psd_db(
     series: &[f64],
     sample_rate: f64,
@@ -480,7 +482,12 @@ pub fn welch_psd_db(
     }
     let mut out = Vec::with_capacity(m);
     for (j, &a) in acc.iter().enumerate() {
-        let psd = a / count as f64;
+        let mut psd = a / count as f64;
+        // One-sided correction: interior bins (not DC, not Nyquist) represent
+        // two two-sided bins, so they are doubled.
+        if j > 0 && (j as f64 * 2.0) < (nperseg as f64) {
+            psd *= 2.0;
+        }
         let db = 10.0 * psd.max(1e-300).log10();
         out.push((j as f64 * sample_rate / nperseg as f64, db));
     }
@@ -917,11 +924,31 @@ mod tests {
 
     #[test]
     fn bartlett_bounds_shrink_with_n() {
+        let lags = vec![0usize, 1, 2, 3];
         let values = vec![1.0, 0.8, 0.5, 0.3];
-        let small = bartlett_bound(&values, 3, 20);
-        let large = bartlett_bound(&values, 3, 2000);
+        let small = bartlett_bound(&lags, &values, 3, 20);
+        let large = bartlett_bound(&lags, &values, 3, 2000);
         assert!(large < small);
         assert!(large > 0.0);
+    }
+
+    #[test]
+    fn bartlett_bound_uses_explicit_lags_not_array_position() {
+        // Same values at lags 5,6,7 must give the same bound as lags 0..2
+        // only if the sum range is lag-based, not position-based. Compare
+        // lags 3..5 (arbitrary start) against the equivalent shifted window.
+        let lags = vec![3usize, 4, 5, 6];
+        let values = vec![0.9, 0.6, 0.4, 0.2];
+        // Bound at lag 6 should sum squares over lags 3..=6 (all entries).
+        let b_full = bartlett_bound(&lags, &values, 3, 100);
+        let sum_sq: f64 = values.iter().map(|v| v * v).sum();
+        let expected = 1.96 * (1.0 / 100.0 + 2.0 * sum_sq / 100.0).sqrt();
+        assert!((b_full - expected).abs() < 1e-12);
+        // Bound at lag 4 should sum only the lag-3..=4 entries.
+        let b_partial = bartlett_bound(&lags, &values, 1, 100);
+        let partial: f64 = values[0] * values[0] + values[1] * values[1];
+        let expected_partial = 1.96 * (1.0 / 100.0 + 2.0 * partial / 100.0).sqrt();
+        assert!((b_partial - expected_partial).abs() < 1e-12);
     }
 
     #[test]
