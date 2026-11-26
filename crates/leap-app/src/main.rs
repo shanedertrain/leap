@@ -23,6 +23,8 @@ struct CliArgs {
     record_every: u32,
     width: f32,
     height: f32,
+    enable_control_ipc: bool,
+    control_socket: Option<PathBuf>,
 }
 
 fn print_help() {
@@ -30,13 +32,15 @@ fn print_help() {
         "LEAP — Linked Exploratory Analysis & Plotting (GPL-3.0-or-later)\n\n\
          Usage: leap-desktop [OPTIONS]\n\n\
          Options:\n  \
-           --demo                  Load the built-in engineering demo dataset on startup\n  \
-           --open <PATH>           Open a .leapw workspace, CSV, Parquet, or .leap project on startup\n  \
-           --script <JSON>         Drive the live UI via a deterministic scenario JSON\n  \
-           --record-frames <DIR>   Save lossless PNG frames to DIR for ffmpeg video export\n  \
-           --record-every <N>      Capture every Nth frame when recording (default: 1)\n  \
-           --size <W>x<H>          Initial window size in points (default: 1440x900)\n  \
-           -h, --help              Print this help message"
+           --demo                    Load the built-in engineering demo dataset on startup\n  \
+           --open <PATH>             Open a .leapw workspace, CSV, Parquet, or .leap project on startup\n  \
+           --script <JSON>           Drive the live UI via a deterministic scenario JSON\n  \
+           --record-frames <DIR>     Save lossless PNG frames to DIR for ffmpeg video export\n  \
+           --record-every <N>        Capture every Nth frame when recording (default: 1)\n  \
+           --size <W>x<H>            Initial window size in points (default: 1440x900)\n  \
+           --enable-control-ipc      Enable opt-in local control IPC socket (mode 0600, zero TCP)\n  \
+           --control-socket <PATH>   Enable local control IPC at an explicit socket path\n  \
+           -h, --help                Print this help message"
     );
 }
 
@@ -49,6 +53,8 @@ fn parse_args() -> Result<CliArgs, String> {
         record_every: 1,
         width: 1440.0,
         height: 900.0,
+        enable_control_ipc: false,
+        control_socket: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -58,6 +64,12 @@ fn parse_args() -> Result<CliArgs, String> {
                 std::process::exit(0);
             }
             "--demo" => args.demo = true,
+            "--enable-control-ipc" => args.enable_control_ipc = true,
+            "--control-socket" => {
+                let v = it.next().ok_or("--control-socket requires a socket path")?;
+                args.enable_control_ipc = true;
+                args.control_socket = Some(PathBuf::from(v));
+            }
             "--open" => {
                 let v = it.next().ok_or("--open requires a file path")?;
                 args.open_path = Some(PathBuf::from(v));
@@ -137,6 +149,25 @@ fn main() -> eframe::Result<()> {
         if let Err(e) = res {
             eprintln!("leap-desktop: cannot open {}: {e}", path.display());
             std::process::exit(1);
+        }
+    }
+
+    if args.enable_control_ipc {
+        let sock_path = args
+            .control_socket
+            .unwrap_or_else(|| leap_core::ipc::default_control_socket_path(std::process::id()));
+        match leap_app::ipc::IpcServer::bind(sock_path.clone()) {
+            Ok(server) => {
+                eprintln!(
+                    "[leap-ipc] listening on {} (local only, mode 0600)",
+                    server.socket_path().display()
+                );
+                app.attach_ipc(server);
+            }
+            Err(e) => {
+                eprintln!("leap-desktop: cannot start control IPC: {e}");
+                std::process::exit(1);
+            }
         }
     }
 

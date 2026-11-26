@@ -14,6 +14,7 @@ Both workspace profiles expose the same top-level shortcuts; the tables below ar
 - Keyboard Shortcuts reference (`F1` / `Ctrl+/`)
 - Focus Data Table (`Ctrl+1`) — dismiss modals & Graph Builder
 - Tile Open Floating Report Windows Side-by-Side (`Ctrl+2`)
+- Toggle Fullscreen Focus on Active Chart or Window (`F11` / `Ctrl+Shift+F`; `Esc` to restore)
 - Close Active Report, Graph Builder, or Dialog (`Ctrl+W`)
 - Close All Floating Report Windows (`Ctrl+Shift+W`)
 - Toggle 3-Pane Data Table Sidebar (`Ctrl+B`)
@@ -79,6 +80,7 @@ Both workspace profiles expose the same top-level shortcuts; the tables below ar
 - Brush-select rows across Linked Plots & Data Grid (drag on the left Scatter)
 - Clear brushed row selection (click the left Scatter)
 - Focus Docked Data Grid (close dialogs) (`Ctrl+1`)
+- Toggle Fullscreen Focus on Active Chart or Workbench (`F11` / `Ctrl+Shift+F`; `Esc` to restore)
 - Close Active Modal or Engineering Drawer (`Ctrl+W`)
 - Switch Profile (Modern Docked ↔ Classic Workbench) (`Ctrl+Shift+P`)
 - Cycle Theme (System / Light / Dark / High Contrast) (`Ctrl+Shift+T`)

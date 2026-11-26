@@ -49,6 +49,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod mcp;
+
 use clap::{Parser, Subcommand};
 
 use leap_core::{CancelToken, DatasetVersion, PlotKind, PlotSpec, RowId, SelectionSet};
@@ -698,6 +700,48 @@ enum Command {
         root: PathBuf,
         #[command(subcommand)]
         cmd: PluginCommand,
+    },
+    /// Render a scatter, line, or histogram plot to deterministic SVG or high-DPI PNG.
+    GraphImage {
+        file: PathBuf,
+        #[arg(long, value_parser = ["scatter", "line", "histogram"])]
+        kind: String,
+        #[arg(long)]
+        x: Option<String>,
+        #[arg(long)]
+        y: Option<String>,
+        /// Column for histogram mode.
+        #[arg(long)]
+        column: Option<String>,
+        /// Bin count for histogram mode.
+        #[arg(long, default_value = "16")]
+        bins: u32,
+        /// Output format: svg or png.
+        #[arg(long, value_parser = ["svg", "png"], default_value = "png")]
+        format: String,
+        /// Logical width in pixels.
+        #[arg(long, default_value = "900")]
+        width: u32,
+        /// Logical height in pixels.
+        #[arg(long, default_value = "560")]
+        height: u32,
+        /// Raster scale factor for PNG (1..4).
+        #[arg(long, default_value = "2")]
+        scale: u32,
+        /// Plot theme: light or dark.
+        #[arg(long, value_parser = ["light", "dark"], default_value = "light")]
+        theme: String,
+        #[arg(long)]
+        out: PathBuf,
+        /// Comma-separated row ids to mark as selected.
+        #[arg(long)]
+        selected: Option<String>,
+    },
+    /// Run a local stdio MCP server forwarding commands to a live `leap-desktop` instance.
+    Mcp {
+        /// Explicit control socket path (defaults to $LEAP_CONTROL_SOCKET or auto-discovered leap-*.sock).
+        #[arg(long)]
+        socket: Option<PathBuf>,
     },
 }
 
@@ -5569,7 +5613,193 @@ fn run() -> Result<String, leap_core::LeapError> {
             PluginCommand::Revoke { plugin_id, sha256 } => cmd_plugin_revoke(&root, &plugin_id, sha256.as_deref()),
             PluginCommand::Run { plugin_id, params, data, svg } => cmd_plugin_run(&root, &plugin_id, &params, data.as_deref(), svg.as_deref()),
         },
+        Command::GraphImage {
+            file,
+            kind,
+            x,
+            y,
+            column,
+            bins,
+            format,
+            width,
+            height,
+            scale,
+            theme,
+            out,
+            selected,
+        } => cmd_graph_image(
+            &file,
+            &kind,
+            x.as_deref(),
+            y.as_deref(),
+            column.as_deref(),
+            bins,
+            &format,
+            width,
+            height,
+            scale,
+            &theme,
+            &out,
+            selected.as_deref(),
+        ),
+        Command::Mcp { socket } => {
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            mcp::run_stdio_mcp(socket.as_deref(), stdin.lock(), stdout.lock())
+                .map_err(leap_core::LeapError::Storage)?;
+            Ok(String::new())
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_graph_image(
+    file: &Path,
+    kind: &str,
+    x_col: Option<&str>,
+    y_col: Option<&str>,
+    hist_col: Option<&str>,
+    bins: u32,
+    format: &str,
+    width: u32,
+    height: u32,
+    scale: u32,
+    theme: &str,
+    out: &Path,
+    selected: Option<&str>,
+) -> Result<String, leap_core::LeapError> {
+    use leap_plot::export::{
+        padded_bounds, write_scene_file, ChartFrame, ExportFormat, FrameConfig, PlotScene,
+        PlotTheme,
+    };
+
+    let outcome = import_file(file)?;
+    let data = read_csv(&outcome)?;
+    let row_ids = row_ids_u64(&data)?;
+    let sel = select_ids(selected)?.unwrap_or_default();
+    let fmt = ExportFormat::parse(format).ok_or_else(|| {
+        leap_core::LeapError::InvalidInput(format!("unsupported format {format:?}"))
+    })?;
+    let plot_theme = PlotTheme::parse(theme).unwrap_or(PlotTheme::Light);
+    let mut scene = PlotScene::new(width.clamp(320, 3840), height.clamp(240, 2160), plot_theme);
+    let pal = scene.palette;
+    let scene_w = f64::from(scene.width);
+    let scene_h = f64::from(scene.height);
+
+    match kind {
+        "histogram" => {
+            let col = hist_col.or(y_col).or(x_col).ok_or_else(|| {
+                leap_core::LeapError::InvalidInput(
+                    "histogram requires --column (or --y/--x)".into(),
+                )
+            })?;
+            required_columns(&outcome, &[col])?;
+            let vals = required_numeric(&data, &outcome, col)?;
+            let raw: Vec<f64> = vals.iter().flatten().copied().filter(|v| v.is_finite()).collect();
+            let hist_bins = compute_histogram(&raw, bins.max(1))
+                .map_err(|e| leap_core::LeapError::Numerical(format!("histogram failed: {e}")))?;
+            let x_lo = hist_bins.first().map(|b| b.x_start).unwrap_or(0.0);
+            let x_hi = hist_bins.last().map(|b| b.x_end).unwrap_or(1.0);
+            let max_c = hist_bins.iter().map(|b| b.count).max().unwrap_or(1).max(1) as f64;
+            let frame = ChartFrame::begin(
+                &mut scene,
+                &FrameConfig {
+                    x: 0.0,
+                    y: 0.0,
+                    w: scene_w,
+                    h: scene_h,
+                    title: format!("Histogram — {col}"),
+                    x_label: col.to_string(),
+                    y_label: "Count".to_string(),
+                    x_range: (x_lo, x_hi),
+                    y_range: (0.0, max_c * 1.12),
+                    x_categories: None,
+                    y_categories: None,
+                    compact: false,
+                },
+            );
+            frame.push_clip(&mut scene);
+            for b in &hist_bins {
+                if b.count == 0 {
+                    continue;
+                }
+                let gap = (b.x_end - b.x_start) * 0.06;
+                frame.draw_bar(&mut scene, b.x_start + gap, b.x_end - gap, 0.0, b.count as f64, pal.primary, Some((pal.bg, 0.8)));
+            }
+            frame.pop_clip(&mut scene);
+        }
+        "scatter" | "line" => {
+            let (Some(xc), Some(yc)) = (x_col, y_col) else {
+                return Err(leap_core::LeapError::InvalidInput(
+                    "scatter/line requires both --x and --y".into(),
+                ));
+            };
+            required_columns(&outcome, &[xc, yc])?;
+            let xs = required_numeric(&data, &outcome, xc)?;
+            let ys = required_numeric(&data, &outcome, yc)?;
+            let pts: Vec<(RowId, f64, f64)> = xs
+                .iter()
+                .zip(ys.iter())
+                .enumerate()
+                .filter_map(|(i, (x, y))| match (x, y) {
+                    (Some(xv), Some(yv)) if xv.is_finite() && yv.is_finite() => {
+                        Some((RowId(row_ids[i]), *xv, *yv))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if pts.is_empty() {
+                return Err(leap_core::LeapError::InsufficientData(
+                    "no finite (x, y) points to render".into(),
+                ));
+            }
+            let frame = ChartFrame::begin(
+                &mut scene,
+                &FrameConfig {
+                    x: 0.0,
+                    y: 0.0,
+                    w: scene_w,
+                    h: scene_h,
+                    title: format!("{yc} vs {xc}"),
+                    x_label: xc.to_string(),
+                    y_label: yc.to_string(),
+                    x_range: padded_bounds(pts.iter().map(|p| p.1), 0.06),
+                    y_range: padded_bounds(pts.iter().map(|p| p.2), 0.08),
+                    x_categories: None,
+                    y_categories: None,
+                    compact: false,
+                },
+            );
+            frame.push_clip(&mut scene);
+            if kind == "line" {
+                let poly: Vec<(f64, f64)> = pts.iter().map(|p| (p.1, p.2)).collect();
+                frame.draw_polyline(&mut scene, &poly, pal.primary, 2.0, false);
+            }
+            let unsel: Vec<(f64, f64)> = pts.iter().filter(|p| !sel.contains(p.0)).map(|p| (p.1, p.2)).collect();
+            let selected_pts: Vec<(f64, f64)> = pts.iter().filter(|p| sel.contains(p.0)).map(|p| (p.1, p.2)).collect();
+            if kind == "scatter" {
+                frame.draw_points(&mut scene, &unsel, 3.0, pal.primary, None);
+            }
+            frame.draw_points(&mut scene, &selected_pts, 4.5, pal.accent, Some((pal.bg, 1.0)));
+            frame.pop_clip(&mut scene);
+        }
+        other => {
+            return Err(leap_core::LeapError::InvalidInput(format!(
+                "unsupported plot kind {other:?}"
+            )));
+        }
+    }
+
+    let res = write_scene_file(out, &scene, fmt, scale)
+        .map_err(|e| leap_core::LeapError::Storage(format!("cannot export plot: {e}")))?;
+    let summary = serde_json::json!({
+        "out": out.display().to_string(),
+        "format": res.format,
+        "width_px": res.width_px,
+        "height_px": res.height_px,
+        "bytes": res.bytes,
+    });
+    Ok(json_output(&summary, false))
 }
 
 fn main() -> ExitCode {

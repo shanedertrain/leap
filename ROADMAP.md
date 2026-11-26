@@ -17,10 +17,10 @@ Dates and durations are intentionally not committed before measured fleet throug
 
 M4–M6 can run in parallel once shared model/plot/dataset contracts are validated. Prioritize end-to-end workflows; do not release isolated algorithms without coherent UX. Packaging/security/validation run throughout, not only M8. For each milestone derive tasks from feature IDs, dependency DAG and acceptance scenarios. Estimate task size after prototype results; track first-pass validation, rework, independent review queue, performance and scope drift rather than lines of code. Release notes specify exactly supported variants, platforms and limitations.
 
-## Post-1.0.0 Planned Tasks
+## Post-1.0.0 Delivered Capabilities (2026-11-26)
 
-Tracked in detail for future agent sessions in [POST_1_0_BACKLOG.md](POST_1_0_BACKLOG.md):
+Tracked in [POST_1_0_BACKLOG.md](POST_1_0_BACKLOG.md):
 
-1. **Live-Application Control MCP (`leap-mcp` / Local IPC):** opt-in local Unix-socket / named-pipe IPC + stdio MCP bridge allowing an agent to inspect and drive a running `leap-desktop` instance directly (zero network ports, zero HTTP crates).
-2. **Resizable Child Windows & Fullscreen Focus for All Graphs / Charts:** smooth resizing with responsive plot scaling plus one-click / hotkey fullscreen focus & restore across every floating report, Graph Builder, and engineering workbench chart.
-3. **Universal Plot Image Export (SVG & PNG):** consistent vector SVG and high-DPI PNG export for every plot across core reports, Interactive Graph Builder, and engineering workbenches.
+1. **Live-Application Control MCP (`leap mcp` / Local IPC):** opt-in local mode-`0600` Unix-socket / Windows mailbox IPC (`leap-desktop --enable-control-ipc` / `--control-socket`) + stdio MCP bridge (`leap mcp`) exposing 16 live-control tools (zero network ports, zero HTTP crates).
+2. **Resizable Child Windows & Fullscreen Focus for All Graphs / Charts:** smooth resizing with responsive plot scaling plus one-click and hotkey (`F11` / `Ctrl+Shift+F`, `Esc` to restore) fullscreen focus across every floating report, individual chart, Graph Builder, and engineering workbench.
+3. **Universal Plot Image Export (SVG & PNG):** deterministic vector SVG and pure-Rust high-DPI (`1x`–`4x`) PNG export for every plot across core reports, Interactive Graph Builder, engineering workbenches, Modern Docked views, CLI (`leap graph-image`), and live MCP.

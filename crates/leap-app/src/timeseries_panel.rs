@@ -651,9 +651,10 @@ fn render_forecast(ui: &mut Ui, state: &mut TimeSeriesPanel) {
     let n = series.len();
     let start_f = n as f64;
 
+    let fc_h = (ui.available_height() * 0.58).clamp(240.0, 680.0);
     Plot::new("ts_forecast_plot")
         .legend(egui_plot::Legend::default())
-        .height(280.0)
+        .height(fc_h)
         .show(ui, |plot_ui| {
             if state.show_historical {
                 let pts: Vec<[f64; 2]> = series
@@ -743,10 +744,11 @@ fn render_acf_pacf(ui: &mut Ui, state: &mut TimeSeriesPanel) {
     let risk = risk_color(ui);
     let muted = muted_color(ui);
 
+    let acf_h = (ui.available_height() * 0.42).clamp(190.0, 480.0);
     ui.label(RichText::new("Autocorrelation (ACF)").strong());
     Plot::new("ts_acf_plot")
         .legend(egui_plot::Legend::default())
-        .height(220.0)
+        .height(acf_h)
         .show(ui, |plot_ui| {
             let bars: Vec<Bar> = ac
                 .iter()
@@ -765,7 +767,7 @@ fn render_acf_pacf(ui: &mut Ui, state: &mut TimeSeriesPanel) {
     ui.label(RichText::new("Partial autocorrelation (PACF)").strong());
     Plot::new("ts_pacf_plot")
         .legend(egui_plot::Legend::default())
-        .height(220.0)
+        .height(acf_h)
         .show(ui, |plot_ui| {
             let bars: Vec<Bar> = pc
                 .iter()
@@ -816,12 +818,13 @@ fn render_spectral(ui: &mut Ui, state: &mut TimeSeriesPanel) {
     let segment = (series.len() / 4).max(16).min(128);
     let spec = spectral_summary(&series, state.sample_rate, state.window, segment);
 
+    let spec_h = (ui.available_height() * 0.40).clamp(190.0, 460.0);
     ui.label(RichText::new("Welch PSD (dB)").strong());
     let psd_accent = accent_color(ui);
     let psd_risk = risk_color(ui);
     Plot::new("ts_psd_plot")
         .legend(egui_plot::Legend::default())
-        .height(220.0)
+        .height(spec_h)
         .show(ui, |plot_ui| {
             let pts: Vec<[f64; 2]> = spec
                 .freqs
@@ -856,7 +859,7 @@ fn render_spectral(ui: &mut Ui, state: &mut TimeSeriesPanel) {
     let filt_muted = muted_color(ui);
     Plot::new("ts_filter_plot")
         .legend(egui_plot::Legend::default())
-        .height(220.0)
+        .height(spec_h)
         .show(ui, |plot_ui| {
             if state.show_raw {
                 let pts: Vec<[f64; 2]> = series

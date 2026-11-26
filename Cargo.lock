@@ -2043,8 +2043,10 @@ version = "1.0.0"
 dependencies = [
  "leap-core",
  "plotters",
+ "png",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

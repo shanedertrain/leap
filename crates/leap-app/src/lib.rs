@@ -46,7 +46,9 @@ pub mod bayes_panel;
 pub mod doe_panel;
 pub mod grid;
 pub mod harness;
+pub mod ipc;
 pub mod launch;
+pub mod plot_export;
 pub mod plots;
 pub mod plugin_panel;
 pub mod quality_panel;
@@ -343,6 +345,35 @@ pub struct LeapApp {
     missing_dataset_doc: Option<session::WorkspaceFile>,
     missing_dataset_input: String,
     missing_dataset_error: Option<String>,
+    // ── Fullscreen Focus & Universal Plot Export ─────────────────────────
+    fullscreen_target: Option<FullscreenTarget>,
+    export_dialog: plot_export::ExportPlotDialogState,
+    // ── Opt-in Local IPC Control Server ──────────────────────────────────
+    ipc_server: Option<ipc::IpcServer>,
+}
+
+/// Target currently expanded in Fullscreen Focus mode (`F11` / `Ctrl+Shift+F`, `Esc` to restore).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FullscreenTarget {
+    ReportWindow {
+        window_id: u64,
+    },
+    ReportChart {
+        window_id: u64,
+        chart_key: String,
+    },
+    GraphBuilder,
+    EngineeringTab {
+        tab: String,
+    },
+    EngineeringChart {
+        tab: String,
+        chart_key: String,
+    },
+    LinkedPlot {
+        chart_key: String,
+    },
 }
 
 /// Stacking mode for open floating report windows.
@@ -379,20 +410,13 @@ impl CmpOp {
 
 // ── helpers ────────────────────────────────────────────────────────────────
 
-fn escape_svg(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-}
-
-fn n_bins_for(n: usize) -> usize {
-    12.min(n.max(1))
-}
-
 fn parse_report_action(s: &str) -> Option<report::ReportAction> {
     match s.to_lowercase().as_str() {
         "toggle_ci_pi" | "togglecipi" => Some(report::ReportAction::ToggleCiPi),
         "save_residuals" | "saveresiduals" => Some(report::ReportAction::SaveResiduals),
         "save_script_to_table" | "savescripttotable" => Some(report::ReportAction::SaveScriptToTable),
         "export_svg" | "exportsvg" => Some(report::ReportAction::ExportSvg),
+        "export_png" | "exportpng" => Some(report::ReportAction::ExportPng),
         "export_json" | "exportjson" => Some(report::ReportAction::ExportJson),
         _ => None,
     }
@@ -490,6 +514,9 @@ impl LeapApp {
             missing_dataset_doc: None,
             missing_dataset_input: String::new(),
             missing_dataset_error: None,
+            fullscreen_target: None,
+            export_dialog: plot_export::ExportPlotDialogState::default(),
+            ipc_server: None,
         }
     }
 
@@ -1407,6 +1434,39 @@ impl LeapApp {
     /// The currently focused report window id (if any).
     pub fn focused_report(&self) -> Option<u64> {
         self.focused_report
+    }
+
+    /// Focus an open report window by id (or clear focus with `None`).
+    pub fn set_focused_report(&mut self, window_id: Option<u64>) {
+        self.focused_report = window_id;
+    }
+
+    /// Switch floating report windows back to cascaded stacking.
+    pub fn cascade_open_reports(&mut self) {
+        self.report_layout = ReportLayout::Cascade;
+        self.report_layout_dirty = true;
+    }
+
+    /// Attach an opt-in local IPC control server to this [`LeapApp`] instance.
+    pub fn attach_ipc(&mut self, server: ipc::IpcServer) {
+        self.ipc_server = Some(server);
+    }
+
+    /// Drain pending local IPC commands and complete any pending viewport screenshot.
+    pub fn drain_ipc(&mut self, ctx: &Context) {
+        let Some(mut server) = self.ipc_server.take() else {
+            return;
+        };
+        server.bind_context(ctx);
+        server.handle_screenshot_events(ctx);
+        let pending = server.try_recv_all();
+        for cmd in pending {
+            if let Some(shot) = ipc::execute_ipc_command(self, ctx, cmd.request, &cmd.reply) {
+                server.set_pending_screenshot(shot);
+            }
+            ctx.request_repaint();
+        }
+        self.ipc_server = Some(server);
     }
 
     /// Number of open floating report windows.
@@ -2583,6 +2643,7 @@ impl LeapApp {
                 }
             }
             MenuAction::WindowTileReports => self.tile_open_reports(),
+            MenuAction::WindowToggleFullscreen => self.toggle_fullscreen_active(),
             MenuAction::WindowCloseActive => self.close_active_window(),
             MenuAction::WindowCloseAllReports => self.close_all_reports(),
             MenuAction::WindowFocusTable => self.focus_table(),
@@ -3062,6 +3123,7 @@ impl LeapApp {
         doc.workspace = self.workspace.clone();
         doc.modern_x_col = self.x_col.clone();
         doc.modern_y_col = self.y_col.clone();
+        doc.fullscreen = self.fullscreen_target.clone();
 
         Ok(doc)
     }
@@ -3326,6 +3388,7 @@ impl LeapApp {
                 self.y_col = Some(my.clone());
             }
         }
+        self.fullscreen_target = doc.fullscreen;
         if let (Some(x), Some(y)) = (self.x_col.clone(), self.y_col.clone()) {
             let _ = self.fit_ols(&x, &y);
         }
@@ -3476,6 +3539,7 @@ impl LeapApp {
 
     /// Render the full UI into the current egui context (headless-safe).
     pub fn render(&mut self, ctx: &Context) {
+        self.drain_ipc(ctx);
         self.workspace.apply_to_ctx(ctx);
 
         // Top menu bar (File / Tables / Analyze / Graph / View).
@@ -3531,7 +3595,7 @@ impl LeapApp {
         self.render_quick_search_modal(ctx);
         self.render_shortcuts_modal(ctx);
 
-        // Escape dismisses open dialogs when not editing a grid cell.
+        // Escape dismisses open dialogs first, then restores fullscreen focus.
         let esc_pressed = ctx.input(|i| {
             i.events.iter().any(|e| matches!(
                 e,
@@ -3539,7 +3603,9 @@ impl LeapApp {
             ))
         });
         if esc_pressed && self.grid.editing.is_none() {
-            if self.quick_search_open {
+            if self.export_dialog.open {
+                self.export_dialog.open = false;
+            } else if self.quick_search_open {
                 self.quick_search_open = false;
             } else if self.shortcuts_open {
                 self.shortcuts_open = false;
@@ -3555,10 +3621,36 @@ impl LeapApp {
                 self.formula_open = false;
             } else if self.summary_open {
                 self.summary_open = false;
+            } else if self.fullscreen_target.is_some() {
+                self.exit_fullscreen();
             }
         }
 
         self.render_engineering_workbench(ctx);
+        self.render_fullscreen_overlay(ctx);
+
+        let ui_dark = ctx.style().visuals.dark_mode;
+        if let Some((target, path, format, options)) =
+            plot_export::render_export_dialog(ctx, &mut self.export_dialog, ui_dark)
+        {
+            match self.export_plot(&target, &path, format, options) {
+                Ok(out) => {
+                    self.export_dialog.open = false;
+                    self.export_dialog.error = None;
+                    self.status_message = Some(format!(
+                        "Exported {} ({}x{} px, {} bytes) -> {}",
+                        target.display_name(),
+                        out.width_px,
+                        out.height_px,
+                        out.bytes,
+                        path.display()
+                    ));
+                }
+                Err(e) => {
+                    self.export_dialog.error = Some(e.to_string());
+                }
+            }
+        }
 
         // ── G4 Alpha dialogs ────────────────────────────────────────────
 
@@ -3645,23 +3737,52 @@ impl LeapApp {
         }
     }
 
-    /// Mount the active G5 engineering workbench tab as a switchable drawer
-    /// overlaid on the center panel (sidebar/right-rail widths untouched).
+    /// Mount the active G5/G7 engineering workbench tab as a resizable child
+    /// window with export and fullscreen focus controls.
     fn render_engineering_workbench(&mut self, ctx: &Context) {
         let Some(tab) = self.engineering_tab else { return };
+        if matches!(
+            &self.fullscreen_target,
+            Some(FullscreenTarget::EngineeringTab { .. } | FullscreenTarget::EngineeringChart { .. })
+        ) {
+            return;
+        }
         let numeric_cols = self.active_numeric_columns();
         let mut make_table = false;
         let mut close_now = false;
+        let mut export_req: Option<(plot_export::PlotExportTarget, leap_plot::export::ExportFormat, bool)> = None;
+        let mut toggle_fs = false;
+        let active_target = self.active_engineering_export_target(tab);
         egui::Window::new(tab.label())
+            .id(egui::Id::new(("engineering_workbench", tab.label())))
             .collapsible(true)
             .resizable(true)
-            .default_width(560.0)
-            .default_height(620.0)
+            .min_size(egui::vec2(480.0, 380.0))
+            .default_width(640.0)
+            .default_height(640.0)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.weak("G7 Expansion");
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak("Engineering Workbench");
                     if ui.button("Demo preset").clicked() {
                         self.load_engineering_demo_presets();
+                    }
+                    if let Some(ref target) = active_target {
+                        if ui.small_button("Export SVG").clicked() {
+                            export_req = Some((target.clone(), leap_plot::export::ExportFormat::Svg, false));
+                        }
+                        if ui.small_button("Export PNG").clicked() {
+                            export_req = Some((target.clone(), leap_plot::export::ExportFormat::Png, false));
+                        }
+                        if ui.small_button("Export...").clicked() {
+                            export_req = Some((target.clone(), leap_plot::export::ExportFormat::Svg, true));
+                        }
+                    }
+                    if ui
+                        .small_button("Fullscreen (F11)")
+                        .on_hover_text("Expand engineering workbench to full canvas (F11 / Esc to restore)")
+                        .clicked()
+                    {
+                        toggle_fs = true;
                     }
                     if ui.button("Close").clicked() {
                         close_now = true;
@@ -3669,33 +3790,366 @@ impl LeapApp {
                     }
                 });
                 ui.separator();
-                match tab {
-                    EngineeringTab::Doe => {
-                        doe_panel::show(ui, &mut self.doe_panel);
-                        make_table = self.doe_panel.take_make_table_request();
-                    }
-                    EngineeringTab::Quality => {
-                        quality_panel::show_with_table(ui, &mut self.quality_panel, &numeric_cols);
-                    }
-                    EngineeringTab::Reliability => {
-                        reliability_panel::show_with_table(ui, &mut self.reliability_panel, &numeric_cols);
-                    }
-                    EngineeringTab::Timeseries => {
-                        timeseries_panel::show_with_table(ui, &mut self.timeseries_panel, &numeric_cols);
-                    }
-                    EngineeringTab::Bayes => {
-                        bayes_panel::show_with_table(ui, &mut self.bayes_panel, &numeric_cols);
-                    }
-                    EngineeringTab::Plugins => {
-                        plugin_panel::show(ui, &mut self.plugin_panel);
-                    }
-                }
+                egui::ScrollArea::vertical()
+                    .id_salt(("eng_scroll", tab.label()))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        make_table = self.render_engineering_body(ui, tab, &numeric_cols);
+                    });
             });
         if close_now {
             self.engineering_tab = None;
         }
+        if toggle_fs {
+            self.set_fullscreen(Some(FullscreenTarget::EngineeringTab {
+                tab: Self::engineering_tab_key(tab).to_string(),
+            }));
+        }
+        if let Some((target, format, open_dlg)) = export_req {
+            if open_dlg {
+                self.open_export_plot_dialog(target, format);
+            } else {
+                let path = self.default_export_dir().join(format!(
+                    "{}.{}",
+                    target.filename_stem(),
+                    format.extension()
+                ));
+                let _ = self.export_plot(&target, &path, format, leap_plot::export::ExportOptions::default());
+            }
+        }
         if make_table {
             self.doe_make_table();
+        }
+    }
+
+    fn engineering_tab_key(tab: EngineeringTab) -> &'static str {
+        match tab {
+            EngineeringTab::Doe => "doe",
+            EngineeringTab::Quality => "quality",
+            EngineeringTab::Reliability => "reliability",
+            EngineeringTab::Timeseries => "timeseries",
+            EngineeringTab::Bayes => "bayes",
+            EngineeringTab::Plugins => "plugins",
+        }
+    }
+
+    fn active_engineering_export_target(&self, tab: EngineeringTab) -> Option<plot_export::PlotExportTarget> {
+        match tab {
+            EngineeringTab::Doe => Some(plot_export::PlotExportTarget::DoeDesirability),
+            EngineeringTab::Quality => Some(match self.quality_panel.tab {
+                quality_panel::QualityTab::Spc => plot_export::PlotExportTarget::QualitySpc,
+                quality_panel::QualityTab::Capability => plot_export::PlotExportTarget::QualityCapability,
+                quality_panel::QualityTab::GageRr => plot_export::PlotExportTarget::QualityGageRr,
+            }),
+            EngineeringTab::Reliability => Some(match self.reliability_panel.view {
+                reliability_panel::ReliabilityView::KmLogRank => plot_export::PlotExportTarget::ReliabilityKm,
+                reliability_panel::ReliabilityView::LifeTest => plot_export::PlotExportTarget::ReliabilityLifeTest,
+                reliability_panel::ReliabilityView::CoxAlt => plot_export::PlotExportTarget::ReliabilityCoxAlt,
+            }),
+            EngineeringTab::Timeseries => Some(match self.timeseries_panel.tab {
+                timeseries_panel::TimeSeriesTab::Forecast => plot_export::PlotExportTarget::TsForecast,
+                timeseries_panel::TimeSeriesTab::AcfPacf => plot_export::PlotExportTarget::TsAcf,
+                timeseries_panel::TimeSeriesTab::Spectral => plot_export::PlotExportTarget::TsPsd,
+            }),
+            EngineeringTab::Bayes => Some(match self.bayes_panel.tab {
+                bayes_panel::BayesTab::Conjugate => plot_export::PlotExportTarget::BayesConjugate,
+                bayes_panel::BayesTab::Mcmc => plot_export::PlotExportTarget::BayesMcmc,
+                bayes_panel::BayesTab::Lmm => plot_export::PlotExportTarget::BayesLmm,
+            }),
+            EngineeringTab::Plugins => None,
+        }
+    }
+
+    fn render_engineering_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        tab: EngineeringTab,
+        numeric_cols: &[(String, Vec<f64>)],
+    ) -> bool {
+        let mut make_table = false;
+        match tab {
+            EngineeringTab::Doe => {
+                doe_panel::show(ui, &mut self.doe_panel);
+                make_table = self.doe_panel.take_make_table_request();
+            }
+            EngineeringTab::Quality => {
+                quality_panel::show_with_table(ui, &mut self.quality_panel, numeric_cols);
+            }
+            EngineeringTab::Reliability => {
+                reliability_panel::show_with_table(ui, &mut self.reliability_panel, numeric_cols);
+            }
+            EngineeringTab::Timeseries => {
+                timeseries_panel::show_with_table(ui, &mut self.timeseries_panel, numeric_cols);
+            }
+            EngineeringTab::Bayes => {
+                bayes_panel::show_with_table(ui, &mut self.bayes_panel, numeric_cols);
+            }
+            EngineeringTab::Plugins => {
+                plugin_panel::show(ui, &mut self.plugin_panel);
+            }
+        }
+        make_table
+    }
+
+    /// Render the full-canvas Fullscreen Focus overlay when `fullscreen_target` is active.
+    fn render_fullscreen_overlay(&mut self, ctx: &Context) {
+        let Some(target) = self.fullscreen_target.clone() else {
+            return;
+        };
+        let screen = ctx.screen_rect();
+        let top_y = 28.0_f32;
+        let area_rect = egui::Rect::from_min_max(
+            egui::pos2(screen.min.x, (screen.min.y + top_y).min(screen.max.y - 120.0)),
+            screen.max,
+        );
+        let mut restore = false;
+        let mut export_req: Option<(plot_export::PlotExportTarget, leap_plot::export::ExportFormat, bool)> = None;
+        let mut make_table = false;
+
+        let (title, export_target) = match &target {
+            FullscreenTarget::ReportWindow { window_id } => {
+                let t = self
+                    .report_windows
+                    .iter()
+                    .find(|w| w.id == *window_id)
+                    .map(|w| w.title.clone())
+                    .unwrap_or_else(|| format!("Report #{window_id}"));
+                (
+                    format!("Fullscreen — {t}"),
+                    Some(plot_export::PlotExportTarget::Report {
+                        window_id: *window_id,
+                        chart: None,
+                    }),
+                )
+            }
+            FullscreenTarget::ReportChart { window_id, chart_key } => {
+                let t = self
+                    .report_windows
+                    .iter()
+                    .find(|w| w.id == *window_id)
+                    .map(|w| w.title.clone())
+                    .unwrap_or_else(|| format!("Report #{window_id}"));
+                (
+                    format!("Fullscreen — {t} ({chart_key})"),
+                    Some(plot_export::PlotExportTarget::Report {
+                        window_id: *window_id,
+                        chart: Some(chart_key.clone()),
+                    }),
+                )
+            }
+            FullscreenTarget::GraphBuilder => (
+                "Fullscreen — Graph Builder".to_string(),
+                Some(plot_export::PlotExportTarget::GraphBuilder),
+            ),
+            FullscreenTarget::EngineeringTab { tab } => {
+                let parsed = EngineeringTab::parse(tab);
+                let label = parsed.map(EngineeringTab::label).unwrap_or("Engineering");
+                (
+                    format!("Fullscreen — {label}"),
+                    parsed.and_then(|t| self.active_engineering_export_target(t)),
+                )
+            }
+            FullscreenTarget::EngineeringChart { tab, chart_key } => (
+                format!("Fullscreen — {tab} ({chart_key})"),
+                plot_export::PlotExportTarget::parse_str(chart_key),
+            ),
+            FullscreenTarget::LinkedPlot { chart_key } => {
+                let tgt = match chart_key.as_str() {
+                    "histogram" => plot_export::PlotExportTarget::LinkedHistogram,
+                    "profiler" => plot_export::PlotExportTarget::AnalysisProfiler,
+                    _ => plot_export::PlotExportTarget::LinkedScatter,
+                };
+                (format!("Fullscreen — {}", tgt.display_name()), Some(tgt))
+            }
+        };
+
+        egui::Area::new(egui::Id::new("leap_fullscreen_focus"))
+            .fixed_pos(area_rect.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::window(ui.style())
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_min_size(area_rect.size() - egui::vec2(20.0, 20.0));
+                        ui.set_max_size(area_rect.size() - egui::vec2(20.0, 20.0));
+                        ui.horizontal(|ui| {
+                            ui.strong(egui::RichText::new(&title).size(16.0));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Restore (Esc)").clicked() {
+                                    restore = true;
+                                }
+                                if let Some(ref et) = export_target {
+                                    if ui.button("Export...").clicked() {
+                                        export_req = Some((et.clone(), leap_plot::export::ExportFormat::Svg, true));
+                                    }
+                                    if ui.button("Export PNG").clicked() {
+                                        export_req = Some((et.clone(), leap_plot::export::ExportFormat::Png, false));
+                                    }
+                                    if ui.button("Export SVG").clicked() {
+                                        export_req = Some((et.clone(), leap_plot::export::ExportFormat::Svg, false));
+                                    }
+                                }
+                            });
+                        });
+                        ui.separator();
+
+                        match &target {
+                            FullscreenTarget::ReportWindow { window_id } => {
+                                if let Some(idx) = self.report_windows.iter().position(|w| w.id == *window_id && w.open) {
+                                    let mut sel = self.selection.clone();
+                                    let states = self.row_states.clone();
+                                    let ids_vec = self.ids.clone();
+                                    self.report_windows[idx].render_contents_with_mode(
+                                        ui,
+                                        &mut sel,
+                                        &states,
+                                        &ids_vec,
+                                        true,
+                                        None,
+                                    );
+                                    self.sync_brushed_selection(ctx, sel);
+                                    let actions = self.report_windows[idx].take_actions();
+                                    for a in actions {
+                                        let _ = self.apply_report_action(idx, a);
+                                    }
+                                    for req in self.report_windows[idx].take_export_requests() {
+                                        export_req = Some((
+                                            plot_export::PlotExportTarget::Report {
+                                                window_id: *window_id,
+                                                chart: req.chart_key,
+                                            },
+                                            req.format,
+                                            req.open_dialog,
+                                        ));
+                                    }
+                                    if let Some(sub) = self.report_windows[idx].take_fullscreen_request() {
+                                        match sub {
+                                            Some(ck) => {
+                                                self.fullscreen_target = Some(FullscreenTarget::ReportChart {
+                                                    window_id: *window_id,
+                                                    chart_key: ck,
+                                                });
+                                            }
+                                            None => restore = true,
+                                        }
+                                    }
+                                } else {
+                                    restore = true;
+                                }
+                            }
+                            FullscreenTarget::ReportChart { window_id, chart_key } => {
+                                if let Some(idx) = self.report_windows.iter().position(|w| w.id == *window_id && w.open) {
+                                    let mut sel = self.selection.clone();
+                                    let states = self.row_states.clone();
+                                    let ids_vec = self.ids.clone();
+                                    self.report_windows[idx].render_contents_with_mode(
+                                        ui,
+                                        &mut sel,
+                                        &states,
+                                        &ids_vec,
+                                        true,
+                                        Some(chart_key.as_str()),
+                                    );
+                                    self.sync_brushed_selection(ctx, sel);
+                                } else {
+                                    restore = true;
+                                }
+                            }
+                            FullscreenTarget::GraphBuilder => {
+                                let columns = self.columns.clone();
+                                let rows = self.rows.clone();
+                                let row_ids = self.ids.clone();
+                                let mut selection = self.selection.clone();
+                                let states = self.row_states.clone();
+                                self.interactive_gb.is_fullscreen = true;
+                                self.interactive_gb.render_window_contents(
+                                    ui,
+                                    &mut self.graph_builder,
+                                    &columns,
+                                    &rows,
+                                    &row_ids,
+                                    &states,
+                                    &mut selection,
+                                );
+                                self.interactive_gb.is_fullscreen = false;
+                                self.sync_brushed_selection(ctx, selection);
+                                let actions = self.interactive_gb.take_actions();
+                                for action in actions {
+                                    match action {
+                                        plots::GraphBuilderAction::ExportSvg => self.export_interactive_graph_svg(),
+                                        plots::GraphBuilderAction::ExportPng => self.export_interactive_graph_png(),
+                                        plots::GraphBuilderAction::ExportDialog => {
+                                            export_req = Some((
+                                                plot_export::PlotExportTarget::GraphBuilder,
+                                                leap_plot::export::ExportFormat::Svg,
+                                                true,
+                                            ));
+                                        }
+                                        plots::GraphBuilderAction::ToggleFullscreen => restore = true,
+                                        plots::GraphBuilderAction::SaveScriptToTable => self.add_script_from_graph_builder(),
+                                        plots::GraphBuilderAction::Reset => {}
+                                        plots::GraphBuilderAction::Close => {
+                                            restore = true;
+                                            self.show_graph_builder = false;
+                                        }
+                                    }
+                                }
+                            }
+                            FullscreenTarget::EngineeringTab { tab }
+                            | FullscreenTarget::EngineeringChart { tab, .. } => {
+                                if let Some(parsed) = EngineeringTab::parse(tab) {
+                                    let numeric_cols = self.active_numeric_columns();
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(("eng_fs_scroll", tab.as_str()))
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            make_table = self.render_engineering_body(ui, parsed, &numeric_cols);
+                                        });
+                                } else {
+                                    restore = true;
+                                }
+                            }
+                            FullscreenTarget::LinkedPlot { chart_key } => {
+                                if chart_key == "profiler" {
+                                    self.analysis.current_version = self.version();
+                                    analysis::show(ui, &mut self.analysis);
+                                } else {
+                                    let points = self.plot_points();
+                                    self.linked.render(ui, &points, 12);
+                                }
+                            }
+                        }
+                    });
+            });
+
+        if restore {
+            self.exit_fullscreen();
+        }
+        if make_table {
+            self.doe_make_table();
+        }
+        if let Some((et, fmt, open_dlg)) = export_req {
+            if open_dlg {
+                self.open_export_plot_dialog(et, fmt);
+            } else {
+                let path = self.default_export_dir().join(format!(
+                    "{}.{}",
+                    et.filename_stem(),
+                    fmt.extension()
+                ));
+                let _ = self.export_plot(&et, &path, fmt, leap_plot::export::ExportOptions::default());
+            }
+        }
+    }
+
+    fn sync_brushed_selection(&mut self, ctx: &Context, sel: SelectionSet) {
+        if sel != self.selection {
+            self.selection = sel.clone();
+            self.linked.selection = sel.clone();
+            self.grid.selection = sel;
+            self.sync_flags_from_selection();
+            self.commit_row_states();
+            ctx.request_repaint();
         }
     }
 
@@ -4001,6 +4455,7 @@ impl LeapApp {
             report::ReportAction::SaveResiduals => self.save_residuals_for_window(window_idx),
             report::ReportAction::SaveScriptToTable => self.save_script_for_window(window_idx),
             report::ReportAction::ExportSvg => self.export_report_svg(window_idx),
+            report::ReportAction::ExportPng => self.export_report_png(window_idx),
             report::ReportAction::ExportJson => self.export_report_json(window_idx),
         }
     }
@@ -4128,14 +4583,155 @@ impl LeapApp {
         Ok(())
     }
 
-    /// Write a real SVG file next to `source_path` (or the temp dir).
+    /// Write a publication-grade SVG file next to `source_path` (or the temp dir).
     fn export_report_svg(&mut self, window_idx: usize) -> Result<(), LeapError> {
         let window = self.report_windows[window_idx].clone();
         let path = self.report_export_path(&window, "svg");
-        let svg = self.render_report_svg(&window);
-        std::fs::write(&path, svg).map_err(|e| LeapError::Storage(format!("cannot write SVG {}: {e}", path.display())))?;
-        self.report_windows[window_idx].status_message = Some(format!("exported SVG to {}", path.display()));
+        let target = plot_export::PlotExportTarget::Report {
+            window_id: window.id,
+            chart: None,
+        };
+        let _ = self.export_plot(
+            &target,
+            &path,
+            leap_plot::export::ExportFormat::Svg,
+            leap_plot::export::ExportOptions::default(),
+        )?;
+        self.report_windows[window_idx].status_message =
+            Some(format!("exported SVG to {}", path.display()));
         Ok(())
+    }
+
+    /// Write a crisp 2x high-DPI PNG file next to `source_path` (or the temp dir).
+    fn export_report_png(&mut self, window_idx: usize) -> Result<(), LeapError> {
+        let window = self.report_windows[window_idx].clone();
+        let path = self.report_export_path(&window, "png");
+        let target = plot_export::PlotExportTarget::Report {
+            window_id: window.id,
+            chart: None,
+        };
+        let _ = self.export_plot(
+            &target,
+            &path,
+            leap_plot::export::ExportFormat::Png,
+            leap_plot::export::ExportOptions::default(),
+        )?;
+        self.report_windows[window_idx].status_message =
+            Some(format!("exported PNG to {}", path.display()));
+        Ok(())
+    }
+
+    /// Public structured JSON summary of an open report window (reused by MCP).
+    #[must_use]
+    pub fn report_results_json(&self, window_id: u64) -> Option<serde_json::Value> {
+        let win = self.report_windows.iter().find(|w| w.id == window_id)?;
+        Some(self.render_report_json(win))
+    }
+
+    /// Currently active fullscreen focus target (if any).
+    #[must_use]
+    pub fn fullscreen_target(&self) -> Option<&FullscreenTarget> {
+        self.fullscreen_target.as_ref()
+    }
+
+    /// Enter or exit fullscreen focus mode explicitly.
+    pub fn set_fullscreen(&mut self, target: Option<FullscreenTarget>) {
+        self.fullscreen_target = target;
+    }
+
+    /// Exit fullscreen focus mode, restoring the original floating window geometry.
+    pub fn exit_fullscreen(&mut self) {
+        self.fullscreen_target = None;
+    }
+
+    /// Toggle fullscreen focus on the active engineering tab, Graph Builder, focused report, or linked scatter.
+    pub fn toggle_fullscreen_active(&mut self) {
+        if self.fullscreen_target.is_some() {
+            self.fullscreen_target = None;
+            return;
+        }
+        if let Some(tab) = self.engineering_tab {
+            self.fullscreen_target = Some(FullscreenTarget::EngineeringTab {
+                tab: Self::engineering_tab_key(tab).to_string(),
+            });
+            return;
+        }
+        if self.show_graph_builder {
+            self.fullscreen_target = Some(FullscreenTarget::GraphBuilder);
+            return;
+        }
+        if let Some(fid) = self.focused_report {
+            if self.report_windows.iter().any(|w| w.id == fid && w.open) {
+                self.fullscreen_target = Some(FullscreenTarget::ReportWindow { window_id: fid });
+                return;
+            }
+        }
+        if let Some(last) = self.report_windows.iter().rev().find(|w| w.open) {
+            self.fullscreen_target = Some(FullscreenTarget::ReportWindow { window_id: last.id });
+            return;
+        }
+        if self.workspace.profile == WorkspaceProfile::ModernDocked && self.is_ready() {
+            self.fullscreen_target = Some(FullscreenTarget::LinkedPlot {
+                chart_key: "scatter".to_string(),
+            });
+        }
+    }
+
+    /// Access the interactive Graph Builder UI state.
+    #[must_use]
+    pub fn interactive_graph_builder(&self) -> &plots::InteractiveGraphBuilder {
+        &self.interactive_gb
+    }
+
+    /// Mutable access to the interactive Graph Builder UI state.
+    pub fn interactive_graph_builder_mut(&mut self) -> &mut plots::InteractiveGraphBuilder {
+        &mut self.interactive_gb
+    }
+
+    /// Default directory used for one-click SVG/PNG exports.
+    #[must_use]
+    pub fn default_export_dir(&self) -> PathBuf {
+        if let Some(ref wp) = self.workspace_path {
+            if let Some(parent) = wp.parent().filter(|p| !p.as_os_str().is_empty()) {
+                return parent.to_path_buf();
+            }
+        }
+        if let Some(ref src) = self.source_path {
+            if let Some(parent) = src.parent().filter(|p| !p.as_os_str().is_empty()) {
+                return parent.to_path_buf();
+            }
+        }
+        std::env::temp_dir()
+    }
+
+    /// Open the unified Export Plot dialog for `target` and `format`.
+    pub fn open_export_plot_dialog(
+        &mut self,
+        target: plot_export::PlotExportTarget,
+        format: leap_plot::export::ExportFormat,
+    ) {
+        let dir = self.default_export_dir();
+        self.export_dialog.open_for(target, format, &dir);
+    }
+
+    /// Export any LEAP chart/plot to SVG or high-DPI PNG.
+    pub fn export_plot(
+        &mut self,
+        target: &plot_export::PlotExportTarget,
+        path: &Path,
+        format: leap_plot::export::ExportFormat,
+        options: leap_plot::export::ExportOptions,
+    ) -> Result<leap_plot::export::ExportOutcome, LeapError> {
+        let out = plot_export::export_plot_to_file(self, target, path, format, options)?;
+        self.status_message = Some(format!(
+            "Exported {} ({:?}, {}x{} px) -> {}",
+            target.display_name(),
+            out.format,
+            out.width_px,
+            out.height_px,
+            path.display()
+        ));
+        Ok(out)
     }
 
     /// Write a real JSON file next to `source_path` (or the temp dir).
@@ -4162,67 +4758,6 @@ impl LeapApp {
             }
         }
         std::env::temp_dir().join(name)
-    }
-
-    fn render_report_svg(&self, window: &report::ReportWindow) -> String {
-        let mut s = String::new();
-        s.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"640\" height=\"420\" viewBox=\"0 0 640 420\">\n");
-        s.push_str("<rect width=\"640\" height=\"420\" fill=\"#fbfcfd\"/>\n");
-        s.push_str(&format!("<text x=\"20\" y=\"28\" font-family=\"sans-serif\" font-size=\"17\" font-weight=\"600\" fill=\"#22262b\">{}</text>\n", escape_svg(&window.title)));
-        match &window.visual {
-            report::ReportVisual::FitYByX { x_col, y_col, points, intercept, slope, .. } => {
-                if points.len() >= 2 {
-                    let xs: Vec<f64> = points.iter().map(|p| p.1).collect();
-                    let ys: Vec<f64> = points.iter().map(|p| p.2).collect();
-                    let x_min = xs.iter().copied().fold(f64::INFINITY, f64::min);
-                    let x_max = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let y_min = ys.iter().copied().fold(f64::INFINITY, f64::min);
-                    let y_max = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let pad = 14.0;
-                    let plot_w = 640.0 - 2.0 * pad;
-                    let plot_h = 300.0;
-                    let plot_y = 44.0;
-                    let sx = |x: f64| pad + if x_max > x_min { (x - x_min) / (x_max - x_min) * plot_w } else { plot_w / 2.0 };
-                    let sy = |y: f64| plot_y + if y_max > y_min { (1.0 - (y - y_min) / (y_max - y_min)) * plot_h } else { plot_h / 2.0 };
-                    s.push_str(&format!("<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"#ffffff\" stroke=\"#d5d8dd\"/>\n", pad, plot_y, plot_w, plot_h));
-                    let y_lo = intercept + slope * x_min;
-                    let y_hi = intercept + slope * x_max;
-                    s.push_str(&format!("<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"#e36b2c\" stroke-width=\"2\"/>\n", sx(x_min), sy(y_lo), sx(x_max), sy(y_hi)));
-                    for &(_, x, y) in points {
-                        s.push_str(&format!("<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"3\" fill=\"#5b7d9e\"/>\n", sx(x), sy(y)));
-                    }
-                    s.push_str(&format!("<text x=\"20\" y=\"372\" font-family=\"sans-serif\" font-size=\"12\" fill=\"#444\">fit: {} vs {}</text>\n", escape_svg(y_col), escape_svg(x_col)));
-                }
-            }
-            report::ReportVisual::Distribution { values, .. } => {
-                if !values.is_empty() {
-                    let mut sorted: Vec<f64> = values.iter().map(|&(_, v)| v).collect();
-                    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                    let n_bins = n_bins_for(sorted.len());
-                    let min = sorted.first().copied().unwrap_or(0.0);
-                    let max = sorted.last().copied().unwrap_or(1.0);
-                    let bin_w = (max - min).max(1e-9) / n_bins as f64;
-                    let mut counts = vec![0usize; n_bins];
-                    for &v in &sorted {
-                        let idx = ((v - min) / bin_w).floor() as usize;
-                        let idx = idx.min(n_bins - 1);
-                        counts[idx] += 1;
-                    }
-                    let max_count = counts.iter().copied().max().unwrap_or(1).max(1);
-                    let base_y = 360.0;
-                    let bar_w = 584.0 / n_bins as f64;
-                    for (i, &c) in counts.iter().enumerate() {
-                        let h = 280.0 * c as f64 / max_count as f64;
-                        s.push_str(&format!("<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"#5b7d9e\"/>\n",
-                            28.0 + i as f64 * bar_w, base_y - h, bar_w * 0.9, h));
-                    }
-                }
-            }
-            report::ReportVisual::TextOnly { .. } => {}
-            _ => {}
-        }
-        s.push_str("</svg>\n");
-        s
     }
 
     fn render_report_json(&self, window: &report::ReportWindow) -> serde_json::Value {
@@ -4641,14 +5176,41 @@ impl LeapApp {
         self.missing_dataset_open = false;
     }
 
-    /// Export the interactive Graph Builder canvas to a real SVG file.
+    /// Export the interactive Graph Builder canvas to a publication-grade SVG file.
     fn export_interactive_graph_svg(&mut self) {
-        let x = self.graph_builder.x_col.clone();
-        let y = self.graph_builder.y_col.clone();
-        if let (Some(x), Some(y)) = (x, y) {
-            let path = std::env::temp_dir().join("graph_builder.svg");
-            let _ = self.export_scatter_svg(&path, &x, &y);
-            self.interactive_gb.status_message = Some(format!("SVG exported to {}", path.display()));
+        let path = self.default_export_dir().join("leap_graph_builder.svg");
+        match self.export_plot(
+            &plot_export::PlotExportTarget::GraphBuilder,
+            &path,
+            leap_plot::export::ExportFormat::Svg,
+            leap_plot::export::ExportOptions::default(),
+        ) {
+            Ok(_) => {
+                self.interactive_gb.status_message =
+                    Some(format!("SVG exported to {}", path.display()));
+            }
+            Err(e) => {
+                self.interactive_gb.status_message = Some(format!("SVG export failed: {e}"));
+            }
+        }
+    }
+
+    /// Export the interactive Graph Builder canvas to a crisp 2x high-DPI PNG file.
+    fn export_interactive_graph_png(&mut self) {
+        let path = self.default_export_dir().join("leap_graph_builder.png");
+        match self.export_plot(
+            &plot_export::PlotExportTarget::GraphBuilder,
+            &path,
+            leap_plot::export::ExportFormat::Png,
+            leap_plot::export::ExportOptions::default(),
+        ) {
+            Ok(_) => {
+                self.interactive_gb.status_message =
+                    Some(format!("PNG exported to {}", path.display()));
+            }
+            Err(e) => {
+                self.interactive_gb.status_message = Some(format!("PNG export failed: {e}"));
+            }
         }
     }
 
@@ -4839,6 +5401,15 @@ impl LeapApp {
         let force_pos = self.report_layout_dirty;
         let ids: Vec<u64> = self.report_windows.iter().filter(|w| w.open).map(|w| w.id).collect();
         for (i, id) in ids.iter().enumerate() {
+            if matches!(
+                &self.fullscreen_target,
+                Some(
+                    FullscreenTarget::ReportWindow { window_id }
+                        | FullscreenTarget::ReportChart { window_id, .. }
+                ) if window_id == id
+            ) {
+                continue;
+            }
             let idx = self.report_windows.iter().position(|w| w.id == *id).unwrap();
             let (x, y) = match self.report_layout {
                 ReportLayout::Tiled => (left_margin + i as f32 * (tile_w + gap), 84.0),
@@ -4855,6 +5426,7 @@ impl LeapApp {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
+                .min_size(egui::vec2(340.0, 260.0))
                 .default_pos(egui::pos2(x, y))
                 .default_width(w_width)
                 .default_height(w_height);
@@ -4872,18 +5444,7 @@ impl LeapApp {
                     focus_after = Some(*id);
                 }
             });
-            if sel != self.selection {
-                self.selection = sel.clone();
-                self.linked.selection = sel.clone();
-                self.grid.selection = sel.clone();
-                // Re-sync selected bits from the brushed selection before
-                // committing — otherwise commit_row_states() re-derives the
-                // selection from stale flags and wipes the brush. This is what
-                // makes the brush propagate to sibling reports.
-                self.sync_flags_from_selection();
-                self.commit_row_states();
-                ctx.request_repaint();
-            }
+            self.sync_brushed_selection(ctx, sel);
             if let Some(fid) = focus_after {
                 self.focused_report = Some(fid);
             }
@@ -4892,20 +5453,47 @@ impl LeapApp {
             for action in actions {
                 let _ = self.apply_report_action(idx, action);
             }
+            let exports = self.report_windows[idx].take_export_requests();
+            for req in exports {
+                let target = plot_export::PlotExportTarget::Report {
+                    window_id: *id,
+                    chart: req.chart_key,
+                };
+                if req.open_dialog {
+                    self.open_export_plot_dialog(target, req.format);
+                } else {
+                    let path = self.default_export_dir().join(format!(
+                        "{}.{}",
+                        target.filename_stem(),
+                        req.format.extension()
+                    ));
+                    let _ = self.export_plot(&target, &path, req.format, leap_plot::export::ExportOptions::default());
+                }
+            }
+            if let Some(chart_opt) = self.report_windows[idx].take_fullscreen_request() {
+                self.focused_report = Some(*id);
+                self.fullscreen_target = Some(match chart_opt {
+                    Some(chart_key) => FullscreenTarget::ReportChart {
+                        window_id: *id,
+                        chart_key,
+                    },
+                    None => FullscreenTarget::ReportWindow { window_id: *id },
+                });
+            }
         }
         self.report_layout_dirty = false;
     }
 
     /// Dedicated floating Interactive Graph Builder window.
     fn render_graph_builder_window(&mut self, ctx: &Context) {
-        if !self.show_graph_builder {
+        if !self.show_graph_builder || matches!(self.fullscreen_target, Some(FullscreenTarget::GraphBuilder)) {
             return;
         }
         let screen = ctx.screen_rect();
         let w_width = 940.0f32.min(screen.width() - 60.0);
-        let w_height = 520.0f32.min(screen.height() - 100.0);
+        let w_height = 540.0f32.min(screen.height() - 100.0);
         let x = ((screen.width() - w_width) * 0.5).max(20.0);
-        let y = ((screen.height() - w_height) * 0.25).max(84.0);
+        let y = ((screen.height() - w_height) * 0.22).max(84.0);
         let columns = self.columns.clone();
         let rows = self.rows.clone();
         let row_ids = self.ids.clone();
@@ -4913,11 +5501,13 @@ impl LeapApp {
         let states = self.row_states.clone();
         let mut close = self.show_graph_builder;
         let ctx_p = ctx;
+        self.interactive_gb.is_fullscreen = false;
         egui::Window::new("Graph Builder")
             .id(egui::Id::new("interactive_graph_builder"))
             .open(&mut close)
             .collapsible(false)
             .resizable(true)
+            .min_size(egui::vec2(640.0, 380.0))
             .default_pos(egui::pos2(x, y))
             .default_width(w_width)
             .default_height(w_height)
@@ -4934,21 +5524,21 @@ impl LeapApp {
                 );
             });
         self.show_graph_builder = close;
-        if selection != self.selection {
-            self.selection = selection.clone();
-            self.linked.selection = selection.clone();
-            self.grid.selection = selection;
-            // Re-sync selected bits from the brushed selection before committing —
-            // otherwise commit_row_states() re-derives the selection from stale
-            // flags and wipes the brush (so the grid and reports stay in sync).
-            self.sync_flags_from_selection();
-            self.commit_row_states();
-            ctx.request_repaint();
-        }
+        self.sync_brushed_selection(ctx, selection);
         let actions = self.interactive_gb.take_actions();
         for action in actions {
             match action {
                 plots::GraphBuilderAction::ExportSvg => self.export_interactive_graph_svg(),
+                plots::GraphBuilderAction::ExportPng => self.export_interactive_graph_png(),
+                plots::GraphBuilderAction::ExportDialog => {
+                    self.open_export_plot_dialog(
+                        plot_export::PlotExportTarget::GraphBuilder,
+                        leap_plot::export::ExportFormat::Svg,
+                    );
+                }
+                plots::GraphBuilderAction::ToggleFullscreen => {
+                    self.set_fullscreen(Some(FullscreenTarget::GraphBuilder));
+                }
                 plots::GraphBuilderAction::SaveScriptToTable => self.add_script_from_graph_builder(),
                 plots::GraphBuilderAction::Reset => {}
                 plots::GraphBuilderAction::Close => self.show_graph_builder = false,
@@ -5002,7 +5592,28 @@ impl LeapApp {
                     .id_salt("modern_left_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.heading("Linked plots");
+                        ui.horizontal(|ui| {
+                            ui.heading("Linked plots");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Fullscreen").clicked() {
+                                    self.set_fullscreen(Some(FullscreenTarget::LinkedPlot {
+                                        chart_key: "scatter".to_string(),
+                                    }));
+                                }
+                                if ui.small_button("PNG").clicked() {
+                                    self.open_export_plot_dialog(
+                                        plot_export::PlotExportTarget::LinkedScatter,
+                                        leap_plot::export::ExportFormat::Png,
+                                    );
+                                }
+                                if ui.small_button("SVG").clicked() {
+                                    self.open_export_plot_dialog(
+                                        plot_export::PlotExportTarget::LinkedScatter,
+                                        leap_plot::export::ExportFormat::Svg,
+                                    );
+                                }
+                            });
+                        });
                         let points = self.plot_points();
                         let linked = &mut self.linked;
                         linked.render(ui, &points, 12);
@@ -5022,7 +5633,30 @@ impl LeapApp {
                     .id_salt("modern_right_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.heading("Analysis");
+                        ui.horizontal(|ui| {
+                            ui.heading("Analysis");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if self.analysis.result.is_some() {
+                                    if ui.small_button("Fullscreen").clicked() {
+                                        self.set_fullscreen(Some(FullscreenTarget::LinkedPlot {
+                                            chart_key: "profiler".to_string(),
+                                        }));
+                                    }
+                                    if ui.small_button("PNG").clicked() {
+                                        self.open_export_plot_dialog(
+                                            plot_export::PlotExportTarget::AnalysisProfiler,
+                                            leap_plot::export::ExportFormat::Png,
+                                        );
+                                    }
+                                    if ui.small_button("SVG").clicked() {
+                                        self.open_export_plot_dialog(
+                                            plot_export::PlotExportTarget::AnalysisProfiler,
+                                            leap_plot::export::ExportFormat::Svg,
+                                        );
+                                    }
+                                }
+                            });
+                        });
                         self.analysis.current_version = self.version();
                         analysis::show(ui, &mut self.analysis);
                     });

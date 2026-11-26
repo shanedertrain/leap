@@ -121,6 +121,8 @@ pub struct WorkspaceFile {
     pub modern_x_col: Option<String>,
     #[serde(default)]
     pub modern_y_col: Option<String>,
+    #[serde(default)]
+    pub fullscreen: Option<crate::FullscreenTarget>,
 }
 
 impl WorkspaceFile {
@@ -145,6 +147,7 @@ impl WorkspaceFile {
             workspace: WorkspaceConfig::default(),
             modern_x_col: None,
             modern_y_col: None,
+            fullscreen: None,
         }
     }
 
@@ -907,6 +910,7 @@ mod tests {
             workspace: ws_cfg,
             modern_x_col: Some("temperature".to_string()),
             modern_y_col: Some("yield".to_string()),
+            fullscreen: None,
         }
     }
 

@@ -682,6 +682,9 @@ impl Default for BuilderRole {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GraphBuilderAction {
     ExportSvg,
+    ExportPng,
+    ExportDialog,
+    ToggleFullscreen,
     SaveScriptToTable,
     Reset,
     Close,
@@ -691,6 +694,9 @@ impl GraphBuilderAction {
     pub fn label(&self) -> &'static str {
         match self {
             GraphBuilderAction::ExportSvg => "Export SVG",
+            GraphBuilderAction::ExportPng => "Export PNG",
+            GraphBuilderAction::ExportDialog => "Export...",
+            GraphBuilderAction::ToggleFullscreen => "Fullscreen",
             GraphBuilderAction::SaveScriptToTable => "Save Script to Table",
             GraphBuilderAction::Reset => "Reset",
             GraphBuilderAction::Close => "Close",
@@ -848,7 +854,9 @@ pub struct InteractiveGraphBuilder {
     pub search: String,
     pub active_role: BuilderRole,
     pub show_smoother: bool,
+    pub is_fullscreen: bool,
     pub status_message: Option<String>,
+    pub last_plot_rect: Option<[f32; 4]>,
     brush_start: Option<(f64, f64)>,
     brush_end: Option<(f64, f64)>,
     pending_actions: Vec<GraphBuilderAction>,
@@ -886,6 +894,18 @@ impl InteractiveGraphBuilder {
         self.emit(GraphBuilderAction::ExportSvg, "SVG export queued.");
     }
 
+    fn on_export_png(&mut self) {
+        self.emit(GraphBuilderAction::ExportPng, "PNG export queued.");
+    }
+
+    fn on_export_dialog(&mut self) {
+        self.emit(GraphBuilderAction::ExportDialog, "Opening export dialog.");
+    }
+
+    fn on_toggle_fullscreen(&mut self) {
+        self.emit(GraphBuilderAction::ToggleFullscreen, "Toggling fullscreen focus.");
+    }
+
     fn on_close(&mut self) {
         self.emit(GraphBuilderAction::Close, "Close requested.");
     }
@@ -900,8 +920,8 @@ impl InteractiveGraphBuilder {
         row_states: &[leap_core::RowStateFlags],
         selection: &mut leap_core::SelectionSet,
     ) {
-        // Top element toolbar: layer pills, smoother toggle, action buttons.
-        ui.horizontal(|ui| {
+        // Top element toolbar: layer pills, smoother toggle, export & fullscreen buttons.
+        ui.horizontal_wrapped(|ui| {
             ui.label("Layers");
             for layer in crate::report::GraphLayer::ALL {
                 if ui.selectable_label(panel.layer == layer, layer.label()).clicked() {
@@ -919,16 +939,33 @@ impl InteractiveGraphBuilder {
             if ui.button("Export SVG").clicked() {
                 self.on_export_svg();
             }
-            if ui.button("Close").clicked() {
+            if ui.button("Export PNG").clicked() {
+                self.on_export_png();
+            }
+            if ui.button("Export...").clicked() {
+                self.on_export_dialog();
+            }
+            let fs_label = if self.is_fullscreen {
+                "Restore (Esc)"
+            } else {
+                "Fullscreen (F11)"
+            };
+            if ui.button(fs_label).clicked() {
+                self.on_toggle_fullscreen();
+            }
+            if !self.is_fullscreen && ui.button("Close").clicked() {
                 self.on_close();
             }
         });
 
         ui.separator();
         let total_w = ui.available_width();
+        let total_h = ui.available_height();
         let left_w = 178.0_f32;
         let right_zones_w = 165.0_f32;
-        let canvas_w = (total_w - left_w - right_zones_w - 32.0).clamp(320.0, 620.0);
+        // Responsive canvas width: expands smoothly with window resize and fullscreen.
+        let canvas_w = (total_w - left_w - right_zones_w - 32.0).max(280.0);
+        let canvas_h = (total_h - 68.0).max(240.0);
 
         ui.horizontal_top(|ui| {
             // Left column palette (~178px).
@@ -945,7 +982,7 @@ impl InteractiveGraphBuilder {
                 egui::ScrollArea::vertical()
                     .id_salt("gb_columns_scroll")
                     .auto_shrink([false, false])
-                    .max_height(360.0)
+                    .max_height((total_h - 56.0).max(260.0))
                     .show(ui, |ui| {
                         let query = self.search.to_lowercase();
                         for col in columns {
@@ -970,14 +1007,14 @@ impl InteractiveGraphBuilder {
 
             ui.separator();
 
-            // Center spatial canvas (explicit width so Color/Wrap never clip).
+            // Center spatial canvas (responsive width & height).
             ui.vertical(|ui| {
                 ui.set_min_width(canvas_w);
                 ui.set_max_width(canvas_w);
                 ui.horizontal(|ui| {
                     self.drop_zone(ui, panel, BuilderRole::Y);
                 });
-                self.render_canvas(ui, panel, columns, rows, row_ids, row_states, selection, canvas_w);
+                self.render_canvas(ui, panel, columns, rows, row_ids, row_states, selection, canvas_w, canvas_h);
                 ui.horizontal(|ui| {
                     self.drop_zone(ui, panel, BuilderRole::X);
                 });
@@ -1052,6 +1089,7 @@ impl InteractiveGraphBuilder {
         row_states: &[leap_core::RowStateFlags],
         selection: &mut leap_core::SelectionSet,
         canvas_w: f32,
+        canvas_h: f32,
     ) {
         let spec = panel.build_spec();
         if !spec.is_valid() {
@@ -1075,10 +1113,11 @@ impl InteractiveGraphBuilder {
         let color_keys: Vec<String> = group_colors.iter().map(|(k, _)| k.clone()).collect();
 
         if wrap_levels.len() <= 1 {
-            self.render_one_plot(ui, panel, &points, 0, dark, line_color, faint_color, selection, spec.layer, &color_keys, &group_colors, canvas_w);
+            self.render_one_plot(ui, panel, &points, 0, dark, line_color, faint_color, selection, spec.layer, &color_keys, &group_colors, canvas_w, canvas_h);
         } else {
             let facet_w = ((canvas_w - 12.0) * 0.5).max(180.0);
             let row_count = wrap_levels.len().div_ceil(2);
+            let facet_h = ((canvas_h / row_count.max(1) as f32) - 24.0).max(170.0);
             for r in 0..row_count {
                 ui.horizontal(|ui| {
                     for c in 0..2 {
@@ -1092,7 +1131,7 @@ impl InteractiveGraphBuilder {
                                     .filter(|p| p.wrap_key == level)
                                     .cloned()
                                     .collect();
-                                self.render_one_plot(ui, panel, &facet, idx, dark, line_color, faint_color, selection, spec.layer, &color_keys, &group_colors, facet_w);
+                                self.render_one_plot(ui, panel, &facet, idx, dark, line_color, faint_color, selection, spec.layer, &color_keys, &group_colors, facet_w, facet_h);
                             });
                         }
                     }
@@ -1101,6 +1140,7 @@ impl InteractiveGraphBuilder {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_one_plot(
         &mut self,
         ui: &mut egui::Ui,
@@ -1115,6 +1155,7 @@ impl InteractiveGraphBuilder {
         color_keys: &[String],
         group_colors: &[(String, Color32)],
         plot_w: f32,
+        plot_h: f32,
     ) {
         let x_name = panel.x_col.clone().unwrap_or_default();
         let y_name = panel.y_col.clone().unwrap_or_default();
@@ -1133,7 +1174,7 @@ impl InteractiveGraphBuilder {
 
         let mut plot = Plot::new(format!("builder_canvas_{idx}"))
             .width(plot_w)
-            .height(330.0)
+            .height(plot_h.max(170.0))
             .allow_drag(false)
             .allow_boxed_zoom(false)
             .allow_double_click_reset(false)
@@ -1377,6 +1418,12 @@ impl InteractiveGraphBuilder {
                 }
             }
         });
+
+        // Record rendered plot bounding rect for resize/fullscreen verification.
+        if idx == 0 {
+            let r = resp.response.rect;
+            self.last_plot_rect = Some([r.min.x, r.min.y, r.width(), r.height()]);
+        }
 
         // Input handling for drag-rectangle linked brushing.
         if use_brush {

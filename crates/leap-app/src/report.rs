@@ -24,6 +24,7 @@ pub enum ReportAction {
     SaveResiduals,
     SaveScriptToTable,
     ExportSvg,
+    ExportPng,
     ExportJson,
 }
 
@@ -34,15 +35,17 @@ impl ReportAction {
             ReportAction::SaveResiduals => "Save Residuals",
             ReportAction::SaveScriptToTable => "Save Script to Table",
             ReportAction::ExportSvg => "Export SVG",
+            ReportAction::ExportPng => "Export PNG",
             ReportAction::ExportJson => "Export JSON",
         }
     }
 
-    pub const ALL: [ReportAction; 5] = [
+    pub const ALL: [ReportAction; 6] = [
         ReportAction::ToggleCiPi,
         ReportAction::SaveResiduals,
         ReportAction::SaveScriptToTable,
         ReportAction::ExportSvg,
+        ReportAction::ExportPng,
         ReportAction::ExportJson,
     ];
 }
@@ -120,6 +123,7 @@ pub struct ReportActionSink {
     pub residuals_saved: usize,
     pub scripts_saved: usize,
     pub svg_exported: usize,
+    pub png_exported: usize,
     pub json_exported: usize,
     pub last_action: Option<ReportAction>,
 }
@@ -132,6 +136,7 @@ impl ReportActionSink {
             ReportAction::SaveResiduals => self.residuals_saved += 1,
             ReportAction::SaveScriptToTable => self.scripts_saved += 1,
             ReportAction::ExportSvg => self.svg_exported += 1,
+            ReportAction::ExportPng => self.png_exported += 1,
             ReportAction::ExportJson => self.json_exported += 1,
         }
     }
@@ -417,6 +422,14 @@ pub enum ReportVisual {
 
 // ── ReportWindow ───────────────────────────────────────────────────────────
 
+/// Chart-scoped export request emitted by a [`ReportWindow`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportChartExportRequest {
+    pub chart_key: Option<String>,
+    pub format: leap_plot::export::ExportFormat,
+    pub open_dialog: bool,
+}
+
 /// Independent, rich, linked floating report window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReportWindow {
@@ -431,6 +444,9 @@ pub struct ReportWindow {
     pub visual: ReportVisual,
     pub status_message: Option<String>,
     pending_actions: Vec<ReportAction>,
+    pending_exports: Vec<ReportChartExportRequest>,
+    pending_fullscreen: Option<Option<String>>,
+    pub last_plot_rects: std::collections::BTreeMap<String, [f32; 4]>,
     brush_start: Option<(f64, f64)>,
     brush_end: Option<(f64, f64)>,
     pub section_open: std::collections::BTreeMap<String, bool>,
@@ -457,6 +473,9 @@ impl ReportWindow {
             visual,
             status_message: None,
             pending_actions: Vec::new(),
+            pending_exports: Vec::new(),
+            pending_fullscreen: None,
+            last_plot_rects: std::collections::BTreeMap::new(),
             brush_start: None,
             brush_end: None,
             section_open: std::collections::BTreeMap::new(),
@@ -466,6 +485,16 @@ impl ReportWindow {
     /// Drain the queued action side effects (executed by the app shell).
     pub fn take_actions(&mut self) -> Vec<ReportAction> {
         std::mem::take(&mut self.pending_actions)
+    }
+
+    /// Drain queued per-chart SVG/PNG export requests.
+    pub fn take_export_requests(&mut self) -> Vec<ReportChartExportRequest> {
+        std::mem::take(&mut self.pending_exports)
+    }
+
+    /// Drain any pending fullscreen toggle request (`Some(None)` = window, `Some(Some(chart))` = chart).
+    pub fn take_fullscreen_request(&mut self) -> Option<Option<String>> {
+        self.pending_fullscreen.take()
     }
 
     /// Hidden rows (per aligned `row_states`/`row_ids`) that must be omitted
@@ -490,18 +519,82 @@ impl ReportWindow {
     /// Section header with `v`/`>` disclosure chevron; returns open state.
     fn section_header(&mut self, ui: &mut Ui, id: &str, title: &str) -> bool {
         let open = self.section_open.get(id).copied().unwrap_or(true);
-        let glyph = if open { "v" } else { ">" };
-        let resp = ui.add(
-            egui::Button::new(RichText::new(glyph).monospace().size(12.0))
-                .frame(false)
-                .sense(Sense::click()),
-        );
         let mut open = open;
-        if resp.clicked() {
-            open = !open;
-            self.section_open.insert(id.to_string(), open);
+        ui.horizontal(|ui| {
+            let glyph = if open { "v" } else { ">" };
+            let resp = ui.add(
+                egui::Button::new(RichText::new(glyph).monospace().size(12.0))
+                    .frame(false)
+                    .sense(Sense::click()),
+            );
+            if resp.clicked() {
+                open = !open;
+                self.section_open.insert(id.to_string(), open);
+            }
+            ui.strong(RichText::new(title).size(13.0));
+        });
+        ui.separator();
+        open
+    }
+
+    /// Chart section header with disclosure chevron + inline `SVG`, `PNG`, and `Fullscreen` buttons.
+    fn chart_section_header(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        title: &str,
+        chart_key: &str,
+        focused_chart: Option<&str>,
+    ) -> bool {
+        if focused_chart == Some(chart_key) {
+            return true;
         }
-        ui.strong(RichText::new(title).size(13.0));
+        let open = self.section_open.get(id).copied().unwrap_or(true);
+        let mut open = open;
+        ui.horizontal(|ui| {
+            let glyph = if open { "v" } else { ">" };
+            let resp = ui.add(
+                egui::Button::new(RichText::new(glyph).monospace().size(12.0))
+                    .frame(false)
+                    .sense(Sense::click()),
+            );
+            if resp.clicked() {
+                open = !open;
+                self.section_open.insert(id.to_string(), open);
+            }
+            ui.strong(RichText::new(title).size(13.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("Fullscreen")
+                    .on_hover_text("Focus this chart fullscreen (F11 / Esc to restore)")
+                    .clicked()
+                {
+                    self.pending_fullscreen = Some(Some(chart_key.to_string()));
+                }
+                if ui
+                    .small_button("PNG")
+                    .on_hover_text("Export this chart as high-DPI PNG")
+                    .clicked()
+                {
+                    self.pending_exports.push(ReportChartExportRequest {
+                        chart_key: Some(chart_key.to_string()),
+                        format: leap_plot::export::ExportFormat::Png,
+                        open_dialog: true,
+                    });
+                }
+                if ui
+                    .small_button("SVG")
+                    .on_hover_text("Export this chart as vector SVG")
+                    .clicked()
+                {
+                    self.pending_exports.push(ReportChartExportRequest {
+                        chart_key: Some(chart_key.to_string()),
+                        format: leap_plot::export::ExportFormat::Svg,
+                        open_dialog: true,
+                    });
+                }
+            });
+        });
         ui.separator();
         open
     }
@@ -518,6 +611,19 @@ impl ReportWindow {
         row_states: &[leap_core::RowStateFlags],
         row_ids: &[u64],
     ) {
+        self.render_contents_with_mode(ui, selection, row_states, row_ids, false, None);
+    }
+
+    /// Render report contents in floating, fullscreen-window, or single-chart focus mode.
+    pub fn render_contents_with_mode(
+        &mut self,
+        ui: &mut Ui,
+        selection: &mut SelectionSet,
+        row_states: &[leap_core::RowStateFlags],
+        row_ids: &[u64],
+        is_fullscreen: bool,
+        only_chart: Option<&str>,
+    ) {
         if !self.open {
             return;
         }
@@ -525,20 +631,38 @@ impl ReportWindow {
         let accent = Color32::from_rgb(0xe3, 0x6b, 0x2c);
         let background = if dark { Color32::from_rgb(0x9a, 0xa7, 0xb8) } else { Color32::from_rgb(0x5b, 0x7d, 0x9e) };
 
-        // Header bar: title + clean-room "..." action menu.
-        ui.horizontal(|ui| {
-            ui.strong(RichText::new(self.title.as_str()).size(16.0));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.menu_button("...", |ui| {
-                    for action in ReportAction::ALL {
-                        if ui.button(action.label()).clicked() {
-                            self.apply_menu_action(action);
+        if !is_fullscreen {
+            // Header bar: title + Fullscreen toggle + clean-room "..." action menu.
+            ui.horizontal(|ui| {
+                ui.strong(RichText::new(self.title.as_str()).size(16.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.menu_button("...", |ui| {
+                        for action in ReportAction::ALL {
+                            if ui.button(action.label()).clicked() {
+                                self.apply_menu_action(action);
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Export Plot...").clicked() {
+                            self.pending_exports.push(ReportChartExportRequest {
+                                chart_key: None,
+                                format: leap_plot::export::ExportFormat::Svg,
+                                open_dialog: true,
+                            });
                             ui.close_menu();
                         }
+                    });
+                    if ui
+                        .small_button("Fullscreen (F11)")
+                        .on_hover_text("Expand report to fill workbench (F11 / Esc to restore)")
+                        .clicked()
+                    {
+                        self.pending_fullscreen = Some(None);
                     }
                 });
             });
-        });
+        }
 
         if let Some(msg) = self.status_message.clone() {
             ui.horizontal(|ui| {
@@ -550,37 +674,53 @@ impl ReportWindow {
             });
         }
 
+        // Responsive plot height derived from available container height.
+        let avail_h = ui.available_height().max(200.0);
+        let single_plot_h = if only_chart.is_some() {
+            (avail_h - 16.0).max(260.0)
+        } else if is_fullscreen {
+            (avail_h * 0.62).clamp(280.0, 760.0)
+        } else {
+            (avail_h * 0.48).clamp(180.0, 560.0)
+        };
+        let dual_plot_h = if only_chart.is_some() {
+            (avail_h - 16.0).max(260.0)
+        } else if is_fullscreen {
+            (avail_h * 0.46).clamp(240.0, 560.0)
+        } else {
+            (avail_h * 0.36).clamp(170.0, 440.0)
+        };
+
         let hidden = Self::hidden_ids(row_ids, row_states);
         let visual = self.visual.clone();
-        match visual {
+        let win_id = self.id;
+        let mut draw_body = |ui: &mut Ui| match visual.clone() {
             ReportVisual::Distribution { col: _col, values, quantiles, moments } => {
-                self.render_distribution(ui, &hidden, &values, &quantiles, &moments, selection, dark, accent, background);
+                self.render_distribution(ui, &hidden, &values, &quantiles, &moments, selection, dark, accent, background, single_plot_h, only_chart);
             }
             ReportVisual::FitYByX { x_col, y_col, points, intercept, slope, x_mean, x_sxx, residual_sd, n_used, summary, anova, params } => {
                 let _ = (x_col, y_col);
                 let visible: Vec<(RowId, f64, f64)> = points.into_iter().filter(|(id, _, _)| !hidden.contains(id)).collect();
-                self.render_fit_y_by_x(ui, &visible, intercept, slope, x_mean, x_sxx, residual_sd, n_used, &summary, &anova, &params, selection, dark, accent, background);
+                self.render_fit_y_by_x(ui, &visible, intercept, slope, x_mean, x_sxx, residual_sd, n_used, &summary, &anova, &params, selection, dark, accent, background, single_plot_h, only_chart);
             }
             ReportVisual::FitModel { y_col, fitted, actual, residuals, summary, params } => {
                 let _ = y_col;
                 let mut visible: Vec<(RowId, f64, f64, f64)> = Vec::new();
-                // (row_id, fitted_x, actual_y, residual)
                 for (i, (id, fx)) in fitted.iter().enumerate() {
                     if hidden.contains(id) { continue; }
                     let ay = actual.get(i).copied().unwrap_or(*fx);
                     let r = residuals.get(i).copied().unwrap_or(0.0);
                     visible.push((*id, *fx, ay, r));
                 }
-                self.render_fit_model(ui, &visible, &summary, &params, selection, dark, accent, background);
+                self.render_fit_model(ui, &visible, &summary, &params, selection, dark, accent, background, dual_plot_h, only_chart);
             }
             ReportVisual::Multivariate { labels, corr_matrix, eigenvalues, scores } => {
-                let _ = (&labels, &corr_matrix);
                 let visible: Vec<(RowId, f64, f64)> = scores.into_iter().filter(|(id, _, _)| !hidden.contains(id)).collect();
-                self.render_multivariate(ui, &labels, &corr_matrix, &eigenvalues, &visible, selection, dark, accent, background);
+                self.render_multivariate(ui, &labels, &corr_matrix, &eigenvalues, &visible, selection, dark, accent, background, dual_plot_h, only_chart);
             }
             ReportVisual::Contingency { x_col, y_col, x_levels, y_levels, counts, stats } => {
                 let _ = (&x_col, &y_col);
-                self.render_contingency(ui, &x_levels, &y_levels, &counts, &stats, dark);
+                self.render_contingency(ui, &x_levels, &y_levels, &counts, &stats, dark, single_plot_h, only_chart);
             }
             ReportVisual::TextOnly { lines } => {
                 let _ = lines;
@@ -589,11 +729,23 @@ impl ReportWindow {
                     render_report_tree(ui, &mut self.nodes, &mut self.sink);
                 }
             }
+        };
+
+        if only_chart.is_some() {
+            draw_body(ui);
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt(("report_body_scroll", win_id, is_fullscreen))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    draw_body(ui);
+                });
         }
     }
 
     // ── Distribution ───────────────────────────────────────────────────────
 
+    #[allow(clippy::too_many_arguments)]
     fn render_distribution(
         &mut self,
         ui: &mut Ui,
@@ -605,8 +757,10 @@ impl ReportWindow {
         dark: bool,
         accent: Color32,
         background: Color32,
+        plot_h: f32,
+        only_chart: Option<&str>,
     ) {
-        let open = self.section_header(ui, "distribution.histogram", "Histogram");
+        let open = self.chart_section_header(ui, "distribution.histogram", "Histogram", "histogram", only_chart);
         let visible: Vec<(RowId, f64)> = values.iter().copied().filter(|(id, _)| !hidden.contains(id)).collect();
         if open {
             let bins_count = 12.min(visible.len().max(1));
@@ -621,8 +775,8 @@ impl ReportWindow {
             } else {
                 1.0
             };
-            Plot::new("report_distribution_hist")
-                .height(180.0)
+            let resp = Plot::new(("report_distribution_hist", self.id, only_chart.is_some()))
+                .height(plot_h)
                 .show_background(true)
                 .allow_drag(false)
                 .allow_boxed_zoom(false)
@@ -639,10 +793,15 @@ impl ReportWindow {
                     if !all.is_empty() { plot_ui.bar_chart(BarChart::new(all).name("Distribution")); }
                     if !sel.is_empty() { plot_ui.bar_chart(BarChart::new(sel).name("Selected")); }
                 });
+            let r = resp.response.rect;
+            self.last_plot_rects.insert("histogram".to_string(), [r.min.x, r.min.y, r.width(), r.height()]);
+        }
+        if only_chart.is_some() {
+            return;
         }
 
         if self.section_header(ui, "distribution.quantiles", "Quantiles") {
-            egui::Grid::new("report-quantiles").num_columns(2).min_col_width(70.0).show(ui, |ui| {
+            egui::Grid::new(("report-quantiles", self.id)).num_columns(2).min_col_width(70.0).show(ui, |ui| {
                 for (label, value) in quantiles {
                     ui.label(label);
                     ui.label(format!("{value:.4}"));
@@ -653,7 +812,7 @@ impl ReportWindow {
 
         if self.section_header(ui, "distribution.moments", "Summary Moments") {
             let _ = dark;
-            egui::Grid::new("report-moments").num_columns(2).min_col_width(70.0).show(ui, |ui| {
+            egui::Grid::new(("report-moments", self.id)).num_columns(2).min_col_width(70.0).show(ui, |ui| {
                 for (label, value) in moments {
                     ui.label(label);
                     ui.label(value);
@@ -665,6 +824,7 @@ impl ReportWindow {
 
     // ── FitYByX ────────────────────────────────────────────────────────────
 
+    #[allow(clippy::too_many_arguments)]
     fn render_fit_y_by_x(
         &mut self,
         ui: &mut Ui,
@@ -682,8 +842,10 @@ impl ReportWindow {
         dark: bool,
         accent: Color32,
         background: Color32,
+        plot_h: f32,
+        only_chart: Option<&str>,
     ) {
-        let open = self.section_header(ui, "fitybx.plot", "Scatter / Fit");
+        let open = self.chart_section_header(ui, "fitybx.plot", "Scatter / Fit", "scatter_fit", only_chart);
         if open {
             let (x_min, x_max) = if visible.is_empty() {
                 (0.0, 1.0)
@@ -704,7 +866,8 @@ impl ReportWindow {
             let show_ci = self.show_ci_pi;
             let points = visible.to_vec();
             let visible_for_extra = visible.to_vec();
-            self.brush_scatter(ui, "report_fitybx_scatter", &points, selection, dark, accent, background, |plot_ui| {
+            let plot_id = format!("report_fitybx_scatter_{}_{}", self.id, only_chart.is_some());
+            self.brush_scatter(ui, &plot_id, "scatter_fit", plot_h, &points, selection, dark, accent, background, |plot_ui| {
                 if visible_for_extra.is_empty() { return; }
                 plot_ui.line(Line::new(vec![[x_min, intercept + slope * x_min], [x_max, intercept + slope * x_max]]).width(2.0_f32).color(accent).name("fit"));
                 if show_ci {
@@ -730,9 +893,12 @@ impl ReportWindow {
                 }
             });
         }
+        if only_chart.is_some() {
+            return;
+        }
 
         if self.section_header(ui, "fitybx.summary", "Summary of Fit") {
-            egui::Grid::new("report-summary-fit").num_columns(2).show(ui, |ui| {
+            egui::Grid::new(("report-summary-fit", self.id)).num_columns(2).show(ui, |ui| {
                 for (label, value) in summary {
                     ui.label(label);
                     ui.label(value);
@@ -742,7 +908,7 @@ impl ReportWindow {
         }
 
         if self.section_header(ui, "fitybx.anova", "ANOVA") {
-            egui::Grid::new("report-anova").num_columns(5).show(ui, |ui| {
+            egui::Grid::new(("report-anova", self.id)).num_columns(5).show(ui, |ui| {
                 ui.strong("Source"); ui.strong("SS"); ui.strong("DF"); ui.strong("MS"); ui.strong("F"); ui.end_row();
                 for row in anova {
                     for cell in row.iter() { ui.label(cell); }
@@ -752,7 +918,7 @@ impl ReportWindow {
         }
 
         if self.section_header(ui, "fitybx.params", "Parameter Estimates") {
-            egui::Grid::new("report-params").num_columns(5).show(ui, |ui| {
+            egui::Grid::new(("report-params", self.id)).num_columns(5).show(ui, |ui| {
                 ui.strong("Term"); ui.strong("Estimate"); ui.strong("SE"); ui.strong("t"); ui.strong("p"); ui.end_row();
                 for row in params {
                     for cell in row.iter() { ui.label(cell); }
@@ -764,6 +930,7 @@ impl ReportWindow {
 
     // ── FitModel ───────────────────────────────────────────────────────────
 
+    #[allow(clippy::too_many_arguments)]
     fn render_fit_model(
         &mut self,
         ui: &mut Ui,
@@ -774,40 +941,49 @@ impl ReportWindow {
         dark: bool,
         accent: Color32,
         background: Color32,
+        plot_h: f32,
+        only_chart: Option<&str>,
     ) {
-        if self.section_header(ui, "fitmodel.summary", "Model Summary") {
-            egui::Grid::new("report-model-summary").num_columns(2).show(ui, |ui| {
-                for (label, value) in summary {
-                    ui.label(label);
-                    ui.label(value);
-                    ui.end_row();
-                }
-            });
-        }
-        if self.section_header(ui, "fitmodel.params", "Parameter Estimates") {
-            egui::Grid::new("report-model-params").num_columns(5).show(ui, |ui| {
-                ui.strong("Term"); ui.strong("Estimate"); ui.strong("SE"); ui.strong("t"); ui.strong("p"); ui.end_row();
-                for row in params {
-                    for cell in row.iter() { ui.label(cell); }
-                    ui.end_row();
-                }
-            });
+        if only_chart.is_none() {
+            if self.section_header(ui, "fitmodel.summary", "Model Summary") {
+                egui::Grid::new(("report-model-summary", self.id)).num_columns(2).show(ui, |ui| {
+                    for (label, value) in summary {
+                        ui.label(label);
+                        ui.label(value);
+                        ui.end_row();
+                    }
+                });
+            }
+            if self.section_header(ui, "fitmodel.params", "Parameter Estimates") {
+                egui::Grid::new(("report-model-params", self.id)).num_columns(5).show(ui, |ui| {
+                    ui.strong("Term"); ui.strong("Estimate"); ui.strong("SE"); ui.strong("t"); ui.strong("p"); ui.end_row();
+                    for row in params {
+                        for cell in row.iter() { ui.label(cell); }
+                        ui.end_row();
+                    }
+                });
+            }
         }
 
-        if self.section_header(ui, "fitmodel.actual_predicted", "Actual vs Predicted") {
+        if (only_chart.is_none() || only_chart == Some("actual_predicted"))
+            && self.chart_section_header(ui, "fitmodel.actual_predicted", "Actual vs Predicted", "actual_predicted", only_chart)
+        {
             let pts: Vec<(RowId, f64, f64)> = visible.iter().map(|(id, fx, ay, _)| (*id, *fx, *ay)).collect();
-            self.brush_scatter(ui, "report_fitmodel_actual_pred", &pts, selection, dark, accent, background, |_| {});
+            let pid = format!("report_fitmodel_actual_pred_{}_{}", self.id, only_chart.is_some());
+            self.brush_scatter(ui, &pid, "actual_predicted", plot_h, &pts, selection, dark, accent, background, |_| {});
         }
 
-        if self.section_header(ui, "fitmodel.residual_fitted", "Residual vs Fitted") {
+        if (only_chart.is_none() || only_chart == Some("residual_fitted"))
+            && self.chart_section_header(ui, "fitmodel.residual_fitted", "Residual vs Fitted", "residual_fitted", only_chart)
+        {
             let pts: Vec<(RowId, f64, f64)> = visible.iter().map(|(id, fx, _, r)| (*id, *fx, *r)).collect();
-            // Draw a zero reference line.
             let (x_min, x_max) = if pts.is_empty() {
                 (0.0, 1.0)
             } else {
                 (pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min), pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max))
             };
-            self.brush_scatter(ui, "report_fitmodel_resid_fit", &pts, selection, dark, accent, background, |plot_ui| {
+            let pid = format!("report_fitmodel_resid_fit_{}_{}", self.id, only_chart.is_some());
+            self.brush_scatter(ui, &pid, "residual_fitted", plot_h, &pts, selection, dark, accent, background, |plot_ui| {
                 plot_ui.line(Line::new(vec![[x_min, 0.0], [x_max, 0.0]]).width(1.5_f32).color(background).name("zero"));
             });
         }
@@ -815,6 +991,7 @@ impl ReportWindow {
 
     // ── Multivariate ───────────────────────────────────────────────────────
 
+    #[allow(clippy::too_many_arguments)]
     fn render_multivariate(
         &mut self,
         ui: &mut Ui,
@@ -826,17 +1003,18 @@ impl ReportWindow {
         dark: bool,
         accent: Color32,
         background: Color32,
+        plot_h: f32,
+        only_chart: Option<&str>,
     ) {
-        if self.section_header(ui, "mv.corr", "Correlation Matrix") {
+        if only_chart.is_none() && self.section_header(ui, "mv.corr", "Correlation Matrix") {
             let n = labels.len();
-            egui::Grid::new("report-corr").num_columns(n + 1).min_col_width(60.0).show(ui, |ui| {
+            egui::Grid::new(("report-corr", self.id)).num_columns(n + 1).min_col_width(60.0).show(ui, |ui| {
                 ui.label("");
                 for label in labels { ui.strong(label); }
                 ui.end_row();
                 for (i, row) in corr.iter().enumerate() {
                     ui.strong(labels.get(i).cloned().unwrap_or_default());
-                    for (j, value) in row.iter().enumerate() {
-                        let _ = (i, j);
+                    for value in row {
                         ui.label(format!("{value:.2}"));
                     }
                     ui.end_row();
@@ -844,30 +1022,36 @@ impl ReportWindow {
             });
         }
 
-        if self.section_header(ui, "mv.scree", "Scree Plot") {
+        if (only_chart.is_none() || only_chart == Some("scree"))
+            && self.chart_section_header(ui, "mv.scree", "Scree Plot", "scree", only_chart)
+        {
             let bars: Vec<Bar> = eigenvalues
                 .iter()
                 .enumerate()
                 .map(|(i, &v)| Bar::new(i as f64, v).width(0.6).fill(accent).stroke(egui::Stroke::NONE).name("eigenvalue"))
                 .collect();
-            Plot::new("report_scree_plot")
-                .height(160.0)
+            let resp = Plot::new(("report_scree_plot", self.id, only_chart.is_some()))
+                .height(plot_h)
                 .show_background(true)
                 .allow_drag(false).allow_boxed_zoom(false).allow_double_click_reset(false).allow_scroll(false).allow_zoom(false)
                 .show(ui, |plot_ui| {
                     if !bars.is_empty() { plot_ui.bar_chart(BarChart::new(bars).name("Scree")); }
                 });
+            let r = resp.response.rect;
+            self.last_plot_rects.insert("scree".to_string(), [r.min.x, r.min.y, r.width(), r.height()]);
         }
 
-        if self.section_header(ui, "mv.score", "PC1 vs PC2") {
-            let line_pts: Vec<(f64, f64)> = vec![(0.0, 0.0), (1.0, 1.0)]; // zero helper unused
-            let _ = line_pts;
-            self.brush_scatter(ui, "report_score_plot", visible, selection, dark, accent, background, |_| {});
+        if (only_chart.is_none() || only_chart == Some("scores"))
+            && self.chart_section_header(ui, "mv.score", "PC1 vs PC2", "scores", only_chart)
+        {
+            let pid = format!("report_score_plot_{}_{}", self.id, only_chart.is_some());
+            self.brush_scatter(ui, &pid, "scores", plot_h, visible, selection, dark, accent, background, |_| {});
         }
     }
 
     // ── Contingency ────────────────────────────────────────────────────────
 
+    #[allow(clippy::too_many_arguments)]
     fn render_contingency(
         &mut self,
         ui: &mut Ui,
@@ -876,6 +1060,8 @@ impl ReportWindow {
         counts: &[Vec<usize>],
         stats: &[(String, String)],
         dark: bool,
+        plot_h: f32,
+        only_chart: Option<&str>,
     ) {
         let dark_palette = [
             Color32::from_rgb(0x5b, 0x7d, 0x9e),
@@ -891,7 +1077,7 @@ impl ReportWindow {
             dark_palette.to_vec()
         };
 
-        if self.section_header(ui, "contingency.chart", "Proportion Chart") {
+        if self.chart_section_header(ui, "contingency.chart", "Proportion Chart", "contingency", only_chart) {
             let mut bars: Vec<Bar> = Vec::new();
             for (i, row) in counts.iter().enumerate() {
                 let row_total: usize = row.iter().sum();
@@ -905,20 +1091,23 @@ impl ReportWindow {
                     offset += frac;
                 }
             }
-            let x_labels: Vec<String> = x_levels.to_vec();
-            Plot::new("report_contingency_chart")
-                .height(180.0)
+            let resp = Plot::new(("report_contingency_chart", self.id, only_chart.is_some()))
+                .height(plot_h)
                 .show_background(true)
                 .allow_drag(false).allow_boxed_zoom(false).allow_double_click_reset(false).allow_scroll(false).allow_zoom(false)
                 .show(ui, |plot_ui| {
                     if !bars.is_empty() { plot_ui.bar_chart(BarChart::new(bars).name("Contingency proportions")); }
                 });
-            let _ = x_labels;
+            let r = resp.response.rect;
+            self.last_plot_rects.insert("contingency".to_string(), [r.min.x, r.min.y, r.width(), r.height()]);
+        }
+        if only_chart.is_some() {
+            return;
         }
 
         if self.section_header(ui, "contingency.table", "Contingency Table") {
             let n = y_levels.len();
-            egui::Grid::new("report-contingency").num_columns(n + 1).min_col_width(60.0).show(ui, |ui| {
+            egui::Grid::new(("report-contingency", self.id)).num_columns(n + 1).min_col_width(60.0).show(ui, |ui| {
                 ui.label("");
                 for y in y_levels { ui.strong(y); }
                 ui.strong("Total");
@@ -934,7 +1123,7 @@ impl ReportWindow {
         }
 
         if self.section_header(ui, "contingency.stats", "Test Statistics") {
-            egui::Grid::new("report-contingency-stats").num_columns(2).show(ui, |ui| {
+            egui::Grid::new(("report-contingency-stats", self.id)).num_columns(2).show(ui, |ui| {
                 for (label, value) in stats {
                     ui.label(label);
                     ui.label(value);
@@ -946,10 +1135,13 @@ impl ReportWindow {
 
     // ── shared brushable scatter ───────────────────────────────────────────
 
+    #[allow(clippy::too_many_arguments)]
     fn brush_scatter(
         &mut self,
         ui: &mut Ui,
         plot_id: &str,
+        chart_key: &str,
+        plot_h: f32,
         points: &[(RowId, f64, f64)],
         selection: &mut SelectionSet,
         dark: bool,
@@ -969,7 +1161,7 @@ impl ReportWindow {
         }
 
         let resp = Plot::new(plot_id)
-            .height(180.0)
+            .height(plot_h)
             .allow_drag(false)
             .allow_boxed_zoom(false)
             .allow_double_click_reset(false)
@@ -984,6 +1176,8 @@ impl ReportWindow {
                 }
                 extra(plot_ui);
             });
+        let r = resp.response.rect;
+        self.last_plot_rects.insert(chart_key.to_string(), [r.min.x, r.min.y, r.width(), r.height()]);
 
         let response = &resp.response;
         if response.is_pointer_button_down_on() {

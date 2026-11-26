@@ -82,6 +82,7 @@ pub enum MenuAction {
     ToggleSidebar,
     ToggleToolbar,
     WindowTileReports,
+    WindowToggleFullscreen,
     WindowCloseActive,
     WindowCloseAllReports,
     WindowFocusTable,
@@ -143,6 +144,7 @@ impl MenuAction {
             MenuAction::ToggleSidebar => "Ctrl+B",
             MenuAction::ToggleToolbar => "",
             MenuAction::WindowTileReports => "Ctrl+2",
+            MenuAction::WindowToggleFullscreen => "F11",
             MenuAction::WindowCloseActive => "Ctrl+W",
             MenuAction::WindowCloseAllReports => "Ctrl+Shift+W",
             MenuAction::WindowFocusTable => "Ctrl+1",
@@ -197,6 +199,7 @@ impl MenuAction {
             MenuAction::ToggleSidebar => Some((Key::B, Modifiers::CTRL)),
             MenuAction::WindowFocusTable => Some((Key::Num1, Modifiers::CTRL)),
             MenuAction::WindowTileReports => Some((Key::Num2, Modifiers::CTRL)),
+            MenuAction::WindowToggleFullscreen => Some((Key::F11, Modifiers::NONE)),
             MenuAction::WindowCloseActive => Some((Key::W, Modifiers::CTRL)),
             MenuAction::WindowCloseAllReports => Some((Key::W, Modifiers::CTRL | Modifiers::SHIFT)),
             MenuAction::QuickSearch => Some((Key::Comma, Modifiers::CTRL)),
@@ -262,6 +265,7 @@ impl MenuAction {
             MenuAction::ToggleSidebar => "Toggle Sidebar",
             MenuAction::ToggleToolbar => "Toggle Toolbar",
             MenuAction::WindowTileReports => "Tile Open Windows",
+            MenuAction::WindowToggleFullscreen => "Fullscreen Focus",
             MenuAction::WindowCloseActive => "Close Active Window",
             MenuAction::WindowCloseAllReports => "Close All Reports",
             MenuAction::WindowFocusTable => "Focus Data Table",
@@ -513,6 +517,7 @@ const COLS_MENU: &[MenuEntry] = &[
 const WINDOW_MENU: &[MenuEntry] = &[
     MenuEntry::new(MenuAction::WindowFocusTable),
     MenuEntry::new(MenuAction::WindowTileReports),
+    MenuEntry::new(MenuAction::WindowToggleFullscreen),
     MenuEntry::new(MenuAction::WindowCloseActive),
     MenuEntry::new(MenuAction::WindowCloseAllReports),
 ];
@@ -531,6 +536,7 @@ pub const SHORTCUT_REFERENCE_CLASSIC: &[(&str, &str, &str)] = &[
     ("Classic Workbench & Windows", "F1 / Ctrl+/", "Keyboard Shortcuts reference (this menu)"),
     ("Classic Workbench & Windows", "Ctrl+1", "Focus Data Table (dismiss modals & Graph Builder)"),
     ("Classic Workbench & Windows", "Ctrl+2", "Tile Open Floating Report Windows Side-by-Side"),
+    ("Classic Workbench & Windows", "F11 / Ctrl+Shift+F", "Toggle Fullscreen Focus on Active Chart or Window (Esc to restore)"),
     ("Classic Workbench & Windows", "Ctrl+W", "Close Active Report, Graph Builder, or Dialog"),
     ("Classic Workbench & Windows", "Ctrl+Shift+W", "Close All Floating Report Windows"),
     ("Classic Workbench & Windows", "Ctrl+B", "Toggle 3-Pane Data Table Sidebar"),
@@ -581,6 +587,7 @@ pub const SHORTCUT_REFERENCE_MODERN: &[(&str, &str, &str)] = &[
     ("Modern Docked Layout", "Drag Left Scatter", "Brush-select rows across Linked Plots & Data Grid"),
     ("Modern Docked Layout", "Click Left Scatter", "Clear brushed row selection"),
     ("Modern Docked Layout", "Ctrl+1", "Focus Docked Data Grid (close dialogs)"),
+    ("Modern Docked Layout", "F11 / Ctrl+Shift+F", "Toggle Fullscreen Focus on Active Chart or Workbench (Esc to restore)"),
     ("Modern Docked Layout", "Ctrl+W", "Close Active Modal or Engineering Drawer"),
     ("Modern Docked Layout", "Ctrl+Shift+P", "Switch Profile (Modern Docked <-> Classic Workbench)"),
     ("Modern Docked Layout", "Ctrl+Shift+T", "Cycle Theme (System / Light / Dark / High Contrast)"),
@@ -668,6 +675,7 @@ pub const QUICK_SEARCH_ACTIONS: &[MenuAction] = &[
     MenuAction::RowsClearAllStates,
     MenuAction::WindowFocusTable,
     MenuAction::WindowTileReports,
+    MenuAction::WindowToggleFullscreen,
     MenuAction::WindowCloseActive,
     MenuAction::WindowCloseAllReports,
     MenuAction::ToggleSidebar,
@@ -902,6 +910,12 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
         }
         if key == Key::Comma && mods_match(mods, Modifiers::CTRL) {
             events.push(MenuAction::QuickSearch);
+            continue;
+        }
+        if (key == Key::F11 && mods_match(mods, Modifiers::NONE))
+            || (key == Key::F && mods_match(mods, Modifiers::CTRL | Modifiers::SHIFT))
+        {
+            events.push(MenuAction::WindowToggleFullscreen);
             continue;
         }
         if text_focused {
@@ -1355,6 +1369,7 @@ mod tests {
                 &[
                     ("Focus Data Table", MenuAction::WindowFocusTable),
                     ("Tile Open Windows", MenuAction::WindowTileReports),
+                    ("Fullscreen Focus", MenuAction::WindowToggleFullscreen),
                     ("Close Active Window", MenuAction::WindowCloseActive),
                     ("Close All Reports", MenuAction::WindowCloseAllReports),
                 ],

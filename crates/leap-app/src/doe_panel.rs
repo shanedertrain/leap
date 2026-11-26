@@ -1026,8 +1026,9 @@ pub fn show(ui: &mut Ui, state: &mut DoePanel) {
     let color = Color32::from_rgb(0x22, 0x55, 0x99);
     let cur = state.factor_values.get(pf).copied().unwrap_or(f.mid());
     let cur_d = state.composite_desirability;
+    let plot_h = (ui.available_height() * 0.58).clamp(210.0, 680.0);
     Plot::new("doe_desirability_plot")
-        .height(220.0)
+        .height(plot_h)
         .include_y(0.0)
         .include_y(1.0)
         .show(ui, |p| {

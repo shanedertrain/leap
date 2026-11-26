@@ -20,6 +20,8 @@ verification. It is built for two jobs:
 | `--record-frames <DIR>` | Save lossless PNG frames to `DIR` for ffmpeg video export. |
 | `--record-every <N>` | Capture every Nth frame when recording (default: 1). Values are clamped to ≥ 1. |
 | `--size <W>x<H>` | Initial window size in points (default: 1440x900). Minimum inner size is 960x640. |
+| `--enable-control-ipc` | Enable opt-in local control IPC socket (`$XDG_RUNTIME_DIR/leap-<pid>.sock`, mode `0600`, zero TCP ports). |
+| `--control-socket <PATH>` | Enable local control IPC at an explicit local socket path (implies `--enable-control-ipc`). |
 | `-h`, `--help` | Print help. |
 
 ```
@@ -161,3 +163,48 @@ Existing scenario fixtures live in `scripts/scenarios/`:
 - `verify_ui_polish.json` — UI polish verification
 - `verify_g5_and_themes.json` — G5 engineering tabs × themes
 - `verify_g7_expansion.json` — G7 expansion verification
+
+## Live-Application Control MCP (`leap mcp`)
+
+`leap-desktop` supports opt-in local IPC control so an AI coding or analysis
+agent can inspect and drive a running desktop instance directly over MCP
+(JSON-RPC 2.0 on stdio) with **zero TCP listening ports** and **zero HTTP
+crates**:
+
+```bash
+# 1. Launch LEAP with opt-in local control IPC (Unix socket mode 0600)
+leap-desktop --demo --enable-control-ipc
+# Or specify an explicit socket path:
+leap-desktop --demo --control-socket "$XDG_RUNTIME_DIR/leap-live.sock"
+
+# 2. Point your MCP client at the local stdio bridge:
+leap mcp --socket "$XDG_RUNTIME_DIR/leap-live.sock"
+# (If --socket is omitted, `leap mcp` checks $LEAP_CONTROL_SOCKET and then
+# auto-discovers the most recent `leap-*.sock` in $XDG_RUNTIME_DIR.)
+```
+
+Exposed MCP tools (16 total):
+
+- Inspection & data: `leap_status`, `leap_inspect_state`, `leap_load_demo`,
+  `leap_open_dataset`, `leap_open_workspace`, `leap_save_workspace`
+- Linked brushing & row states: `leap_row_states` (`select`, `select_all`,
+  `clear_selection`, `invert_selection`, `exclude_selected`,
+  `hide_and_exclude_selected`, `clear_exclusions`, `hide_selected`,
+  `unhide_all`, `label_selected`, `clear_labels`, `clear_all`)
+- Statistical reports: `leap_launch_analysis`, `leap_list_reports`,
+  `leap_get_report_results`, `leap_report_action`
+- Visualization & workbenches: `leap_configure_graph_builder`,
+  `leap_open_engineering_tab`, `leap_set_view` (profile, theme, tile/cascade,
+  and window/chart fullscreen focus)
+- Image export & capture: `leap_export_plot` (SVG & `1x`–`4x` PNG for any
+  report, Graph Builder, or engineering chart), `leap_screenshot` (lossless
+  viewport PNG)
+
+Security guardrails:
+
+- File-writing tools (`leap_save_workspace`, `leap_export_plot`,
+  `leap_screenshot`) refuse to overwrite an existing path unless the caller
+  explicitly passes `"overwrite": true`.
+- The control socket is locked to `0600` on Unix and removed cleanly on exit.
+- Dataset strings, column names, and notes are flagged as untrusted data in
+  both MCP server instructions and `leap_inspect_state` output.

@@ -1,22 +1,26 @@
-# SVG Export & Table Scripts
+# SVG & PNG Export, Fullscreen Focus & Table Scripts
 
-Two export paths in the Graph Builder and reports: deterministic vector SVG export and **Save Script to Table**.
+Every chart across LEAP — core statistical reports, Interactive Graph Builder, engineering workbenches, and Modern Docked views — supports **deterministic vector SVG** export, **high-DPI PNG** export (`1x`–`4x`), **responsive resizing**, and **Fullscreen Focus** (`F11` / `Ctrl+Shift+F`, `Esc` to restore), alongside **Save Script to Table**.
 
 ![Tiled reports with linked brushing](../assets/screenshots/06_tiled_reports_brushing.png)
 
 ![Graph Builder scatter with smoother](../assets/screenshots/12_graph_builder_scatter_smooth.png)
 
-## Deterministic vector SVG export
+## Universal SVG & High-DPI PNG export
 
-**Export SVG** (Graph Builder toolbar, or the report action menu) renders the live `GraphSpec` through `leap-plot::builder::render_graph_svg` using deterministic defaults (`GraphExportOptions::default()`). It:
+All plots render through a shared deterministic 2D scene engine (`leap_plot::export::PlotScene`) that produces byte-identical vector SVG and anti-aliased RGBA PNGs with zero external binaries:
 
-- Requires X and Y to be assigned (`"Graph Builder: assign an X column first"` / Y).
-- Uses the current eligibility rules (eligible rows only, hidden rows omitted, excluded rows excluded from summary math).
-- Writes a pure-vector SVG file to the chosen path (atomic via normal file write); no pixels, no rasterization.
+- **One-click & unified dialog:** Every report chart section header (`SVG` / `PNG` / `Fullscreen`), report `...` menu (`Export SVG`, `Export PNG`, `Export Plot...`), Graph Builder toolbar (`Export SVG`, `Export PNG`, `Export...`), engineering workbench header, and Modern Docked panel exposes export controls. The unified **Export Plot** modal configures format (`SVG` / `PNG`), Light (Print) / Dark / Follow UI theme, logical `W x H`, PNG scale (`1x` / `2x` / `3x`), and destination path.
+- **Full chart coverage:**
+  - Core reports: Distribution (histogram + box strip), Fit Y by X (scatter + OLS + 95% CI/PI bands), Fit Model (Actual vs Predicted & Residual vs Fitted), Multivariate (Scree & PC1 vs PC2), Contingency (stacked proportion bars).
+  - Interactive Graph Builder: all 6 layers (`Scatter`, `Line`, `Smooth`, `Box`, `Bar`, `Histogram`), `Smoother` overlay, `Color` grouping, `Wrap` multi-panel faceting, `Hidden` omission, and `Labeled` point annotations.
+  - Engineering workbenches: DOE Desirability, Quality (SPC, Capability, Gage R&R), Reliability (Kaplan–Meier, Life Test, Cox/ALT), Time Series & DSP (Forecast + fan, ACF, PACF, Welch PSD, Butterworth filter), and Bayesian & Mixed Models (Conjugate posterior, MCMC 95% HDI, LMM BLUPs).
+- **CLI parity:** Use `leap graph-image <file> --kind scatter|line|histogram --format svg|png --scale 2 --theme light|dark --out plot.png` (alongside `leap graph-svg` and `leap export-svg`).
 
-Exported SVG honors the live layer choice (Scatter / Line / Smooth / Box / Bar / Histogram), the Color and Wrap assignments, and a legend.
+## Resizable child windows & Fullscreen Focus
 
-The CLI offers the same path via `leap graph-svg` (file, kind, x, y, column, bins, out, `--selected`), and `leap export-svg` (file, x, y, out).
+- Every floating report window, Graph Builder window, and engineering workbench is resizable with responsive plot areas that scale smoothly to the available width and height (preserving user-resized geometry across frames).
+- Click **Fullscreen (F11)** on any window header, **Fullscreen** on any individual chart section, or press `F11` / `Ctrl+Shift+F` to expand the active window or chart to fill the full workbench canvas. Press `Esc` (or click **Restore (Esc)**) to return to the exact prior floating window position and size.
 
 ## Sidebar `TableScript`s
 

@@ -993,8 +993,9 @@ fn render_km(ui: &mut Ui, state: &ReliabilityState) {
     }
 
     let mut any_points = false;
+    let km_h = (ui.available_height() * 0.56).clamp(220.0, 680.0);
     Plot::new("km_plot")
-        .height(260.0)
+        .height(km_h)
         .include_y(0.0)
         .include_y(1.0)
         .show(ui, |plot_ui| {

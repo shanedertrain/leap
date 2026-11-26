@@ -19,6 +19,7 @@
 //! through egui and is exercised headlessly via `egui::Context::run` tests.
 
 use egui::{Color32, RichText, Ui};
+use egui_plot::{Bar, BarChart, Line, Plot, Points};
 use leap_stats::bayes_ab::{bayesian_ab_binomial, bayesian_ab_normal, BinomialVariant, NormalVariant};
 use leap_stats::bayes_mcmc::{fit_ols, HmcConfig};
 use leap_stats::mixed::{fit_mixed, EstimationMode, MixedSpec};
@@ -654,6 +655,41 @@ fn show_conjugate(ui: &mut Ui, state: &mut BayesPanel) {
         ));
     });
     ui.weak("Multi-arm Bayesian A/B (control = A) computed by leap-stats; deterministic MC draws.");
+
+    // Responsive posterior density plot for Arm A vs Arm B.
+    let sd_a = summary.sd_a.max(1e-6);
+    let sd_b = summary.sd_b.max(1e-6);
+    let mut lo = (summary.mean_a - 4.0 * sd_a).min(summary.mean_b - 4.0 * sd_b);
+    let mut hi = (summary.mean_a + 4.0 * sd_a).max(summary.mean_b + 4.0 * sd_b);
+    if state.method == ConjugateMethod::BetaBinomial {
+        lo = lo.clamp(0.0, 1.0);
+        hi = hi.clamp(0.0, 1.0);
+    }
+    let pdf = |x: f64, mu: f64, sd: f64| -> f64 {
+        let z = (x - mu) / sd;
+        (-0.5 * z * z).exp() / (sd * (2.0 * std::f64::consts::PI).sqrt())
+    };
+    let n = 80usize;
+    let pts_a: Vec<[f64; 2]> = (0..=n)
+        .map(|i| {
+            let x = lo + (hi - lo) * (i as f64 / n as f64);
+            [x, pdf(x, summary.mean_a, sd_a)]
+        })
+        .collect();
+    let pts_b: Vec<[f64; 2]> = (0..=n)
+        .map(|i| {
+            let x = lo + (hi - lo) * (i as f64 / n as f64);
+            [x, pdf(x, summary.mean_b, sd_b)]
+        })
+        .collect();
+    let plot_h = (ui.available_height() * 0.55).clamp(180.0, 560.0);
+    Plot::new("bayes_conjugate_plot")
+        .height(plot_h)
+        .legend(egui_plot::Legend::default())
+        .show(ui, |plot_ui| {
+            plot_ui.line(Line::new(pts_a).name("Arm A").color(Color32::from_rgb(0x4a, 0x7b, 0xbb)).width(2.0_f32));
+            plot_ui.line(Line::new(pts_b).name("Arm B").color(Color32::from_rgb(0xe3, 0x6b, 0x2c)).width(2.0_f32));
+        });
 }
 
 fn show_conjugate_beta(ui: &mut Ui, state: &mut BayesPanel) {
@@ -769,7 +805,24 @@ fn show_mcmc(ui: &mut Ui, state: &mut BayesPanel) {
         "HMC via leap-stats (deterministic demo data, seeded). {}",
         if fallback { "Random-walk fallback used for at least one chain." } else { "HMC only." }
     ));
-    let _ = (accent, muted);
+
+    // Responsive 95% HDI interval plot for MCMC parameters.
+    let plot_h = (ui.available_height() * 0.52).clamp(180.0, 540.0);
+    Plot::new("bayes_mcmc_hdi_plot")
+        .height(plot_h)
+        .legend(egui_plot::Legend::default())
+        .show(ui, |plot_ui| {
+            for (i, name) in fit.param_names.iter().enumerate() {
+                let y = i as f64;
+                if let Some(&(lo, hi)) = fit.hdi95.get(i) {
+                    plot_ui.line(Line::new(vec![[lo, y], [hi, y]]).color(accent).width(3.0_f32).name(format!("{name} 95% HDI")));
+                }
+                if let Some(&m) = fit.mean.get(i) {
+                    plot_ui.points(Points::new(vec![[m, y]]).color(Color32::from_rgb(0xe3, 0x6b, 0x2c)).radius(4.5_f32).name(name.clone()));
+                }
+            }
+        });
+    let _ = muted;
 }
 
 fn show_lmm(ui: &mut Ui, state: &mut BayesPanel) {
@@ -846,6 +899,27 @@ fn show_lmm(ui: &mut Ui, state: &mut BayesPanel) {
         });
 
     ui.weak(format!("Method: {} | fit via leap-stats (deterministic demo data).", summary.method));
+
+    // Responsive BLUP random-intercept bar chart.
+    let plot_h = (ui.available_height() * 0.50).clamp(170.0, 520.0);
+    Plot::new("bayes_lmm_blup_plot")
+        .height(plot_h)
+        .show(ui, |plot_ui| {
+            let bars: Vec<Bar> = summary
+                .blup_intervals
+                .iter()
+                .enumerate()
+                .map(|(i, (name, est))| {
+                    let col = if *est >= 0.0 {
+                        Color32::from_rgb(0x4a, 0x7b, 0xbb)
+                    } else {
+                        Color32::from_rgb(0xe3, 0x6b, 0x2c)
+                    };
+                    Bar::new(i as f64, *est).width(0.6).fill(col).name(name.clone())
+                })
+                .collect();
+            plot_ui.bar_chart(BarChart::new(bars).name("BLUP intercepts"));
+        });
 }
 
 // -- tests ------------------------------

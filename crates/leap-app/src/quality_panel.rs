@@ -1126,9 +1126,10 @@ fn show_spc(ui: &mut egui::Ui, panel: &mut QualityPanel) {
     });
     let result = panel.spc_result();
 
-    // Chart.
+    // Responsive chart height: expands smoothly on window resize and fullscreen.
+    let plot_h = (ui.available_height() * 0.58).clamp(220.0, 680.0);
     let mut plot = Plot::new("spc_plot")
-        .height(260.0)
+        .height(plot_h)
         .allow_drag(false)
         .allow_boxed_zoom(false)
         .allow_zoom(false)
@@ -1243,9 +1244,10 @@ fn show_capability(ui: &mut egui::Ui, panel: &mut QualityPanel) {
         panel.capability_values.len()
     )));
 
-    // Capability histogram preview.
+    // Responsive capability histogram preview.
+    let cap_h = (ui.available_height() * 0.62).clamp(210.0, 660.0);
     let plot = Plot::new("capability_hist")
-        .height(220.0)
+        .height(cap_h)
         .allow_drag(false)
         .allow_boxed_zoom(false)
         .allow_zoom(false)

@@ -428,8 +428,9 @@ fn render_profiler_plot(ui: &mut Ui, state: &mut AnalysisState, result: &OlsResu
         return;
     }
 
+    let prof_h = (ui.available_height() * 0.55).clamp(210.0, 620.0);
     let plot = Plot::new("analysis_profiler")
-        .height(220.0)
+        .height(prof_h)
         .legend(Legend::default())
         .x_axis_label(state.x_col.clone())
         .y_axis_label(state.y_col.clone())
