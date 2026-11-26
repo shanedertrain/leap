@@ -161,6 +161,34 @@ impl Default for PluginPanel {
     }
 }
 
+impl Drop for PluginPanel {
+    fn drop(&mut self) {
+        if let Some(ref dir) = self.registry_dir {
+            let tmp = std::env::temp_dir();
+            // Only remove our own isolated `leap-demo-registry-*` scratch dirs.
+            let candidate = dir
+                .parent()
+                .filter(|p| {
+                    p.parent() == Some(tmp.as_path())
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("leap-demo-registry-"))
+                })
+                .or_else(|| {
+                    (dir.parent() == Some(tmp.as_path())
+                        && dir
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("leap-demo-registry-")))
+                    .then_some(dir.as_path())
+                });
+            if let Some(root) = candidate {
+                let _ = std::fs::remove_dir_all(root);
+            }
+        }
+    }
+}
+
 impl PluginPanel {
     /// Empty panel; `refresh_registry` populates it.
     pub fn new() -> Self {

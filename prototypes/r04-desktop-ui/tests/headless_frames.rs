@@ -206,13 +206,17 @@ fn headless_100k_row_frame_latency_over_100_frames() {
     let latencies = r04_desktop_ui::measure_latency(&mut app, 100, 10);
     assert_eq!(latencies.len(), 100);
     let stats = r04_desktop_ui::summarize_latencies(&latencies, 10);
-    let out_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("research")
-        .join("results")
-        .join("R04")
-        .join("egui_headless_results.json");
+    let out_path = if std::env::var_os("LEAP_UPDATE_RESEARCH_RESULTS").is_some() {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("research")
+            .join("results")
+            .join("R04")
+            .join("egui_headless_results.json")
+    } else {
+        std::env::temp_dir().join("leap_r04_egui_headless_results.json")
+    };
     let json = serde_json::to_string_pretty(&stats).unwrap();
     std::fs::write(&out_path, json).unwrap();
 

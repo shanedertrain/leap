@@ -998,12 +998,16 @@ pub mod validation {
     }
 
     pub fn write_report(report: &Report) -> PathBuf {
-        let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("research")
-            .join("results")
-            .join("R07");
+        let out_dir = if std::env::var_os("LEAP_UPDATE_RESEARCH_RESULTS").is_some() {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("research")
+                .join("results")
+                .join("R07")
+        } else {
+            std::env::temp_dir()
+        };
         let out = out_dir.join("nist_rust_results.json");
         let mut text = serde_json::to_string_pretty(report).unwrap();
         text.push('\n');
