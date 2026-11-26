@@ -256,6 +256,32 @@ pub struct LeapApp {
     plugins_mount_tag: u32,
     /// Last demo-registry mount failure (if any), surfaced to tests/users.
     last_engineering_mount_error: Option<String>,
+    // -- WS1-WS5 upgrades --
+    /// Canonical per-row state flags, kept in lockstep with `sidebar.flags()`,
+    /// `grid.selection`, `linked.selection` and `self.selection`.
+    row_states: Vec<leap_core::RowStateFlags>,
+    /// Floating, independently-rendered multi-window reports.
+    report_windows: Vec<report::ReportWindow>,
+    /// Next report-window id (monotonic, avoids reuse).
+    next_report_window_id: u64,
+    /// Interactive Graph Builder floating window state.
+    interactive_gb: plots::InteractiveGraphBuilder,
+    /// Stacking mode for open report windows (cascade or tiled).
+    report_layout: ReportLayout,
+    /// Report window id most recently focused via the quick toolbar.
+    focused_report: Option<u64>,
+    /// Optional dataset label (e.g. DOE design name) shown in the sidebar.
+    dataset_label: Option<String>,
+    /// Status line shown in the classic footer.
+    status_message: Option<String>,
+}
+
+/// Stacking mode for open floating report windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ReportLayout {
+    #[default]
+    Cascade,
+    Tiled,
 }
 
 /// Comparison operator for the view filter (numeric only).
@@ -281,6 +307,48 @@ impl CmpOp {
         }
     }
 }
+
+// ── helpers ────────────────────────────────────────────────────────────────
+
+fn escape_svg(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn n_bins_for(n: usize) -> usize {
+    12.min(n.max(1))
+}
+
+fn parse_report_action(s: &str) -> Option<report::ReportAction> {
+    match s.to_lowercase().as_str() {
+        "toggle_ci_pi" | "togglecipi" => Some(report::ReportAction::ToggleCiPi),
+        "save_residuals" | "saveresiduals" => Some(report::ReportAction::SaveResiduals),
+        "save_script_to_table" | "savescripttotable" => Some(report::ReportAction::SaveScriptToTable),
+        "export_svg" | "exportsvg" => Some(report::ReportAction::ExportSvg),
+        "export_json" | "exportjson" => Some(report::ReportAction::ExportJson),
+        _ => None,
+    }
+}
+
+fn platform_str_for(p: AnalysisPlatform) -> &'static str {
+    match p {
+        AnalysisPlatform::Distribution => "distribution",
+        AnalysisPlatform::FitYByX => "fit_y_by_x",
+        AnalysisPlatform::FitModel => "fit_model",
+        AnalysisPlatform::Multivariate => "multivariate",
+        AnalysisPlatform::Contingency => "contingency",
+        AnalysisPlatform::GraphBuilder => "graph_builder",
+        AnalysisPlatform::DoeDesigner => "doe_designer",
+        AnalysisPlatform::SpcControlChart => "quality_spc",
+        AnalysisPlatform::ProcessCapability => "process_capability",
+        AnalysisPlatform::GageRr => "gage_rr",
+        AnalysisPlatform::ReliabilitySurvival => "reliability",
+        AnalysisPlatform::MixedModels => "mixed_models",
+        AnalysisPlatform::TimeSeriesDsp => "timeseries",
+        AnalysisPlatform::BayesianInference => "bayes",
+        AnalysisPlatform::PluginRunner => "plugins",
+    }
+}
+
 
 impl LeapApp {
     /// Construct a fresh, empty Leap application.
@@ -310,7 +378,7 @@ impl LeapApp {
             launch_dialog: launch::AnalysisLaunchDialog::new(AnalysisPlatform::Distribution),
             launch_open: false,
             graph_builder: report::GraphBuilderPanel::new(),
-            show_graph_builder: true,
+            show_graph_builder: false,
             formula_columns: Vec::new(),
             formula_open: false,
             formula_name: String::new(),
@@ -330,6 +398,14 @@ impl LeapApp {
             plugin_panel: plugin_panel::PluginPanel::new(),
             plugins_mount_tag: PLUGIN_MOUNT_SEQ.fetch_add(1, Ordering::Relaxed),
             last_engineering_mount_error: None,
+            row_states: Vec::new(),
+            report_windows: Vec::new(),
+            next_report_window_id: 1,
+            interactive_gb: plots::InteractiveGraphBuilder::new(),
+            report_layout: ReportLayout::default(),
+            focused_report: None,
+            dataset_label: None,
+            status_message: None,
         }
     }
 
@@ -565,12 +641,19 @@ impl LeapApp {
         self.saved_analyses.clear();
         self.sort_view = None;
         self.filter_view = None;
+        self.dataset_label = None;
+        self.row_states = vec![leap_core::RowStateFlags::default(); self.rows.len()];
+        self.report_windows.clear();
+        self.focused_report = None;
+        self.report_layout = ReportLayout::default();
+        self.status_message = None;
         self.refresh_sidebar();
         self.report_tree = Vec::new();
         self.report_sink = report::ReportActionSink::default();
         self.formula_columns.clear();
         self.last_launch = None;
         self.sync_grid();
+        self.commit_row_states();
 
         Ok(self.history.current_version())
     }
@@ -682,30 +765,41 @@ impl LeapApp {
         self.selection = sel.clone();
         self.linked.selection = sel.clone();
         self.grid.selection = sel.clone();
-        // Mirror selection flags into the 3-pane sidebar while preserving
-        // excluded/hidden/labeled flags (non-coupled ADR-0006 invariant).
-        let old = self.sidebar.flags().to_vec();
-        let mut next = Vec::with_capacity(self.rows.len());
-        for (i, id) in self.ids.iter().enumerate() {
-            let prev = old.get(i).cloned().unwrap_or_default();
-            let is_sel = !prev.is_excluded() && sel.contains(RowId(*id));
-            next.push(
-                leap_core::RowStateFlags::new(
-                    is_sel,
-                    prev.is_excluded(),
-                    prev.is_hidden(),
-                    prev.is_labeled(),
-                    prev.color(),
-                    prev.marker(),
-                )
-                .unwrap_or_default(),
-            );
-        }
-        self.set_sidebar_flags(next);
+        // Mirror selection flags into the row-state canonical set + sidebar
+        // (preserving excluded/hidden/labeled flags; excluded rows never selected).
+        self.sync_flags_from_selection();
     }
 
     pub fn clear_selection(&mut self) {
         self.set_selection(SelectionSet::new());
+    }
+
+    /// Invert selection (excluding rows stay excluded).
+    pub fn invert_selection(&mut self) {
+        self.sidebar.invert_selection();
+        self.row_states = self.sidebar.flags().to_vec();
+        self.commit_row_states();
+    }
+
+    /// Exclude the selected rows.
+    pub fn exclude_selected(&mut self) {
+        self.sidebar.exclude_selected();
+        self.row_states = self.sidebar.flags().to_vec();
+        self.commit_row_states();
+    }
+
+    /// Clear all exclusion flags.
+    pub fn clear_exclusions(&mut self) {
+        self.sidebar.clear_exclusions();
+        self.row_states = self.sidebar.flags().to_vec();
+        self.commit_row_states();
+    }
+
+    /// Clear all labeled flags.
+    pub fn clear_labels(&mut self) {
+        self.sidebar.clear_labels();
+        self.row_states = self.sidebar.flags().to_vec();
+        self.commit_row_states();
     }
 
     /// Sort the view by column (never mutates rows — identity invariant).
@@ -760,17 +854,24 @@ impl LeapApp {
 
     fn sync_grid(&mut self) {
         let data = grid::GridData::new(self.columns.clone(), self.rows.clone());
-        self.grid = Grid::new(data);
+        let mut g = Grid::new(data);
+        g.selection = self.selection.clone();
+        g.set_row_states(self.row_states.clone());
         // cells' raw form is what the editor shows; cursor is always reset on
         // structural change.
-        self.grid.cursor = grid::GridCursor::default();
+        g.cursor = grid::GridCursor::default();
+        self.grid = g;
         self.analysis.current_version = self.version();
     }
 
     /// Eligible rows for analysis and plots: visible (sort/filter) rows that
     /// are explicitly selected when a selection exists.
     pub fn eligible_rows(&self) -> Eligibility {
-        let visible = self.visible_rows();
+        let visible: Vec<usize> = self
+            .visible_rows()
+            .into_iter()
+            .filter(|&i| !self.row_states.get(i).is_some_and(|f| f.is_excluded()))
+            .collect();
         if self.selection.is_empty() {
             let row_ids = visible.iter().map(|&i| RowId(self.ids[i])).collect();
             Eligibility { indices: visible, row_ids, selected_only: false }
@@ -782,6 +883,27 @@ impl LeapApp {
             let row_ids = filtered.iter().map(|&i| RowId(self.ids[i])).collect();
             Eligibility { indices: filtered, row_ids, selected_only: true }
         }
+    }
+
+    /// Numeric columns and their eligible-row values (finite, eligible rows).
+    /// Used to table-couple the engineering workbenches.
+    pub fn active_numeric_columns(&self) -> Vec<(String, Vec<f64>)> {
+        let eligible = self.eligible_rows().indices;
+        let mut out = Vec::new();
+        for (ci, col) in self.columns.iter().enumerate() {
+            let mut vals = Vec::new();
+            for &i in &eligible {
+                if let Some(v) = self.rows[i].get(ci).map(|c| c.clone()).and_then(|c| cell_as_f64(c)) {
+                    if v.is_finite() {
+                        vals.push(v);
+                    }
+                }
+            }
+            if !vals.is_empty() {
+                out.push((col.name.clone(), vals));
+            }
+        }
+        out
     }
 
     /// Eligible rows with finite (x, y) values — the analysis scope.
@@ -932,27 +1054,94 @@ impl LeapApp {
     // ── G4 Alpha wiring ──────────────────────────────────────────────────
 
     /// Refresh the sidebar's identity/metadata against current state
-    /// (preserves per-row state flags by stable row index).
+    /// (preserves per-row state flags and scripts by stable row index).
     fn refresh_sidebar(&mut self) {
+        self.ensure_row_states();
         let name = self
-            .source_path
-            .as_ref()
-            .and_then(|p| p.file_stem())
-            .and_then(|s| s.to_str())
-            .unwrap_or("no data")
-            .to_string();
-        let old_flags = self.sidebar.flags().to_vec();
+            .dataset_label
+            .clone()
+            .or_else(|| {
+                self.source_path
+                    .as_ref()
+                    .and_then(|p| p.file_stem())
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| "no data".to_string());
         let old_note = self.sidebar.note.clone();
+        let old_scripts = self.sidebar.scripts.clone();
         let version = self.version().0;
         let columns = self.columns.clone();
         let row_count = self.rows.len();
-        let mut flags = Vec::with_capacity(row_count);
-        for i in 0..row_count {
-            flags.push(old_flags.get(i).cloned().unwrap_or_default());
-        }
+        let flags = self.row_states.clone();
         let mut new_sidebar = sidebar::Sidebar::new(name, version, columns, row_count).with_flags(flags);
         new_sidebar.note = old_note;
+        new_sidebar.scripts = old_scripts;
         self.sidebar = new_sidebar;
+    }
+
+    /// Resize the per-row state vector to match the table and normalize the
+    /// strict selected/excluded invariant (no row is both selected and excluded).
+    fn ensure_row_states(&mut self) {
+        if self.row_states.len() != self.rows.len() {
+            self.row_states.resize(self.rows.len(), leap_core::RowStateFlags::default());
+        }
+        for i in 0..self.row_states.len() {
+            let f = self.row_states[i].clone();
+            let selected = f.is_selected() && !f.is_excluded();
+            let excluded = f.is_excluded();
+            self.row_states[i] = leap_core::RowStateFlags::new(
+                selected,
+                excluded,
+                f.is_hidden(),
+                f.is_labeled(),
+                f.color(),
+                f.marker(),
+            )
+            .unwrap_or_else(|_| leap_core::RowStateFlags::default());
+        }
+    }
+
+    /// Mirror the canonical `row_states` into the 3-pane sidebar, the grid
+    /// gutter and the x3 selection sets; derive `selection` from the selected bits.
+    fn commit_row_states(&mut self) {
+        self.ensure_row_states();
+        let selected_ids: Vec<RowId> = self
+            .row_states
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.is_selected())
+            .filter_map(|(i, _)| self.ids.get(i).copied().map(RowId))
+            .collect();
+        let set = SelectionSet::from_ids(selected_ids);
+        self.selection = set.clone();
+        self.linked.selection = set.clone();
+        self.grid.selection = set.clone();
+        self.grid.set_row_states(self.row_states.clone());
+        self.sidebar.set_flags(self.row_states.clone());
+    }
+
+    /// After an explicit selection change (grid click, brush, harness step),
+    /// sync the selected bits of `row_states` (excluded rows never hold selected).
+    fn sync_flags_from_selection(&mut self) {
+        self.ensure_row_states();
+        let sel = self.selection.clone();
+        for i in 0..self.row_states.len() {
+            let f = self.row_states[i].clone();
+            let id = self.ids.get(i).map(|&raw| RowId(raw));
+            let selected = !f.is_excluded() && id.map(|id| sel.contains(id)).unwrap_or(false);
+            self.row_states[i] = leap_core::RowStateFlags::new(
+                selected,
+                f.is_excluded(),
+                f.is_hidden(),
+                f.is_labeled(),
+                f.color(),
+                f.marker(),
+            )
+            .unwrap_or_else(|_| leap_core::RowStateFlags::default());
+        }
+        self.grid.set_row_states(self.row_states.clone());
+        self.sidebar.set_flags(self.row_states.clone());
     }
 
     // ── workspace profiles ──────────────────────────────────────────────
@@ -1031,6 +1220,30 @@ impl LeapApp {
         self.x_col = Some("temperature_c".to_string());
         self.y_col = Some("yield_pct".to_string());
         self.sync_grid();
+        // Seed the 3-pane sidebar with 3 clickable table scripts (clean-room).
+        let y_col = self.y_col.clone().unwrap_or_else(|| "yield_pct".to_string());
+        let x_col = self.x_col.clone().unwrap_or_else(|| "temperature_c".to_string());
+        let scripts = vec![
+            sidebar::TableScript {
+                id: "script-distribution".to_string(),
+                label: "Distribution (y)".to_string(),
+                kind: "distribution".to_string(),
+                payload_json: serde_json::json!({"platform":"distribution","y":[y_col]}).to_string(),
+            },
+            sidebar::TableScript {
+                id: "script-fit-y-by-x".to_string(),
+                label: "Fit Y by X (y vs x)".to_string(),
+                kind: "fit_y_by_x".to_string(),
+                payload_json: serde_json::json!({"platform":"fit_y_by_x","y":[y_col],"x":[x_col]}).to_string(),
+            },
+            sidebar::TableScript {
+                id: "script-graph-builder".to_string(),
+                label: "Graph Builder (y vs x)".to_string(),
+                kind: "graph_builder".to_string(),
+                payload_json: serde_json::json!({"platform":"graph_builder","x":[x_col],"y":[y_col]}).to_string(),
+            },
+        ];
+        self.sidebar.set_scripts(scripts);
         self.refresh_sidebar();
         self.sidebar_synced_key = (self.version().0, self.rows.len(), self.columns.len());
         Ok(())
@@ -1068,6 +1281,10 @@ impl LeapApp {
             is_stale: self.is_stale(),
             has_ols_fit: self.analysis.result.is_some(),
             last_error,
+            open_report_count: self.report_windows.iter().filter(|w| w.open).count(),
+            hidden_count: self.row_states.iter().filter(|f| f.is_hidden()).count(),
+            labeled_count: self.row_states.iter().filter(|f| f.is_labeled()).count(),
+            table_script_count: self.sidebar.scripts.len(),
         }
     }
 
@@ -1082,6 +1299,31 @@ impl LeapApp {
     }
 
     // ── sidebar / report / graph builder ────────────────────────────────
+
+    /// Convenience accessor for the floating report windows.
+    pub fn report_windows(&self) -> &Vec<report::ReportWindow> {
+        &self.report_windows
+    }
+
+    /// Convenience accessor for the canonical row-state flags (same as the sidebar).
+    pub fn row_states(&self) -> &Vec<leap_core::RowStateFlags> {
+        &self.row_states
+    }
+
+    /// Whether the Graph Builder floating window is shown.
+    pub fn is_graph_builder_open(&self) -> bool {
+        self.show_graph_builder
+    }
+
+    /// The currently focused report window id (if any).
+    pub fn focused_report(&self) -> Option<u64> {
+        self.focused_report
+    }
+
+    /// Number of open floating report windows.
+    pub fn open_report_count(&self) -> usize {
+        self.report_windows.iter().filter(|w| w.open).count()
+    }
 
     pub fn sidebar(&self) -> &sidebar::Sidebar {
         &self.sidebar
@@ -1116,19 +1358,9 @@ impl LeapApp {
     /// Replace the sidebar's per-row state flags (aligned by stable row index).
     /// Sidebar metadata (name, version, columns, note) is preserved.
     pub fn set_sidebar_flags(&mut self, flags: Vec<leap_core::RowStateFlags>) {
-        let prev = std::mem::take(&mut self.sidebar);
-        let mut flags = flags;
-        flags.resize(self.rows.len(), leap_core::RowStateFlags::default());
-        flags.truncate(self.rows.len());
-        let mut next = sidebar::Sidebar::new(
-            prev.dataset_name,
-            prev.version,
-            self.columns.clone(),
-            self.rows.len(),
-        )
-        .with_flags(flags);
-        next.note = prev.note;
-        self.sidebar = next;
+        self.row_states = flags;
+        self.commit_row_states();
+        self.sidebar.set_flags(self.row_states.clone());
     }
 
     pub fn launch_dialog_mut(&mut self) -> &mut launch::AnalysisLaunchDialog {
@@ -1218,17 +1450,376 @@ impl LeapApp {
     pub fn run_launch(&mut self, request: LaunchRequest) -> Result<LaunchOutcome, LeapError> {
         let platform = request.platform;
         let (title, lines) = self.execute_launch(&request)?;
+        let visual = self
+            .build_visual(&request)
+            .unwrap_or_else(|_| report::ReportVisual::TextOnly { lines: lines.clone() });
         let tree = launch_report_tree(title.clone(), &lines);
         let outcome = LaunchOutcome {
             platform,
-            title,
+            title: title.clone(),
             summary_lines: lines,
             tree: tree.clone(),
         };
-        self.report_tree = tree;
+        self.report_tree = tree.clone();
         self.report_sink = report::ReportActionSink::default();
         self.last_launch = Some(outcome.clone());
+        // Append a real, floating report window (cascaded position).
+        let id = self.next_report_window_id;
+        self.next_report_window_id += 1;
+        let window = report::ReportWindow::new(
+            id,
+            title,
+            platform,
+            Some(request),
+            tree.clone(),
+            visual,
+        );
+        self.report_windows.push(window);
         Ok(outcome)
+    }
+
+    /// Eligible single-column values paired with stable row ids.
+    fn eligible_col_with_ids(&self, col: &str) -> Vec<(RowId, f64)> {
+        let mut out = Vec::new();
+        let Some(idx) = self.column_index(col) else { return out };
+        for &i in &self.eligible_rows().indices {
+            if let Some(v) = self.rows[i].get(idx).map(|c| c.clone()).and_then(|c| cell_as_f64(c)) {
+                if v.is_finite() {
+                    out.push((RowId(self.ids[i]), v));
+                }
+            }
+        }
+        out
+    }
+
+    /// Build a real structured visual payload for the floating report window.
+    fn build_visual(&self, request: &LaunchRequest) -> Result<report::ReportVisual, LeapError> {
+        match request.platform {
+            AnalysisPlatform::Distribution => {
+                let y = request.y.first().ok_or_else(|| {
+                    LeapError::InvalidInput("Distribution launch requires a y column".to_string())
+                })?;
+                let values = self.eligible_col_with_ids(y);
+                let raw: Vec<f64> = values.iter().map(|&(_, v)| v).collect();
+                if raw.len() < 2 {
+                    return Err(LeapError::InsufficientData("need >= 2 finite values for distribution".to_string()));
+                }
+                let q = leap_stats::distribution::empirical_quantiles(&raw)?;
+                let mean = raw.iter().sum::<f64>() / raw.len() as f64;
+                let var = raw.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (raw.len() - 1) as f64;
+                let sd = var.max(0.0).sqrt();
+                let min = raw.iter().copied().fold(f64::INFINITY, f64::min);
+                let max = raw.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let moments = vec![
+                    ("n".to_string(), raw.len().to_string()),
+                    ("Mean".to_string(), format!("{mean:.4}")),
+                    ("StdDev".to_string(), format!("{sd:.4}")),
+                    ("Min".to_string(), format!("{min:.4}")),
+                    ("Max".to_string(), format!("{max:.4}")),
+                ];
+                Ok(report::ReportVisual::Distribution {
+                    col: y.clone(),
+                    values,
+                    quantiles: vec![
+                        ("p5".to_string(), q.p5),
+                        ("p25".to_string(), q.p25),
+                        ("p50".to_string(), q.p50),
+                        ("p75".to_string(), q.p75),
+                        ("p95".to_string(), q.p95),
+                    ],
+                    moments,
+                })
+            }
+            AnalysisPlatform::FitYByX => {
+                if request.by.is_empty() {
+                    self.build_fit_y_by_x_visual(request)
+                } else {
+                    Err(LeapError::InvalidInput("t-test visual not supported yet".to_string()))
+                }
+            }
+            AnalysisPlatform::FitModel => self.build_fit_model_visual(request),
+            AnalysisPlatform::Multivariate => self.build_multivariate_visual(request),
+            AnalysisPlatform::Contingency => self.build_contingency_visual(request),
+            _ => Err(LeapError::InvalidInput("no visual for this launch".to_string())),
+        }
+    }
+
+    fn build_fit_y_by_x_visual(&self, request: &LaunchRequest) -> Result<report::ReportVisual, LeapError> {
+        let x = request.x.first().ok_or_else(|| {
+            LeapError::InvalidInput("Fit Y by X launch requires an x column".to_string())
+        })?;
+        let y = request.y.first().ok_or_else(|| {
+            LeapError::InvalidInput("Fit Y by X launch requires a y column".to_string())
+        })?;
+        let (xs, ys, ids, _) = self.eligible_points(x, y);
+        if xs.len() < 3 {
+            return Err(LeapError::InsufficientData("need >= 3 finite (x, y) points".to_string()));
+        }
+        let x_mat: Vec<Vec<f64>> = xs.iter().map(|&v| vec![v]).collect();
+        let token = leap_core::CancelToken::new();
+        let stats = leap_stats::ols::fit_ols(
+            &leap_stats::ols::OlsSpec {
+                y: &ys,
+                x: &x_mat,
+                selection: None,
+                intercept: true,
+                basis: leap_stats::ols::Basis::Linear,
+                x_names: Some(&[x.clone()]),
+            },
+            &token,
+        )?;
+        let n = xs.len();
+        let x_mean = xs.iter().sum::<f64>() / n as f64;
+        let x_sxx = xs.iter().map(|&v| (v - x_mean).powi(2)).sum::<f64>();
+        let y_mean = ys.iter().sum::<f64>() / n as f64;
+        let y_var = ys.iter().map(|&v| (v - y_mean).powi(2)).sum::<f64>();
+        let slope = if x_sxx > 0.0 {
+            xs.iter().zip(ys.iter()).map(|(&a, &b)| (a - x_mean) * (b - y_mean)).sum::<f64>() / x_sxx
+        } else {
+            0.0
+        };
+        let intercept = y_mean - slope * x_mean;
+        // ANOVA from total / residual SS.
+        let tss = y_var;
+        let rss = (tss - (slope * slope * x_sxx)).max(0.0);
+        let ss_reg = (tss - rss).max(0.0);
+        let df_reg = 1usize;
+        let df_res = n.saturating_sub(2);
+        let ms_reg = if df_reg > 0 { ss_reg / df_reg as f64 } else { f64::NAN };
+        let ms_res = if df_res > 0 { rss / df_res as f64 } else { f64::NAN };
+        let f_stat = if ms_res.is_finite() && ms_res > 0.0 { ms_reg / ms_res } else { f64::NAN };
+        let anova = vec![
+            ["Regression".to_string(), format!("{ss_reg:.4}"), df_reg.to_string(), format!("{ms_reg:.4}"), format!("{f_stat:.2}")],
+            ["Residual".to_string(), format!("{rss:.4}"), df_res.to_string(), format!("{ms_res:.4}"), String::new()],
+        ];
+        let mut params = Vec::new();
+        for c in &stats.coefficients {
+            params.push([
+                c.name.clone(),
+                format!("{:.4}", c.estimate),
+                format!("{:.4}", c.std_error),
+                format!("{:.2}", c.t_stat),
+                format!("{:.4}", c.p_value),
+            ]);
+        }
+        let points: Vec<(RowId, f64, f64)> = ids.iter().zip(xs.iter()).zip(ys.iter()).map(|((&id, &xx), &yy)| (RowId(id), xx, yy)).collect();
+        let summary = vec![
+            ("n".to_string(), n.to_string()),
+            ("R²".to_string(), format!("{:.4}", stats.r_squared)),
+            ("Residual SD".to_string(), format!("{:.4}", stats.residual_sd)),
+            ("Slope".to_string(), format!("{:.4}", slope)),
+            ("Intercept".to_string(), format!("{:.4}", intercept)),
+        ];
+        Ok(report::ReportVisual::FitYByX {
+            x_col: x.clone(),
+            y_col: y.clone(),
+            points,
+            intercept,
+            slope,
+            x_mean,
+            x_sxx,
+            residual_sd: stats.residual_sd,
+            n_used: stats.n_used,
+            summary,
+            anova,
+            params,
+        })
+    }
+
+    fn build_fit_model_visual(&self, request: &LaunchRequest) -> Result<report::ReportVisual, LeapError> {
+        let y = request.y.first().ok_or_else(|| {
+            LeapError::InvalidInput("GLM launch requires a y column".to_string())
+        })?;
+        if request.x.is_empty() {
+            return Err(LeapError::InvalidInput("GLM launch requires at least one x column".to_string()));
+        }
+        let y_idx = self.column_index(y).ok_or_else(|| LeapError::InvalidInput(format!("unknown column {y:?}")))?;
+        let x_idxs: Vec<usize> = request.x.iter().map(|c| self.column_index(c)).collect::<Option<Vec<_>>>()
+            .ok_or_else(|| LeapError::InvalidInput(format!("unknown column among x: {:?}", request.x)))?;
+        let mut ys = Vec::new();
+        let mut design: Vec<Vec<f64>> = Vec::new();
+        let mut row_ids: Vec<RowId> = Vec::new();
+        for &i in &self.eligible_rows().indices {
+            let yval = self.rows[i].get(y_idx).map(|c| c.clone()).and_then(|c| cell_as_f64(c));
+            let mut xrow = Vec::with_capacity(x_idxs.len());
+            let mut ok = true;
+            for &xi in &x_idxs {
+                match self.rows[i].get(xi).map(|c| c.clone()).and_then(|c| cell_as_f64(c)) {
+                    Some(v) if v.is_finite() => xrow.push(v),
+                    _ => { ok = false; break; }
+                }
+            }
+            if ok {
+                if let Some(v) = yval {
+                    if v.is_finite() {
+                        ys.push(v);
+                        design.push(xrow);
+                        row_ids.push(RowId(self.ids[i]));
+                    }
+                }
+            }
+        }
+        if ys.is_empty() {
+            return Err(LeapError::InsufficientData("no eligible rows with finite (y, x)".to_string()));
+        }
+        let all_binary = ys.iter().all(|v| *v == 0.0 || *v == 1.0);
+        let all_counts = ys.iter().all(|v| *v >= 0.0 && v.fract() == 0.0);
+        let family = if all_binary {
+            leap_stats::glm::Family::Binomial
+        } else if all_counts {
+            leap_stats::glm::Family::Poisson
+        } else {
+            return Err(LeapError::InvalidInput("GLM launch accepts binary (0/1) or non-negative integer y".to_string()));
+        };
+        let x_names = request.x.clone();
+        let token = leap_core::CancelToken::new();
+        let spec = leap_stats::glm::GlmSpec {
+            y: &ys,
+            x: &design,
+            selection: None,
+            intercept: true,
+            family,
+            x_names: Some(&x_names),
+            max_iter: 100,
+            tol: 1e-6,
+        };
+        let res = leap_stats::glm::fit_glm(&spec, &token)?;
+        let mut fitted: Vec<(RowId, f64)> = Vec::with_capacity(res.predicted.len());
+        let mut actual: Vec<f64> = Vec::with_capacity(res.predicted.len());
+        let mut residuals: Vec<f64> = Vec::with_capacity(res.predicted.len());
+        for (j, &p) in res.predicted.iter().enumerate() {
+            let idx = res.predicted_indices.get(j).copied().unwrap_or(j);
+            let id = row_ids.get(idx).cloned().unwrap_or(RowId(0));
+            let a = ys.get(idx).copied().unwrap_or(f64::NAN);
+            fitted.push((id, p));
+            actual.push(a);
+            residuals.push(a - p);
+        }
+        let summary = vec![
+            ("family".to_string(), format!("{:?}", res.family)),
+            ("n".to_string(), res.n_used.to_string()),
+            ("AIC".to_string(), format!("{:.2}", res.aic)),
+            ("BIC".to_string(), format!("{:.2}", res.bic)),
+            ("deviance".to_string(), format!("{:.4}", res.deviance_residual)),
+        ];
+        let params: Vec<[String; 5]> = res
+            .coefficients
+            .iter()
+            .map(|c| [
+                c.name.clone(),
+                format!("{:.4}", c.estimate),
+                format!("{:.4}", c.std_error),
+                format!("{:.2}", c.z_stat),
+                format!("{:.4}", c.p_value),
+            ])
+            .collect();
+        Ok(report::ReportVisual::FitModel {
+            y_col: y.clone(),
+            fitted,
+            actual,
+            residuals,
+            summary,
+            params,
+        })
+    }
+
+    fn build_multivariate_visual(&self, request: &LaunchRequest) -> Result<report::ReportVisual, LeapError> {
+        if request.y.len() < 2 {
+            return Err(LeapError::InvalidInput("Multivariate (PCA) requires at least two Y columns".to_string()));
+        }
+        let indices = self.eligible_rows().indices;
+        let mut cols: Vec<Vec<f64>> = Vec::with_capacity(request.y.len());
+        for v in &request.y {
+            let idx = self.column_index(v).ok_or_else(|| LeapError::InvalidInput(format!("unknown column {v:?}")))?;
+            let mut col = Vec::with_capacity(indices.len());
+            for &i in &indices {
+                col.push(self.rows[i].get(idx).map(|c| c.clone()).and_then(|c| cell_as_f64(c)).unwrap_or(f64::NAN));
+            }
+            cols.push(col);
+        }
+        let res = leap_stats::multivariate::pca(&cols, leap_stats::multivariate::PcaMode::Standardized)?;
+        let corr = leap_stats::multivariate::correlation_matrix(&cols)
+            .map(|m| m.r)
+            .unwrap_or_else(|_| Vec::new());
+        let mut scores: Vec<(RowId, f64, f64)> = Vec::new();
+        // PCA drops rows with NaN; scores align with the surviving rows of the
+        // pre-processed (NaN-dropped) matrix — align approximately by skipping
+        // rows that have any non-finite value.
+        let mut surviving: Vec<usize> = Vec::new();
+        for (j, &i) in indices.iter().enumerate() {
+            let all_finite = cols.iter().all(|c| c.get(j).is_some_and(|&v| v.is_finite()));
+            if all_finite {
+                surviving.push(i);
+            }
+        }
+        for (k, &i) in surviving.iter().enumerate() {
+            let s = res.scores.get(k);
+            let p1 = s.map(|v| v.first().copied().unwrap_or(0.0)).unwrap_or(0.0);
+            let p2 = s.map(|v| v.get(1).copied().unwrap_or(0.0)).unwrap_or(0.0);
+            scores.push((RowId(self.ids[i]), p1, p2));
+        }
+        Ok(report::ReportVisual::Multivariate {
+            labels: request.y.clone(),
+            corr_matrix: corr,
+            eigenvalues: res.eigenvalues.clone(),
+            scores,
+        })
+    }
+
+    fn build_contingency_visual(&self, request: &LaunchRequest) -> Result<report::ReportVisual, LeapError> {
+        let y = request.y.first().ok_or_else(|| LeapError::InvalidInput("Contingency launch requires a y column".to_string()))?;
+        let x = request.x.first().ok_or_else(|| LeapError::InvalidInput("Contingency launch requires an x column".to_string()))?;
+        let y_idx = self.column_index(y).ok_or_else(|| LeapError::InvalidInput(format!("unknown column {y:?}")))?;
+        let x_idx = self.column_index(x).ok_or_else(|| LeapError::InvalidInput(format!("unknown column {x:?}")))?;
+        fn label_of(cell: &CellValue) -> String {
+            match cell {
+                CellValue::Text(s) => s.clone(),
+                CellValue::Int(n) => n.to_string(),
+                CellValue::Float(n) => n.to_string(),
+                CellValue::Null => String::new(),
+            }
+        }
+        let mut counts: HashMap<(String, String), usize> = HashMap::new();
+        for i in self.eligible_rows().indices {
+            let xl = self.rows[i].get(x_idx).map(|c| label_of(c)).unwrap_or_default();
+            let yl = self.rows[i].get(y_idx).map(|c| label_of(c)).unwrap_or_default();
+            if xl.is_empty() || yl.is_empty() { continue; }
+            *counts.entry((xl, yl)).or_insert(0) += 1;
+        }
+        if counts.is_empty() {
+            return Err(LeapError::InsufficientData("no eligible rows with labels for contingency table".to_string()));
+        }
+        let mut x_labels: Vec<String> = counts.keys().map(|(x, _)| x.clone()).collect();
+        x_labels.sort(); x_labels.dedup();
+        let mut y_labels: Vec<String> = counts.keys().map(|(_, y)| y.clone()).collect();
+        y_labels.sort(); y_labels.dedup();
+        let mut matrix = vec![vec![0usize; y_labels.len()]; x_labels.len()];
+        for (i, x) in x_labels.iter().enumerate() {
+            for (j, yl) in y_labels.iter().enumerate() {
+                matrix[i][j] = counts.get(&(x.clone(), yl.clone())).copied().unwrap_or(0);
+            }
+        }
+        let n_total: usize = matrix.iter().map(|r| r.iter().sum::<usize>()).sum();
+        let mut stats: Vec<(String, String)> = vec![
+            ("n".to_string(), n_total.to_string()),
+            ("table".to_string(), format!("{} × {}", x_labels.len(), y_labels.len())),
+        ];
+        let matrix_f: Vec<Vec<f64>> = matrix.iter().map(|r| r.iter().map(|&v| v as f64).collect()).collect();
+        if let Ok(table) = leap_stats::contingency::ContingencyTable::new(matrix_f) {
+            if let Ok(chi) = table.chi_square() {
+                stats.push(("χ²".to_string(), format!("{:.4}", chi.statistic)));
+                stats.push(("df".to_string(), format!("{:.1}", chi.df)));
+                stats.push(("p".to_string(), format!("{:.4}", chi.p_value)));
+            }
+        }
+        Ok(report::ReportVisual::Contingency {
+            x_col: x.clone(),
+            y_col: y.clone(),
+            x_levels: x_labels,
+            y_levels: y_labels,
+            counts: matrix,
+            stats,
+        })
     }
 
     fn eligible_f64(&self, col: &str) -> Result<Vec<f64>, LeapError> {
@@ -1601,6 +2192,30 @@ impl LeapApp {
     }
 
     /// Map the active graph-builder spec to a deterministic SVG export.
+    /// Export the active table to a real CSV file.
+    pub fn export_csv(&self, path: &Path) -> Result<(), LeapError> {
+        let mut out = String::new();
+        out.push_str(&self.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(","));
+        out.push('\n');
+        for row in &self.rows {
+            let cells: Vec<String> = row
+                .iter()
+                .map(|c| match c {
+                    CellValue::Float(n) => format!("{n}"),
+                    CellValue::Int(n) => format!("{n}"),
+                    CellValue::Text(t) => t.clone(),
+                    CellValue::Null => String::new(),
+                })
+                .collect();
+            out.push_str(&cells.join(","));
+            out.push('\n');
+        }
+        std::fs::write(path, out).map_err(|e| {
+            LeapError::Storage(format!("cannot write CSV {}: {e}", path.display()))
+        })?;
+        Ok(())
+    }
+
     pub fn export_graph_svg(&self, path: &Path) -> Result<(), LeapError> {
         let spec = self.graph_builder.build_spec();
         let x_name = spec.x_col.clone().ok_or_else(|| {
@@ -1833,6 +2448,39 @@ impl LeapApp {
             MenuAction::Multivariate => self.open_launch_dialog(AnalysisPlatform::Multivariate),
             MenuAction::Contingency => self.open_launch_dialog(AnalysisPlatform::Contingency),
             MenuAction::GraphBuilder => self.show_graph_builder = !self.show_graph_builder,
+            MenuAction::ToggleSidebar => {} // workspace.apply_event handles it
+            MenuAction::ToggleToolbar => {}
+            MenuAction::RowsClearSelection => self.clear_selection(),
+            MenuAction::RowsInvertSelection => self.invert_selection(),
+            MenuAction::RowsExcludeSelected => self.exclude_selected(),
+            MenuAction::RowsClearExclusions => self.clear_exclusions(),
+            MenuAction::RowsHideSelected => self.hide_selected(),
+            MenuAction::RowsUnhideAll => self.unhide_all(),
+            MenuAction::RowsLabelSelected => self.label_selected(),
+            MenuAction::RowsClearLabels => self.clear_labels(),
+            MenuAction::ColsCycleModelingType => {
+                // Cycle the modeling type of the grid cursor column.
+                let col = self.grid.cursor.col.min(self.columns.len().saturating_sub(1));
+                if self.columns.get(col).is_some() {
+                    let old = self.columns[col].modeling_type;
+                    let new = sidebar::next_type(old);
+                    self.columns[col].modeling_type = new;
+                    // Also mirror into the sidebar so the badge repaints.
+                    self.sidebar.columns = self.columns.clone();
+                    self.sync_grid();
+                }
+            }
+            MenuAction::ExportCsv => {
+                if let Some(path) = self.source_path.clone() {
+                    let out = path.with_file_name("export.csv");
+                    let _ = self.export_csv(&out);
+                }
+            }
+            MenuAction::WindowTileReports => self.tile_open_reports(),
+            MenuAction::WindowCloseAllReports => self.close_all_reports(),
+            MenuAction::WindowFocusTable => self.focus_table(),
+            MenuAction::Undo => { let _ = self.undo(); }
+            MenuAction::Redo => { let _ = self.redo(); }
             MenuAction::FormulaColumn => {
                 self.formula_open = true;
                 self.formula_name.clear();
@@ -1846,23 +2494,6 @@ impl LeapApp {
             // in WS6; the exhaustive match keeps dispatch total meanwhile.
             // Workspace visibility is already applied by the menu bar via
             // `workspace::apply_event`.
-            MenuAction::ToggleSidebar
-            | MenuAction::ToggleToolbar
-            | MenuAction::RowsClearSelection
-            | MenuAction::RowsInvertSelection
-            | MenuAction::RowsExcludeSelected
-            | MenuAction::RowsClearExclusions
-            | MenuAction::RowsHideSelected
-            | MenuAction::RowsUnhideAll
-            | MenuAction::RowsLabelSelected
-            | MenuAction::RowsClearLabels
-            | MenuAction::ColsCycleModelingType
-            | MenuAction::ExportCsv
-            | MenuAction::WindowTileReports
-            | MenuAction::WindowCloseAllReports
-            | MenuAction::WindowFocusTable
-            | MenuAction::Undo
-            | MenuAction::Redo => {}
             MenuAction::DoeClassicalFactorial => {
                 self.doe_panel.kind = doe_panel::DesignKind::FullFactorial;
                 self.open_engineering_tab("doe");
@@ -2245,17 +2876,24 @@ impl LeapApp {
 
         if self.launch_open {
             let cols: Vec<ColumnMeta> = self.columns.clone();
+            let mut close_launch = false;
             egui::Window::new("Launch Analysis")
                 .collapsible(false)
                 .resizable(true)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
-                    let request = self.launch_dialog.render(ui, &cols);
-                    if let Some(req) = request {
-                        let _ = self.run_launch(req);
-                        self.launch_open = false;
+                    match self.launch_dialog.render_modal(ui, &cols) {
+                        launch::LaunchDialogEvent::Run(req) => {
+                            let _ = self.run_launch(req);
+                            close_launch = true;
+                        }
+                        launch::LaunchDialogEvent::Cancel => close_launch = true,
+                        launch::LaunchDialogEvent::None => {}
                     }
                 });
+            if close_launch {
+                self.launch_open = false;
+            }
         }
 
         if self.formula_open {
@@ -2323,6 +2961,9 @@ impl LeapApp {
     /// overlaid on the center panel (sidebar/right-rail widths untouched).
     fn render_engineering_workbench(&mut self, ctx: &Context) {
         let Some(tab) = self.engineering_tab else { return };
+        let numeric_cols = self.active_numeric_columns();
+        let mut make_table = false;
+        let mut close_now = false;
         egui::Window::new(tab.label())
             .collapsible(true)
             .resizable(true)
@@ -2335,7 +2976,7 @@ impl LeapApp {
                         self.load_engineering_demo_presets();
                     }
                     if ui.button("Close").clicked() {
-                        self.engineering_tab = None;
+                        close_now = true;
                         return;
                     }
                 });
@@ -2343,24 +2984,31 @@ impl LeapApp {
                 match tab {
                     EngineeringTab::Doe => {
                         doe_panel::show(ui, &mut self.doe_panel);
+                        make_table = self.doe_panel.take_make_table_request();
                     }
                     EngineeringTab::Quality => {
-                        quality_panel::show(ui, &mut self.quality_panel);
+                        quality_panel::show_with_table(ui, &mut self.quality_panel, &numeric_cols);
                     }
                     EngineeringTab::Reliability => {
-                        reliability_panel::show(ui, &mut self.reliability_panel);
+                        reliability_panel::show_with_table(ui, &mut self.reliability_panel, &numeric_cols);
                     }
                     EngineeringTab::Timeseries => {
-                        timeseries_panel::show(ui, &mut self.timeseries_panel);
+                        timeseries_panel::show_with_table(ui, &mut self.timeseries_panel, &numeric_cols);
                     }
                     EngineeringTab::Bayes => {
-                        bayes_panel::show(ui, &mut self.bayes_panel);
+                        bayes_panel::show_with_table(ui, &mut self.bayes_panel, &numeric_cols);
                     }
                     EngineeringTab::Plugins => {
                         plugin_panel::show(ui, &mut self.plugin_panel);
                     }
                 }
             });
+        if close_now {
+            self.engineering_tab = None;
+        }
+        if make_table {
+            self.doe_make_table();
+        }
     }
 
     fn render_import_dialog(&mut self, ctx: &Context) {
@@ -2409,86 +3057,564 @@ impl LeapApp {
                 }
                 sidebar::SidebarAction::InvertSelection
                 | sidebar::SidebarAction::ExcludeSelected
-                | sidebar::SidebarAction::ClearExclusions => {
-                    let selected_ids: Vec<RowId> = self
-                        .sidebar
-                        .flags()
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, f)| f.is_selected())
-                        .filter_map(|(i, _)| self.ids.get(i).copied().map(RowId))
-                        .collect();
-                    let set = SelectionSet::from_ids(selected_ids);
-                    self.selection = set.clone();
-                    self.linked.selection = set.clone();
-                    self.grid.selection = set;
-                }
-                sidebar::SidebarAction::HideSelected
+                | sidebar::SidebarAction::ClearExclusions
+                | sidebar::SidebarAction::HideSelected
                 | sidebar::SidebarAction::UnhideAll
                 | sidebar::SidebarAction::LabelSelected
                 | sidebar::SidebarAction::ClearLabels => {
                     // The sidebar already applied the flag change; mirror the
-                    // resulting per-row states into the grid gutter.
-                    self.grid.set_row_states(self.sidebar.flags().to_vec());
+                    // resulting per-row states into the whole app.
+                    self.row_states = self.sidebar.flags().to_vec();
+                    self.commit_row_states();
                 }
-                // No script runtime is wired into the classic workbench yet;
-                // accepting the event keeps the sidebar contract complete.
-                sidebar::SidebarAction::RunScript(_) => {}
+                sidebar::SidebarAction::RunScript(id) => {
+                    let _ = self.run_table_script(&id);
+                }
                 sidebar::SidebarAction::NoteChanged(_) => {}
             }
         }
     }
 
-    /// Classic Workbench profile: 3-pane sidebar + central grid + report
-    /// tree/graph-builder/analysis right rail (G4 Alpha layout).
+    /// Run a sidebar table script by id; see [`sidebar::TableScript`].
+    ///
+    /// - `distribution` / `fit_y_by_x`: execute a real analysis launch (opens
+    ///   a real report window).
+    /// - `graph_builder`: assign the script's X/Y columns and open the Graph Builder.
+    pub fn run_table_script(&mut self, id: &str) -> Result<(), LeapError> {
+        let script = self
+            .sidebar
+            .scripts
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+            .ok_or_else(|| LeapError::InvalidInput(format!("unknown table script {id:?}")))?;
+        let payload: serde_json::Value = serde_json::from_str(&script.payload_json)
+            .map_err(|e| LeapError::InvalidInput(format!("bad script payload: {e}")))?;
+        let platform = payload.get("platform").and_then(|v| v.as_str()).unwrap_or("");
+        let y: Vec<String> = payload.get("y").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+        let x: Vec<String> = payload.get("x").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+        let by: Vec<String> = payload.get("by").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+        match platform {
+            "graph_builder" => {
+                let gb = &mut self.graph_builder;
+                gb.x_col = x.first().cloned();
+                gb.y_col = y.first().cloned();
+                self.show_graph_builder = true;
+                self.focused_report = None;
+                Ok(())
+            }
+            "distribution" => {
+                let req = LaunchRequest { platform: AnalysisPlatform::Distribution, y: y.clone(), x: vec![], by: vec![], weight: None, freq: None };
+                self.run_launch(req)?;
+                Ok(())
+            }
+            "fit_y_by_x" => {
+                let req = LaunchRequest { platform: AnalysisPlatform::FitYByX, y: y.clone(), x: x.clone(), by: by.clone(), weight: None, freq: None };
+                self.run_launch(req)?;
+                Ok(())
+            }
+            "fit_model" => {
+                let req = LaunchRequest { platform: AnalysisPlatform::FitModel, y: y.clone(), x: x.clone(), by: vec![], weight: None, freq: None };
+                self.run_launch(req)?;
+                Ok(())
+            }
+            "multivariate" => {
+                let req = LaunchRequest { platform: AnalysisPlatform::Multivariate, y: y.clone(), x: vec![], by: vec![], weight: None, freq: None };
+                self.run_launch(req)?;
+                Ok(())
+            }
+            "contingency" => {
+                let req = LaunchRequest { platform: AnalysisPlatform::Contingency, y: y.clone(), x: x.clone(), by: vec![], weight: None, freq: None };
+                self.run_launch(req)?;
+                Ok(())
+            }
+            _ => Err(LeapError::InvalidInput(format!("unhandled table script platform {platform:?}"))),
+        }
+    }
+
+    /// Hide the selected rows (sidebar-side guard).
+    pub fn hide_selected(&mut self) {
+        self.sidebar.hide_selected();
+        self.row_states = self.sidebar.flags().to_vec();
+        self.commit_row_states();
+    }
+
+    /// Unhide all rows.
+    pub fn unhide_all(&mut self) {
+        self.sidebar.unhide_all();
+        self.row_states = self.sidebar.flags().to_vec();
+        self.commit_row_states();
+    }
+
+    /// Label the selected rows.
+    pub fn label_selected(&mut self) {
+        self.sidebar.label_selected();
+        self.row_states = self.sidebar.flags().to_vec();
+        self.commit_row_states();
+    }
+
+    /// Trigger a report action on the first open report window.
+    pub fn trigger_report_action(&mut self, action: &str) -> Result<(), LeapError> {
+        let action = parse_report_action(action).ok_or_else(|| {
+            LeapError::InvalidInput(format!("unknown report action {action:?}"))
+        })?;
+        let idx = self
+            .report_windows
+            .iter()
+            .position(|w| w.open)
+            .ok_or_else(|| LeapError::InvalidInput("no open report window".to_string()))?;
+        self.apply_report_action(idx, action)
+    }
+
+    /// Materialize the current DOE design as the active dataset.
+    pub fn doe_make_table(&mut self) -> bool {
+        if self.doe_panel.design.is_none() {
+            self.doe_panel.generate();
+        }
+        let Some((name, columns, rows)) = self.doe_panel.export_as_grid_data() else {
+            return false;
+        };
+        // Clear the one-shot flag as well so the next render doesn't re-fire.
+        let _ = self.doe_panel.take_make_table_request();
+        self.load_dataset_cells(name, columns, rows);
+        true
+    }
+
+    /// Arrange open report windows side-by-side (tiled).
+    pub fn tile_open_reports(&mut self) {
+        self.report_layout = ReportLayout::Tiled;
+    }
+
+    /// Close every open floating report window.
+    pub fn close_all_reports(&mut self) {
+        for w in &mut self.report_windows {
+            w.open = false;
+        }
+        self.focused_report = None;
+    }
+
+    /// Execute a report action for the given window (side effects).
+    fn apply_report_action(&mut self, window_idx: usize, action: report::ReportAction) -> Result<(), LeapError> {
+        match action {
+            report::ReportAction::ToggleCiPi => Ok(()), // window already toggled `show_ci_pi`
+            report::ReportAction::SaveResiduals => self.save_residuals_for_window(window_idx),
+            report::ReportAction::SaveScriptToTable => self.save_script_for_window(window_idx),
+            report::ReportAction::ExportSvg => self.export_report_svg(window_idx),
+            report::ReportAction::ExportJson => self.export_report_json(window_idx),
+        }
+    }
+
+    /// Compute residuals for a Fit-Y-by-X / FitModel report and append them as
+    /// a real numeric column `Residual(<y>)` to the active table.
+    fn save_residuals_for_window(&mut self, window_idx: usize) -> Result<(), LeapError> {
+        let visual = self.report_windows[window_idx].visual.clone();
+        let mut residuals: Vec<(RowId, f64)> = Vec::new();
+        let col_name: String = match visual {
+            report::ReportVisual::FitYByX { points, intercept, slope, y_col, .. } => {
+                for &(id, x, y) in &points {
+                    let fit = intercept + slope * x;
+                    residuals.push((id, y - fit));
+                }
+                format!("Residual({y_col})")
+            }
+            report::ReportVisual::FitModel { fitted, residuals: stored, y_col, .. } => {
+                for (j, (id, _fx)) in fitted.iter().enumerate() {
+                    let r = stored.get(j).copied().unwrap_or(0.0);
+                    residuals.push((*id, r));
+                }
+                format!("Residual({y_col})")
+            }
+            _ => {
+                self.report_windows[window_idx].status_message =
+                    Some("no residuals available for this report".to_string());
+                return Ok(());
+            }
+        };
+        if residuals.is_empty() {
+            self.report_windows[window_idx].status_message = Some("no points available for residuals".to_string());
+            return Ok(());
+        }
+        // Unique column name if one already exists.
+        let mut final_name = col_name.clone();
+        let mut n = 2;
+        while self.column_index(&final_name).is_some() {
+            final_name = format!("{col_name} ({n})");
+            n += 1;
+        }
+        let residual_map: HashMap<RowId, f64> = residuals.iter().copied().collect();
+        let undo = StateSnapshot::capture(self);
+        self.columns.push(ColumnMeta {
+            name: final_name.clone(),
+            modeling_type: ModelingType::Continuous,
+            units: Units::none(),
+            nullable: true,
+        });
+        for row in &mut self.rows {
+            // Row ids align with self.ids (same order).
+            row.push(CellValue::Null);
+        }
+        for (i, row) in self.rows.iter_mut().enumerate() {
+            let rid = RowId(self.ids[i]);
+            if let Some(&v) = residual_map.get(&rid) {
+                row[self.columns.len() - 1] = CellValue::Float(v);
+            }
+        }
+        self.undo_stack.push(undo);
+        self.redo_stack.clear();
+        if self.undo_stack.len() > MAX_UNDO_DEPTH {
+            self.undo_stack.remove(0);
+        }
+        self.history = History::new(DatasetVersion(self.version().0 + 1));
+        self.sync_grid();
+        self.commit_row_states();
+        self.report_windows[window_idx].status_message = Some(format!(
+            "saved residual column {final_name} ({} residuals)",
+            residual_map.len()
+        ));
+        self.status_message = Some(format!("saved column {final_name}"));
+        Ok(())
+    }
+
+    /// Append a runnable table script built from the window's launch request.
+    fn save_script_for_window(&mut self, window_idx: usize) -> Result<(), LeapError> {
+        let window = self.report_windows[window_idx].clone();
+        let platform_str = platform_str_for(window.platform);
+        let (label, payload) = match &window.launch_request {
+            Some(req) => (
+                window.title.clone(),
+                serde_json::json!({
+                    "platform": platform_str,
+                    "y": req.y,
+                    "x": req.x,
+                    "by": req.by,
+                    "weight": req.weight,
+                    "freq": req.freq,
+                }),
+            ),
+            None => match &window.visual {
+                report::ReportVisual::FitYByX { x_col, y_col, .. } => (
+                    window.title.clone(),
+                    serde_json::json!({"platform": "fit_y_by_x", "y":[y_col], "x":[x_col]}),
+                ),
+                report::ReportVisual::Distribution { col, .. } => (
+                    window.title.clone(),
+                    serde_json::json!({"platform": "distribution", "y":[col]}),
+                ),
+                report::ReportVisual::FitModel { y_col, .. } => (
+                    window.title.clone(),
+                    serde_json::json!({"platform": "fit_model", "y":[y_col]}),
+                ),
+                report::ReportVisual::Multivariate { labels, .. } => (
+                    window.title.clone(),
+                    serde_json::json!({"platform": "multivariate", "y": labels}),
+                ),
+                report::ReportVisual::Contingency { x_col, y_col, .. } => (
+                    window.title.clone(),
+                    serde_json::json!({"platform": "contingency", "y":[y_col], "x":[x_col]}),
+                ),
+                report::ReportVisual::TextOnly { .. } => (window.title.clone(), serde_json::json!({"platform": platform_str})),
+            },
+        };
+        let id = format!("script-{platform_str}-{}", window.id);
+        let script = sidebar::TableScript {
+            id: id.clone(),
+            label,
+            kind: platform_str.to_string(),
+            payload_json: payload.to_string(),
+        };
+        self.sidebar.add_script(script);
+        self.report_windows[window_idx].status_message = Some(format!("saved script {id} to table"));
+        Ok(())
+    }
+
+    /// Write a real SVG file next to `source_path` (or the temp dir).
+    fn export_report_svg(&mut self, window_idx: usize) -> Result<(), LeapError> {
+        let window = self.report_windows[window_idx].clone();
+        let path = self.report_export_path(&window, "svg");
+        let svg = self.render_report_svg(&window);
+        std::fs::write(&path, svg).map_err(|e| LeapError::Storage(format!("cannot write SVG {}: {e}", path.display())))?;
+        self.report_windows[window_idx].status_message = Some(format!("exported SVG to {}", path.display()));
+        Ok(())
+    }
+
+    /// Write a real JSON file next to `source_path` (or the temp dir).
+    fn export_report_json(&mut self, window_idx: usize) -> Result<(), LeapError> {
+        let window = self.report_windows[window_idx].clone();
+        let path = self.report_export_path(&window, "json");
+        let json = self.render_report_json(&window);
+        let text = serde_json::to_string_pretty(&json)
+            .map_err(|e| LeapError::InvalidInput(format!("cannot serialize report JSON: {e}")))?;
+        std::fs::write(&path, text).map_err(|e| LeapError::Storage(format!("cannot write JSON {}: {e}", path.display())))?;
+        self.report_windows[window_idx].status_message = Some(format!("exported JSON to {}", path.display()));
+        Ok(())
+    }
+
+    fn report_export_path(&self, window: &report::ReportWindow, suffix: &str) -> PathBuf {
+        let safe: String = window.title.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+        let safe: String = safe.chars().take(48).collect();
+        let name = format!("report_{}_{safe}.{suffix}", window.id);
+        if let Some(source) = self.source_path.as_ref() {
+            if let Some(parent) = source.parent() {
+                if !parent.as_os_str().is_empty() {
+                    return parent.join(&name);
+                }
+            }
+        }
+        std::env::temp_dir().join(name)
+    }
+
+    fn render_report_svg(&self, window: &report::ReportWindow) -> String {
+        let mut s = String::new();
+        s.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"640\" height=\"420\" viewBox=\"0 0 640 420\">\n");
+        s.push_str("<rect width=\"640\" height=\"420\" fill=\"#fbfcfd\"/>\n");
+        s.push_str(&format!("<text x=\"20\" y=\"28\" font-family=\"sans-serif\" font-size=\"17\" font-weight=\"600\" fill=\"#22262b\">{}</text>\n", escape_svg(&window.title)));
+        match &window.visual {
+            report::ReportVisual::FitYByX { x_col, y_col, points, intercept, slope, .. } => {
+                if points.len() >= 2 {
+                    let xs: Vec<f64> = points.iter().map(|p| p.1).collect();
+                    let ys: Vec<f64> = points.iter().map(|p| p.2).collect();
+                    let x_min = xs.iter().copied().fold(f64::INFINITY, f64::min);
+                    let x_max = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let y_min = ys.iter().copied().fold(f64::INFINITY, f64::min);
+                    let y_max = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let pad = 14.0;
+                    let plot_w = 640.0 - 2.0 * pad;
+                    let plot_h = 300.0;
+                    let plot_y = 44.0;
+                    let sx = |x: f64| pad + if x_max > x_min { (x - x_min) / (x_max - x_min) * plot_w } else { plot_w / 2.0 };
+                    let sy = |y: f64| plot_y + if y_max > y_min { (1.0 - (y - y_min) / (y_max - y_min)) * plot_h } else { plot_h / 2.0 };
+                    s.push_str(&format!("<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"#ffffff\" stroke=\"#d5d8dd\"/>\n", pad, plot_y, plot_w, plot_h));
+                    let y_lo = intercept + slope * x_min;
+                    let y_hi = intercept + slope * x_max;
+                    s.push_str(&format!("<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"#e36b2c\" stroke-width=\"2\"/>\n", sx(x_min), sy(y_lo), sx(x_max), sy(y_hi)));
+                    for &(_, x, y) in points {
+                        s.push_str(&format!("<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"3\" fill=\"#5b7d9e\"/>\n", sx(x), sy(y)));
+                    }
+                    s.push_str(&format!("<text x=\"20\" y=\"372\" font-family=\"sans-serif\" font-size=\"12\" fill=\"#444\">fit: {} vs {}</text>\n", escape_svg(y_col), escape_svg(x_col)));
+                }
+            }
+            report::ReportVisual::Distribution { values, .. } => {
+                if !values.is_empty() {
+                    let mut sorted: Vec<f64> = values.iter().map(|&(_, v)| v).collect();
+                    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    let n_bins = n_bins_for(sorted.len());
+                    let min = sorted.first().copied().unwrap_or(0.0);
+                    let max = sorted.last().copied().unwrap_or(1.0);
+                    let bin_w = (max - min).max(1e-9) / n_bins as f64;
+                    let mut counts = vec![0usize; n_bins];
+                    for &v in &sorted {
+                        let idx = ((v - min) / bin_w).floor() as usize;
+                        let idx = idx.min(n_bins - 1);
+                        counts[idx] += 1;
+                    }
+                    let max_count = counts.iter().copied().max().unwrap_or(1).max(1);
+                    let base_y = 360.0;
+                    let bar_w = 584.0 / n_bins as f64;
+                    for (i, &c) in counts.iter().enumerate() {
+                        let h = 280.0 * c as f64 / max_count as f64;
+                        s.push_str(&format!("<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"#5b7d9e\"/>\n",
+                            28.0 + i as f64 * bar_w, base_y - h, bar_w * 0.9, h));
+                    }
+                }
+            }
+            report::ReportVisual::TextOnly { .. } => {}
+            _ => {}
+        }
+        s.push_str("</svg>\n");
+        s
+    }
+
+    fn render_report_json(&self, window: &report::ReportWindow) -> serde_json::Value {
+        let mut obj = serde_json::json!({
+            "title": window.title,
+            "platform": format!("{:?}", window.platform),
+            "window_id": window.id,
+        });
+        let visual = &window.visual;
+        match visual {
+            report::ReportVisual::Distribution { col, values, quantiles, moments } => {
+                obj["visual"] = serde_json::json!({
+                    "kind": "distribution",
+                    "col": col,
+                    "n": values.len(),
+                    "quantiles": quantiles,
+                    "moments": moments,
+                });
+            }
+            report::ReportVisual::FitYByX { x_col, y_col, points, intercept, slope, n_used, summary, anova, params, .. } => {
+                obj["visual"] = serde_json::json!({
+                    "kind": "fit_y_by_x",
+                    "x_col": x_col,
+                    "y_col": y_col,
+                    "n": n_used,
+                    "intercept": intercept,
+                    "slope": slope,
+                    "summary": summary,
+                    "anova": anova,
+                    "params": params,
+                    "points": points.iter().map(|(id, x, y)| serde_json::json!({"id": id.0, "x": x, "y": y})).collect::<Vec<_>>(),
+                });
+            }
+            report::ReportVisual::FitModel { y_col, fitted, actual, residuals, summary, params } => {
+                obj["visual"] = serde_json::json!({
+                    "kind": "fit_model",
+                    "y_col": y_col,
+                    "n": actual.len(),
+                    "summary": summary,
+                    "params": params,
+                    "fitted": fitted.iter().map(|(id, fx)| serde_json::json!({"id": id.0, "fitted": fx})).collect::<Vec<_>>(),
+                    "actual": actual,
+                    "residuals": residuals,
+                });
+            }
+            report::ReportVisual::Multivariate { labels, corr_matrix, eigenvalues, scores } => {
+                obj["visual"] = serde_json::json!({
+                    "kind": "multivariate",
+                    "labels": labels,
+                    "corr_matrix": corr_matrix,
+                    "eigenvalues": eigenvalues,
+                    "scores": scores.iter().map(|(id, p1, p2)| serde_json::json!({"id": id.0, "pc1": p1, "pc2": p2})).collect::<Vec<_>>(),
+                });
+            }
+            report::ReportVisual::Contingency { x_col, y_col, x_levels, y_levels, counts, stats } => {
+                obj["visual"] = serde_json::json!({
+                    "kind": "contingency",
+                    "x_col": x_col,
+                    "y_col": y_col,
+                    "x_levels": x_levels,
+                    "y_levels": y_levels,
+                    "counts": counts,
+                    "stats": stats,
+                });
+            }
+            report::ReportVisual::TextOnly { lines } => {
+                obj["visual"] = serde_json::json!({
+                    "kind": "text_only",
+                    "lines": lines,
+                });
+            }
+        }
+        obj
+    }
+
+    /// Convenience alias for `tile_open_reports` used by the Window menu.
+    pub fn focus_table(&mut self) {
+        self.show_graph_builder = false;
+        self.launch_open = false;
+        self.summary_open = false;
+        self.formula_open = false;
+    }
+
+    /// Export the interactive Graph Builder canvas to a real SVG file.
+    fn export_interactive_graph_svg(&mut self) {
+        let x = self.graph_builder.x_col.clone();
+        let y = self.graph_builder.y_col.clone();
+        if let (Some(x), Some(y)) = (x, y) {
+            let path = std::env::temp_dir().join("graph_builder.svg");
+            let _ = self.export_scatter_svg(&path, &x, &y);
+            self.interactive_gb.status_message = Some(format!("SVG exported to {}", path.display()));
+        }
+    }
+
+    /// Append a runnable side-panel script built from the current Graph Builder panel.
+    fn add_script_from_graph_builder(&mut self) {
+        let x = self.graph_builder.x_col.clone().unwrap_or_default();
+        let y = self.graph_builder.y_col.clone().unwrap_or_default();
+        let payload = serde_json::json!({"platform": "graph_builder", "x": [x], "y": [y]}).to_string();
+        let id = format!("script-graph-builder-{}", self.next_report_window_id);
+        self.next_report_window_id += 1;
+        let script = sidebar::TableScript {
+            id: id.clone(),
+            label: format!("Graph Builder ({y} vs {x})"),
+            kind: "graph_builder".to_string(),
+            payload_json: payload,
+        };
+        self.sidebar.add_script(script);
+        self.interactive_gb.status_message = Some(format!("saved script {id} to table"));
+    }
+
+    /// Replace the active dataset with `(name, columns, rows)` — used by the DOE design export.
+    fn load_dataset_cells(&mut self, name: String, columns: Vec<ColumnMeta>, rows: Vec<Vec<CellValue>>) {
+        let new_version = DatasetVersion(self.version().0 + 1);
+        self.rows = rows;
+        self.ids = (0..self.rows.len() as u64).collect();
+        self.columns = columns;
+        self.row_states = vec![leap_core::RowStateFlags::default(); self.rows.len()];
+        self.selection = SelectionSet::new();
+        self.linked = LinkedPlots::new();
+        self.analysis = AnalysisState::new(new_version);
+        self.saved_analyses.clear();
+        self.sort_view = None;
+        self.filter_view = None;
+        self.dataset_id = format!("dataset-{}", &random_hex()[..8]);
+        self.dataset_label = Some(name.clone());
+        self.formula_columns.clear();
+        self.report_windows.clear();
+        self.focused_report = None;
+        self.report_layout = ReportLayout::default();
+        self.report_tree = Vec::new();
+        self.last_launch = None;
+        self.history = History::new(new_version);
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.x_col = None;
+        self.y_col = None;
+        self.sidebar = sidebar::Sidebar::new(name, new_version.0, self.columns.clone(), self.rows.len())
+            .with_flags(self.row_states.clone());
+        self.sidebar.scripts = Vec::new();
+        self.sync_grid();
+        self.commit_row_states();
+        self.sidebar_synced_key = (self.version().0, self.rows.len(), self.columns.len());
+        self.status_message = Some(format!("DOE design materialized: {} rows", self.rows.len()));
+    }
+
+    /// Classic Workbench profile: table-first layout. Left 3-pane sidebar +
+    /// full-width virtualized grid; analysis output lives in floating multi
+    /// windows; the Graph Builder is a dedicated floating window.
     fn render_classic(&mut self, ctx: &Context) {
-        // Only rebuild the sidebar when dataset version/shape actually changes
-        // (avoids discarding widget focus/scroll every frame).
+        // Rebuild the sidebar only on dataset shape/version changes (avoids
+        // discarding widget focus/scroll every frame).
         let sync_key = (self.version().0, self.rows.len(), self.columns.len());
         if self.sidebar_synced_key != sync_key {
             self.refresh_sidebar();
             self.sidebar_synced_key = sync_key;
         }
+        // Propagate gutter badges so the grid gutter shows current flags.
+        if self.grid.row_states != self.row_states {
+            self.grid.set_row_states(self.row_states.clone());
+        }
         self.sidebar.render_panes(ctx);
         self.apply_sidebar_actions();
 
-        let screen_w = ctx.screen_rect().width().max(640.0);
-        let right_default = (screen_w * 0.30).clamp(210.0, 360.0);
-        let right_max = (screen_w * 0.38).max(230.0);
-        egui::SidePanel::right("right_panel")
-            .resizable(true)
-            .default_width(right_default)
-            .min_width(180.0)
-            .max_width(right_max)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("classic_right_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.heading("Report");
-                        let mut tree = std::mem::take(&mut self.report_tree);
-                        let mut sink = std::mem::take(&mut self.report_sink);
-                        report::render_report_tree(ui, &mut tree, &mut sink);
-                        self.report_tree = tree;
-                        self.report_sink = sink;
-                        ui.separator();
-                        if self.show_graph_builder {
-                            let cols: Vec<String> =
-                                self.columns.iter().map(|c| c.name.clone()).collect();
-                            self.graph_builder.render(ui, &cols);
-                            if ui.button("Export Graph SVG").clicked() {
-                                if let Some(source) = self.source_path.clone() {
-                                    let out = source.with_file_name("graph.svg");
-                                    let _ = self.export_graph_svg(&out);
-                                }
-                            }
-                        }
-                        ui.separator();
-                        self.analysis.current_version = self.version();
-                        analysis::show(ui, &mut self.analysis);
-                    });
+        // Quick-launch toolbar (rendered directly under the top menu bar).
+        let open_titles: Vec<(u64, String)> = self
+            .report_windows
+            .iter()
+            .filter(|w| w.open)
+            .map(|w| (w.id, w.title.clone()))
+            .collect();
+        let mut quick_events = Vec::new();
+        let mut quick_focus: Option<u64> = None;
+        if self.workspace.show_toolbar {
+            egui::TopBottomPanel::top("quick_toolbar").show(ctx, |ui| {
+                let (events, focus_report) = workspace::render_quick_toolbar(
+                    ui,
+                    &self.workspace,
+                    &open_titles,
+                    self.show_graph_builder,
+                );
+                quick_events = events;
+                quick_focus = focus_report;
             });
+        }
+        for action in quick_events {
+            self.dispatch_menu_action(action);
+        }
+        if let Some(id) = quick_focus {
+            self.focused_report = Some(id);
+        }
 
+        // Full-width central grid (no permanent right rail).
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("Undo").clicked() {
@@ -2506,12 +3632,129 @@ impl LeapApp {
                     let _ = self.refit_if_stale();
                     self.analysis.reset_refit_request();
                 }
+                if let Some(ref msg) = self.status_message {
+                    ui.weak(format!("· {msg}"));
+                }
             });
             ui.separator();
             self.grid.show_in_ui(ui);
         });
+
+        self.render_report_windows(ctx);
+        self.render_graph_builder_window(ctx);
     }
 
+    /// Floating Multi-Window Reports, cascaded by default or tiled in a row.
+    fn render_report_windows(&mut self, ctx: &Context) {
+        if self.report_windows.is_empty() { return; }
+        let screen = ctx.screen_rect();
+        let open_count = self.report_windows.iter().filter(|w| w.open).count().max(1);
+        let w_width = (screen.width() * 0.34).clamp(420.0, 620.0);
+        let w_height = (screen.height() * 0.62).clamp(360.0, 520.0);
+        let ids: Vec<u64> = self.report_windows.iter().filter(|w| w.open).map(|w| w.id).collect();
+        for (i, id) in ids.iter().enumerate() {
+            let idx = self.report_windows.iter().position(|w| w.id == *id).unwrap();
+            let (x, y) = match self.report_layout {
+                ReportLayout::Tiled => {
+                    let col_w = (screen.width() - 24.0).max(w_width) / open_count as f32;
+                    (12.0 + i as f32 * col_w, 46.0)
+                }
+                ReportLayout::Cascade => (36.0 + i as f32 * 34.0, 54.0 + i as f32 * 36.0),
+            };
+            let title_for_window = self.report_windows[idx].title.clone();
+            let mut open = self.report_windows[idx].open;
+            let mut sel = self.selection.clone();
+            let states = self.row_states.clone();
+            let ids_vec = self.ids.clone();
+            let mut focus_after: Option<u64> = None;
+            egui::Window::new(&title_for_window)
+                .id(egui::Id::new(("report_window", *id)))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_pos(egui::pos2(x, y))
+                .default_width(w_width)
+                .default_height(w_height)
+                .show(ctx, |ui| {
+                    self.report_windows[idx].render_contents(
+                        ui,
+                        &mut sel,
+                        &states,
+                        &ids_vec,
+                    );
+                    if ui.response().clicked() {
+                        focus_after = Some(*id);
+                    }
+                });
+            self.selection = sel.clone();
+            self.linked.selection = sel.clone();
+            self.grid.selection = sel;
+            self.row_states = states.clone();
+            self.commit_row_states();
+            if let Some(fid) = focus_after {
+                self.focused_report = Some(fid);
+            }
+            self.report_windows[idx].open = open;
+            let actions = self.report_windows[idx].take_actions();
+            for action in actions {
+                let _ = self.apply_report_action(idx, action);
+            }
+        }
+    }
+
+    /// Dedicated floating Interactive Graph Builder window.
+    fn render_graph_builder_window(&mut self, ctx: &Context) {
+        if !self.show_graph_builder {
+            return;
+        }
+        let screen = ctx.screen_rect();
+        let w_width = 840.0f32.min(screen.width() - 80.0);
+        let w_height = 540.0f32.min(screen.height() - 80.0);
+        let x = (screen.width() - w_width) * 0.5;
+        let y = (screen.height() - w_height) * 0.30;
+        let columns = self.columns.clone();
+        let rows = self.rows.clone();
+        let row_ids = self.ids.clone();
+        let mut selection = self.selection.clone();
+        let states = self.row_states.clone();
+        let mut close = self.show_graph_builder;
+        let ctx_p = ctx;
+        egui::Window::new("Graph Builder")
+            .id(egui::Id::new("interactive_graph_builder"))
+            .open(&mut close)
+            .collapsible(false)
+            .resizable(true)
+            .default_pos(egui::pos2(x, y))
+            .default_width(w_width)
+            .default_height(w_height)
+            .show(ctx_p, |ui| {
+                // Mutually-exclusive brushing state: share the app selection.
+                self.interactive_gb.render_window_contents(
+                    ui,
+                    &mut self.graph_builder,
+                    &columns,
+                    &rows,
+                    &row_ids,
+                    &states,
+                    &mut selection,
+                );
+            });
+        self.show_graph_builder = close;
+        self.selection = selection.clone();
+        self.linked.selection = selection.clone();
+        self.grid.selection = selection;
+        self.row_states = states;
+        self.commit_row_states();
+        let actions = self.interactive_gb.take_actions();
+        for action in actions {
+            match action {
+                plots::GraphBuilderAction::ExportSvg => self.export_interactive_graph_svg(),
+                plots::GraphBuilderAction::SaveScriptToTable => self.add_script_from_graph_builder(),
+                plots::GraphBuilderAction::Reset => {}
+                plots::GraphBuilderAction::Close => self.show_graph_builder = false,
+            }
+        }
+    }
     /// Modern Docked profile (G3 baseline): top chrome + linked plots left +
     /// analysis right + central grid.
     fn render_modern(&mut self, ctx: &Context) {
