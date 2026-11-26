@@ -21,8 +21,12 @@ use std::path::{Path, PathBuf};
 
 use arrow::array::RecordBatch;
 use leap_core::{ColumnMeta, DatasetVersion, SelectionSet};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+/// Manifest schema version written by this build and accepted on reopen.
+const SCHEMA_VERSION: &str = "1";
 
 /// Errors produced by project save/reopen.
 #[derive(Debug, thiserror::Error)]
@@ -35,6 +39,8 @@ pub enum ProjectError {
     Sqlite(#[from] rusqlite::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("storage error: {0}")]
+    Storage(String),
     #[error("validation error: {0}")]
     Validation(String),
     #[error("serialization error: {0}")]
@@ -286,6 +292,11 @@ impl ProjectStore {
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             rusqlite::params![project.dataset_id],
         )?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            rusqlite::params![SCHEMA_VERSION],
+        )?;
         tx.commit()?;
 
         self.cleanup_orphans(&conn)?;
@@ -328,18 +339,47 @@ impl ProjectStore {
     /// Reopen the project: load the committed current version, validate the
     /// referenced object, and clean up orphans.
     pub fn open(&self) -> Result<Project> {
+        let sqlite_path = self.sqlite_path();
+        if !self.root.is_dir() {
+            return Err(ProjectError::Storage(format!(
+                "project directory does not exist: {}",
+                self.root.display()
+            )));
+        }
+        if !sqlite_path.is_file() {
+            return Err(ProjectError::Storage(format!(
+                "project manifest not found: {}",
+                sqlite_path.display()
+            )));
+        }
         self.ensure_layout()?;
-        let conn = rusqlite::Connection::open(self.sqlite_path())?;
+        let conn = rusqlite::Connection::open(&sqlite_path)?;
         Self::init_schema(&conn)?;
+
+        let schema_version: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0))
+            .optional()?;
+        if let Some(found) = schema_version
+            && found != SCHEMA_VERSION
+        {
+            return Err(ProjectError::Storage(format!(
+                "unsupported schema version {found:?}; this build supports {SCHEMA_VERSION}"
+            )));
+        }
 
         let current: Option<String> = conn
             .query_row("SELECT value FROM meta WHERE key='current_version'", [], |r| r.get(0))
-            .ok();
+            .optional()?;
         let version: u64 = current
             .as_deref()
-            .ok_or_else(|| ProjectError::Validation("no project committed yet".into()))?
+            .ok_or_else(|| {
+                ProjectError::Storage(format!(
+                    "no project committed yet in {}",
+                    self.root.display()
+                ))
+            })?
             .parse()
-            .map_err(|_| ProjectError::Validation("bad current_version".into()))?;
+            .map_err(|_| ProjectError::Storage("bad current_version".into()))?;
 
         let dataset_id: String = conn
             .query_row("SELECT value FROM meta WHERE key='dataset_id'", [], |r| r.get(0))
@@ -706,7 +746,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ProjectStore::new(dir.path());
         let err = store.open().unwrap_err();
-        assert!(matches!(err, ProjectError::Validation(_)));
+        assert!(matches!(err, ProjectError::Storage(_)));
     }
 
     #[test]

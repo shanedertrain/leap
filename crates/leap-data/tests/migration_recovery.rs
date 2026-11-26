@@ -10,19 +10,14 @@
 //!    cycles.
 //! 3. Unknown/future schema values in the SQLite manifest are rejected cleanly
 //!    with a descriptive error rather than silently misread; a manifest that
-//!    predates the `schema_version` key is treated as v1. The current writer
-//!    does not yet stamp `schema_version`, so this test enforces rejection as
-//!    soon as a manifest carries the key and otherwise proves pre-versioned v1
-//!    manifests still round-trip exactly.
-//! 4. Reopening a missing or an existing-but-empty directory returns a clean,
-//!    descriptive error instead of panicking or silently inventing data. The
-//!    current store classifies this as `Validation`; if the store gains a
-//!    dedicated `Storage` variant the same test accepts that stricter shape.
+//!    predates the `schema_version` key is treated as v1. The writer stamps
+//!    `schema_version=1`, and any other value is rejected.
+//! 4. Reopening a missing or an existing-but-empty directory returns a clean
+//!    `Storage` error instead of panicking or silently inventing data.
 //!
 //! Error classification: neither an unreadable project root nor an unsupported
 //! schema version may panic, produce a raw I/O error, or be silently read as
-//! valid data. A `Storage` error is accepted when present; otherwise the
-//! current descriptive `Validation` error is required.
+//! valid data; both are reported as descriptive `Storage` errors.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -693,58 +688,41 @@ fn unknown_schema_version_in_manifest_is_never_silently_misread() {
     let project = sample_project();
     store.save(&project).unwrap();
 
-    // When the writer stamps a schema version it must be exactly "1", because
-    // that key is how readers detect future manifests.
-    let recorded = read_schema_version(dir.path());
-    if let Some(value) = recorded.as_deref() {
-        assert_eq!(
-            value, "1",
-            "a v1 writer, when versioning, must record schema_version=1"
-        );
-    }
+    // The writer must stamp the current schema version so future readers can
+    // detect manifests they do not understand.
+    assert_eq!(
+        read_schema_version(dir.path()).as_deref(),
+        Some("1"),
+        "a v1 writer must record schema_version=1"
+    );
 
     // A newer schema, an unparseable value and a non-canonical number are all
-    // unsupported. A manifest that carries a schema version must reject each
-    // one, never silently read it as v1. A pre-versioned manifest has no key
-    // to consult, so it is v1 by definition and must still round-trip exactly.
-    let version_key_present = recorded.is_some();
+    // unsupported. Whenever the manifest carries a schema_version key, open()
+    // must reject each one with a descriptive error instead of silently
+    // reading it as v1.
     for unsupported in ["2", "3", "banana", "1.0", "0"] {
         set_schema_version(dir.path(), unsupported);
-        match store.open() {
-            Ok(reopened) => {
-                assert!(
-                    !version_key_present,
-                    "schema_version {unsupported:?} was silently accepted as v{}; \
-                     an unknown/future manifest must be rejected (dataset_id={:?})",
-                    reopened.version.0, reopened.dataset_id
-                );
-                // Pre-versioned manifests ignore an unknown key, but must not
-                // misread the committed data because of it.
-                assert_project_eq(&reopened, &project);
-            }
-            Err(err) => {
-                assert!(
-                    version_key_present,
-                    "a pre-versioned v1 manifest must not reject an unknown key: {err:?}"
-                );
-                let msg = err.to_string();
-                assert!(
-                    msg.starts_with("storage error:") || matches!(err, ProjectError::Validation(_)),
-                    "an unsupported schema version must be a clean project error, got: {msg}"
-                );
-                assert!(
-                    msg.contains("schema version") && msg.contains(unsupported),
-                    "the rejection must name {unsupported:?}, got: {msg}"
-                );
-                // Rejecting must be read-only: the manifest still carries the
-                // future value, so a newer build can open it unchanged later.
-                assert_eq!(
-                    read_schema_version(dir.path()).as_deref(),
-                    Some(unsupported),
-                    "a failed open must not rewrite the manifest's schema version"
-                );
-            }
-        }
+        let err = store.open().unwrap_err();
+        assert!(
+            matches!(err, ProjectError::Storage(_)),
+            "schema_version {unsupported:?} must be a clean storage error, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("storage error:"),
+            "an unsupported schema version must be a clean project error, got: {msg}"
+        );
+        assert!(
+            msg.contains("schema version") && msg.contains(unsupported),
+            "the rejection must name {unsupported:?}, got: {msg}"
+        );
+        // Rejecting must be read-only: the manifest still carries the future
+        // value, so a newer build can open it unchanged later.
+        assert_eq!(
+            read_schema_version(dir.path()).as_deref(),
+            Some(unsupported),
+            "a failed open must not rewrite the manifest's schema version"
+        );
     }
 
     // A manifest that predates the version key is still a valid v1 project.
@@ -792,27 +770,22 @@ fn extra_manifest_tables_and_keys_do_not_corrupt_v1_read() {
 // 4. Missing or empty directory -> clean, descriptive error
 // ---------------------------------------------------------------------------
 
-/// Requires a clean, descriptive project error for an unreadable project root.
-/// A dedicated `Storage` error is preferred and accepted when present; the
-/// current mainline store reports `Validation("no project committed yet")`.
-/// Panics and raw I/O errors do not satisfy the contract.
+/// Requires a clean `Storage` error naming the missing project root or
+/// manifest. Panics and raw I/O errors do not satisfy the contract.
 fn assert_clean_open_error(err: &ProjectError, detail: &str) {
+    assert!(
+        matches!(err, ProjectError::Storage(_)),
+        "a missing or empty project root must be a Storage error, got {err:?}"
+    );
     let msg = err.to_string();
-    if msg.starts_with("storage error:") {
-        assert!(
-            msg.contains(detail),
-            "storage error should name {detail}: {msg}"
-        );
-    } else {
-        assert!(
-            matches!(err, ProjectError::Validation(_)),
-            "a missing or empty project root must be a clean project error, got {err:?}"
-        );
-        assert!(
-            msg.contains("no project committed yet"),
-            "a missing or empty project root must say no project is committed: {msg}"
-        );
-    }
+    assert!(
+        msg.starts_with("storage error:"),
+        "a missing or empty project root must be a clean project error, got: {msg}"
+    );
+    assert!(
+        msg.contains(detail),
+        "the storage error should name {detail}: {msg}"
+    );
 }
 
 #[test]
