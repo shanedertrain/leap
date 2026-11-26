@@ -21,6 +21,11 @@
     <mime-type>application/vnd.apache.parquet</mime-type>
   </mime_types>
   <releases>
+    <release version="1.1.0" date="2026-11-25">
+      <description>
+        <p>Gate 7 expansion release: mixed-effects models, repeated-measures ANOVA, time-series and ARIMA forecasting, FFT/filter DSP, Bayesian conjugate/MCMC/A-B inference, and sandboxed ADR-0005 plugins.</p>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-11-25">
       <description>
         <p>Initial 1.0.0 release.</p>

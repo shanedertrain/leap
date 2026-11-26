@@ -5,6 +5,34 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] — Gate 7 Expansion Release (2026-11-25)
+
+Feature expansion release adding mixed-effects modeling, time-series and signal
+processing (DSP), Bayesian inference, and sandboxed subprocess plugins
+(ADR-0005), with GPG-signed release bundles and tags.
+
+### G7 — Expansion: Mixed Models, Time Series / DSP, Bayesian & Plugins
+
+- **Mixed Models & Repeated Measures:** linear mixed-effects models (REML/ML,
+  ICC, BLUP, Satterthwaite df), repeated-measures ANOVA with Mauchly /
+  Greenhouse–Geisser / Huynh–Feldt sphericity corrections, Tukey HSD, and
+  Dunnett contrasts.
+- **Time Series & DSP:** ACF/PACF, Ljung–Box, ADF stationarity tests, seasonal
+  decomposition, Holt–Winters forecasting, ARIMA(p,d,q) with forecast intervals,
+  pure-Rust Radix-2/Bluestein FFT, Welch PSD, STFT, THD/SNR, Butterworth
+  zero-phase (`filtfilt`) IIR, Savitzky–Golay, FIR, Hilbert envelope, and step
+  response.
+- **Bayesian Inference:** conjugate Beta–Binomial, Gamma–Poisson, Normal–Normal,
+  and Normal–Inverse-Gamma models with HDI/BF10/ROPE; multi-chain HMC/MH MCMC
+  with split-R-hat, ESS, and WAIC; Bayesian A/B expected loss and Empirical
+  Bayes shrinkage.
+- **Sandboxed Plugins (ADR-0005):** default-deny plugin trust store with SHA-256
+  digest pinning and isolated NDJSON subprocess host (`env_clear()`, timeout
+  enforcement, output-byte cap).
+- **CLI & Desktop:** 7 new CLI subcommands (`mixed`, `timeseries`, `arima`,
+  `fft`, `filter`, `bayes`, `plugin` — 27 total) and 3 new interactive desktop
+  panels (Time Series & DSP, Bayesian & Mixed Models, Plugins & Extensions).
+
 ## [1.0.0] — Stable 1.0 Release (2026-11-25)
 
 First stable release: a free, open-source, Rust-first, 100% offline native

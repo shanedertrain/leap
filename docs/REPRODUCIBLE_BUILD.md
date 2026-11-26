@@ -90,16 +90,27 @@ telemetry, no external API calls. Builds use only pinned, locked dependencies.
 Keep `--offline --locked` on every command above so a release build can never
 silently resolve a different dependency graph.
 
-## Release signing status (owner-waiver)
+## Release signing
 
 `scripts/build_release.sh` signs `SHA256SUMS.txt` with the maintainer's GPG key
-when the `LEAP_GPG_KEY` environment variable is set; otherwise it produces an
-unsigned bundle and the release owner must sign or explicitly waive signing.
-In the G6 release-hardening pass no owner-managed GPG key was available in the
-build environment (`$HOME/.gnupg` is read-only), so the produced `dist/`
-artifacts are **unsigned**. This is recorded as an explicit owner-waiver: the
-release owner (not this worktree) must either re-run the signed build with
-`LEAP_GPG_KEY=<key-id>` and publish `SHA256SUMS.txt.asc`, or formally accept
-unsigned checksums for the 1.0.0 release. Do not treat the unsigned
-`sha256sum -c` pass as proof of authenticity — only an owner-verified signature
-proves the artifact set came from the intended source revision.
+when the `LEAP_GPG_KEY` environment variable is set.
+
+- **Maintainer signing key:** `Cameron Basham (LEAP release signing) <cambash23@gmail.com>`
+- **Key ID:** `8B08FF00398163AE`
+- **Fingerprint:** `2E42CC548906C94F307308D08B08FF00398163AE`
+
+To sign and verify a release bundle:
+
+```bash
+LEAP_GPG_KEY=8B08FF00398163AE bash scripts/build_release.sh
+bash scripts/package_source.sh
+gpg --armor --detach-sign --yes --local-user 8B08FF00398163AE dist/SHA256SUMS.txt
+
+# Recipient verification:
+(cd dist/leap-1.1.0-x86_64 && gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+(cd dist && gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+```
+
+*(Historical note: the initial `v1.0.0` tag was cut under an explicit unsigned
+owner-waiver prior to key generation; `v1.1.0` and subsequent releases are
+GPG-signed with key `8B08FF00398163AE`.)*
