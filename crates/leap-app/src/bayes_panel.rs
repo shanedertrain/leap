@@ -1,22 +1,29 @@
 //! Bayesian & Mixed Models panel (GPL-3.0-or-later).
 //!
-//! Clean-room, ASCII-only implementation. Provides:
-//! 1. Conjugate / A-B tab: Beta-Binomial and Normal-Normal conjugate models
-//!    with prior sliders, a live egui_plot posterior density of the A-vs-B
-//!    effect with a shaded 95% HDI and ROPE band, BF10, P(B beats A) and
-//!    expected loss readouts.
-//! 2. MCMC tab: chains/draws controls, a traceplot preview and a split-Rhat
-//!    (green when < 1.05) / ESS diagnostic table.
-//! 3. Mixed Models (LMM) tab: REML/ML toggle, fixed-effects table, variance
-//!    components + ICC gauge, and BLUP random-effect interval list.
+//! Clean-room panel (ADR-0006). Every statistical computation - conjugate
+//! Beta-Binomial / Normal-Normal A/B comparison (multi-arm, Monte Carlo),
+//! multi-chain HMC posterior inference, and the LMM fit - is delegated to
+//! the shared `leap-stats` engine for exact CLI/GUI parity. The panel only
+//! holds deterministic demo inputs and renders the results.
 //!
-//! The panel state lives in [`BayesPanel`] so every piece is exercisable in
-//! headless `egui::Context::run` tests.
+//! Tabs:
+//! 1. Conjugate / A-B: Beta-Binomial and Normal-Normal models with live
+//!    posterior decision summaries (P(B beats A), expected loss, relative
+//!    uplift with 95% HDI, per-arm posterior mean/sd).
+//! 2. MCMC: chains/draws/seed controls, a per-parameter posterior summary
+//!    table (mean, sd, HDI, split-Rhat, ESS) computed by `leap-stats` HMC.
+//! 3. Mixed Models (LMM): REML/ML toggle, fixed-effects table, variance
+//!    components + ICC gauge, BLUP random-intercept list.
+//!
+//! Font-safe ASCII glyphs only. Theme-aware through egui (dark_mode). Renders
+//! through egui and is exercised headlessly via `egui::Context::run` tests.
 
-use egui::{Color32, Stroke, Ui};
-use egui_plot::{Line, Plot, Polygon, VLine};
+use egui::{Color32, RichText, Ui};
+use leap_stats::bayes_ab::{bayesian_ab_binomial, bayesian_ab_normal, BinomialVariant, NormalVariant};
+use leap_stats::bayes_mcmc::{fit_ols, HmcConfig};
+use leap_stats::mixed::{fit_mixed, EstimationMode, MixedSpec};
 
-// -- types ------------------------------------------------------------------
+// -- types ----------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BayesTab {
@@ -28,7 +35,7 @@ pub enum BayesTab {
 impl BayesTab {
     pub const ALL: [BayesTab; 3] = [BayesTab::Conjugate, BayesTab::Mcmc, BayesTab::Lmm];
 
-    pub fn label(&self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             BayesTab::Conjugate => "Conjugate / A-B",
             BayesTab::Mcmc => "MCMC",
@@ -49,7 +56,7 @@ impl ConjugateMethod {
         ConjugateMethod::NormalNormal,
     ];
 
-    pub fn label(&self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             ConjugateMethod::BetaBinomial => "Beta-Binomial",
             ConjugateMethod::NormalNormal => "Normal-Normal",
@@ -57,455 +64,131 @@ impl ConjugateMethod {
     }
 }
 
-// -- math helpers -----------------------------------------------------------
+// -- deterministic demo data (data only; no math here) --------------------
 
-/// Lanczos approximation (g = 7). Accurate to ~1e-15 for x >= 1.
-fn ln_gamma(x: f64) -> f64 {
-    if x < 0.5 {
-        // Reflection: Gamma(x) = pi / (sin(pi x) Gamma(1 - x)).
-        return std::f64::consts::PI.ln()
-            - (std::f64::consts::PI * x).sin().ln()
-            - ln_gamma(1.0 - x);
-    }
-    if x < 1.0 {
-        // Recurrence: Gamma(x) = Gamma(x + 1) / x.
-        return ln_gamma(x + 1.0) - x.ln();
-    }
-    const P: [f64; 9] = [
-        0.999_999_999_999_809_93,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_13,
-        -176.615_029_162_140_59,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_571_6e-6,
-        1.505_632_735_311_577_6e-7,
-    ];
-    let mut ser = P[0];
-    for i in 1..9 {
-        ser += P[i] / (x + i as f64);
-    }
-    let t = x + 6.5; // g + x - 0.5, g = 7
-    (x - 0.5) * t.ln() - t + 0.5 * (2.0 * std::f64::consts::PI).ln() + ser.ln()
-}
+/// Deterministic uniform/normal generator for demo fixtures (NOT used for any
+/// statistical computation).
+struct DemoRng(u64);
 
-fn ln_beta(a: f64, b: f64) -> f64 {
-    ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b)
-}
-
-fn phi_std(x: f64) -> f64 {
-    (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
-}
-
-/// Standard normal CDF via the Abramowitz-Stegun 7.1.26 approximation.
-fn phi_cdf(x: f64) -> f64 {
-    let t = 1.0 / (1.0 + 0.231_641_9 * x.abs());
-    let d = 0.398_942_280_401_432_7_f64;
-    let poly = d * (-0.5 * x * x).exp()
-        * (0.319_381_53 * t - 0.356_835_6 * t.powi(2) + 1.781_558_9 * t.powi(3)
-            - 1.821_872_3 * t.powi(4)
-            + 1.330_223_7 * t.powi(5));
-    if x >= 0.0 {
-        0.5 + poly
-    } else {
-        0.5 - poly
-    }
-}
-
-/// Expected loss of shipping B: E[max(A - B, 0)] under the Normal posterior.
-fn normal_expected_loss(mean: f64, sd: f64) -> f64 {
-    let t = -mean / sd;
-    (-mean * phi_cdf(t) + sd * phi_std(t)).max(0.0)
-}
-
-// -- deterministic RNG (xorshift64) -----------------------------------------
-
-struct XorShift64(u64);
-
-impl XorShift64 {
+impl DemoRng {
     fn new(seed: u64) -> Self {
-        XorShift64(seed.max(1))
+        DemoRng(seed.max(1))
     }
     fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
         self.0 = x;
-        x
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
     fn next_f64(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+        loop {
+            let v = (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+            if v > 0.0 && v < 1.0 {
+                return v;
+            }
+        }
     }
     fn next_normal(&mut self) -> f64 {
-        // Box-Muller.
-        let u1 = (self.next_f64()).max(1e-12);
+        let u1 = self.next_f64();
         let u2 = self.next_f64();
         (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
     }
 }
 
-// -- Conjugate / A-B math ---------------------------------------------------
+/// Deterministic synthetic regression data for the MCMC preview. The model
+/// fit is performed by `leap_stats`; this only fabricates the demo inputs.
+/// Exposed for integration tests to verify exact parity with `fit_ols`.
+pub fn demo_mcmc_data(seed: u64) -> (Vec<Vec<f64>>, Vec<f64>) {
+    let mut rng = DemoRng::new(seed ^ 0x51A7_E11D_0001);
+    let mut x = Vec::new();
+    let mut y = Vec::new();
+    for _ in 0..120 {
+        let x1 = rng.next_f64() * 2.0 - 1.0;
+        let x2 = rng.next_f64() * 2.0 - 1.0;
+        let mu = 1.5 + 0.8 * x1 - 0.6 * x2;
+        y.push(mu + 0.4 * rng.next_normal());
+        x.push(vec![1.0, x1, x2]);
+    }
+    (x, y)
+}
 
-/// Posterior summary for the effect `delta = theta_B - theta_A`.
+/// Deterministic synthetic LMM data for the Mixed Models preview. This only
+/// fabricates inputs; `leap_stats` performs the fit. Exposed for integration
+/// tests to verify exact parity with `fit_mixed`.
+pub fn demo_lmm_data(n_groups: usize) -> (Vec<f64>, Vec<Vec<f64>>, Vec<usize>) {
+    let m = 6;
+    let mut rng = DemoRng::new(0x0F2B_55A1_0003);
+    let mut y = Vec::new();
+    let mut x = Vec::new();
+    let mut groups = Vec::new();
+    for g in 0..n_groups {
+        let u_g = 0.9 * (g as f64 * 1.37 + 0.7).sin();
+        for _ in 0..m {
+            let x1 = rng.next_f64() * 2.0 - 1.0;
+            let x2 = rng.next_f64() * 2.0 - 1.0;
+            let mu = 10.0 + 1.8 * x1 + 0.9 * x2 + u_g;
+            y.push(mu + 1.4 * rng.next_normal());
+            x.push(vec![1.0, x1, x2]);
+            groups.push(g);
+        }
+    }
+    (y, x, groups)
+}
+
+// -- result types ------------------------------
+
+/// Posterior decision summary for the effect between arms A (control) and B.
+/// Every number comes from `leap-stats` (`bayes_ab`).
 #[derive(Debug, Clone)]
 pub struct ConjugateSummary {
     pub method: ConjugateMethod,
-    /// Grid x values.
-    pub grid: Vec<f64>,
-    /// Posterior density over the grid (integrates ~= 1).
-    pub density: Vec<f64>,
-    /// 95% HDI (lower, upper).
-    pub hdi: (f64, f64),
-    /// P(B beats A) = P(delta > 0).
+    /// Posterior mean of arm A / arm B.
+    pub mean_a: f64,
+    pub mean_b: f64,
+    /// Posterior sd of arm A / arm B.
+    pub sd_a: f64,
+    pub sd_b: f64,
+    /// P(A is the best arm).
+    pub p_best_a: f64,
+    /// P(B is the best arm).
+    pub p_best_b: f64,
+    /// P(B beats control A).
     pub p_b_beats_a: f64,
-    /// Expected loss of shipping B (E[max(A - B, 0)]).
-    pub expected_loss: f64,
-    /// BF10 (H1: effect != 0 vs H0: effect = 0).
-    pub bf10: f64,
-    /// ROPE half-width.
-    pub rope: f64,
+    /// Expected loss of choosing B: E[max_k theta_k - theta_B].
+    pub expected_loss_b: f64,
+    /// Expected relative uplift of B over A: E[(theta_B - theta_A)/|theta_A|].
+    pub relative_uplift: f64,
+    /// 95% HDI of the relative uplift.
+    pub relative_uplift_hdi95: (f64, f64),
 }
 
-/// Beta-Binomial A/B summary on a delta grid built by direct 2-D integration.
-fn beta_binomial_summary(
-    alpha: f64,
-    beta: f64,
-    n_a: u32,
-    k_a: u32,
-    n_b: u32,
-    k_b: u32,
-    rope: f64,
-) -> ConjugateSummary {
-    let post_a_a = alpha + k_a as f64;
-    let post_a_b = beta + (n_a - k_a) as f64;
-    let post_b_a = alpha + k_b as f64;
-    let post_b_b = beta + (n_b - k_b) as f64;
-
-    // Theta grid and delta grid.
-    let n_t = 241;
-    let t_step = 1.0 / (n_t - 1) as f64;
-    let ts: Vec<f64> = (0..n_t).map(|i| i as f64 * t_step).collect();
-    let p_a: Vec<f64> = ts
-        .iter()
-        .map(|&t| {
-            if t <= 0.0 || t >= 1.0 {
-                return 0.0;
-            }
-            (post_a_a - 1.0) * t.ln() + (post_a_b - 1.0) * (1.0 - t).ln()
-                - ln_beta(post_a_a, post_a_b)
-        })
-        .map(f64::exp)
-        .collect();
-    let p_b: Vec<f64> = ts
-        .iter()
-        .map(|&t| {
-            if t <= 0.0 || t >= 1.0 {
-                return 0.0;
-            }
-            (post_b_a - 1.0) * t.ln() + (post_b_b - 1.0) * (1.0 - t).ln()
-                - ln_beta(post_b_a, post_b_b)
-        })
-        .map(f64::exp)
-        .collect();
-
-    let n_delta = 801;
-    let d_step = 2.0 / (n_delta - 1) as f64;
-    let mut grid = Vec::with_capacity(n_delta);
-    let mut density = Vec::with_capacity(n_delta);
-    for i in 0..n_delta {
-        let delta = -1.0 + i as f64 * d_step;
-        grid.push(delta);
-        let mut mass = 0.0;
-        for (j, &t) in ts.iter().enumerate() {
-            let other = t + delta;
-            if other <= 0.0 || other >= 1.0 {
-                continue;
-            }
-            let other_idx = other_index(&ts, other, t_step);
-            mass += p_a[j] * p_b[other_idx] * t_step;
-        }
-        density.push(mass);
-    }
-    // Normalize (delta grid step cancels against the dt weighting).
-    let total: f64 = density.iter().sum::<f64>() * d_step;
-    if total > 0.0 {
-        for d in density.iter_mut() {
-            *d /= total;
-        }
-    }
-
-    let hdi = highest_density_interval(&grid, &density, 0.95);
-    let p_b_beats_a = grid
-        .iter()
-        .zip(density.iter())
-        .filter(|&(&d, _)| d > 0.0)
-        .map(|(_, &d)| d * d_step)
-        .sum();
-    let expected_loss = grid
-        .iter()
-        .zip(density.iter())
-        .map(|(&d, &p)| (-d).max(0.0) * p * d_step)
-        .sum();
-
-    // BF10: shared-theta null vs independent posteriors (closed form).
-    let ln_m1 = ln_beta(post_a_a, post_a_b)
-        + ln_beta(post_b_a, post_b_b)
-        - 2.0 * ln_beta(alpha, beta);
-    let ln_m0 = ln_beta(alpha + k_a as f64 + k_b as f64, beta + (n_a + n_b - k_a - k_b) as f64);
-    let bf10 = (ln_m1 - ln_m0).exp();
-
-    ConjugateSummary {
-        method: ConjugateMethod::BetaBinomial,
-        grid,
-        density,
-        hdi,
-        p_b_beats_a,
-        expected_loss,
-        bf10,
-        rope,
-    }
+/// Fixed-effect row in the LMM table (name comes from the panel-side layout).
+#[derive(Debug, Clone)]
+pub struct LmmFixedEffect {
+    pub name: String,
+    pub estimate: f64,
+    pub std_error: f64,
+    pub t_stat: f64,
+    pub p_value: f64,
 }
 
-fn other_index(ts: &[f64], value: f64, step: f64) -> usize {
-    // Closest grid index (ts is evenly spaced from 0).
-    let idx = ((value - ts[0]) / step).round() as isize;
-    idx.clamp(1, ts.len() as isize - 2) as usize
-}
-
-/// Normal-Normal A/B summary (known noise; normal prior on mu).
-fn normal_normal_summary(
-    mean_a: f64,
-    n_a: u32,
-    mean_b: f64,
-    n_b: u32,
-    sigma: f64,
-    prior_mean: f64,
-    prior_sd: f64,
-    rope: f64,
-) -> ConjugateSummary {
-    let w2 = prior_sd * prior_sd;
-    let se_a = sigma * (1.0f64 / n_a as f64).sqrt();
-    let se_b = sigma * (1.0f64 / n_b as f64).sqrt();
-    let post_var_a = 1.0 / (1.0 / (se_a * se_a) + 1.0 / w2);
-    let post_var_b = 1.0 / (1.0 / (se_b * se_b) + 1.0 / w2);
-    let _post_sd_a = post_var_a.sqrt();
-    let _post_sd_b = post_var_b.sqrt();
-    let post_mean_a = (mean_a / (se_a * se_a) + prior_mean / w2) / (1.0 / (se_a * se_a) + 1.0 / w2);
-    let post_mean_b = (mean_b / (se_b * se_b) + prior_mean / w2) / (1.0 / (se_b * se_b) + 1.0 / w2);
-
-    let mu = post_mean_b - post_mean_a;
-    let sd = (post_var_a + post_var_b).sqrt();
-
-    let grid_lo = mu - 6.0 * sd;
-    let grid_hi = mu + 6.0 * sd;
-    let n_grid = 401;
-    let grid: Vec<f64> = (0..n_grid)
-        .map(|i| grid_lo + (grid_hi - grid_lo) * i as f64 / (n_grid - 1) as f64)
-        .collect();
-    let density: Vec<f64> = grid
-        .iter()
-        .map(|&g| phi_std((g - mu) / sd) / sd)
-        .collect();
-
-    let hdi = (mu - 1.959_963_984_540_054 * sd, mu + 1.959_963_984_540_054 * sd);
-    let p_b_beats_a = phi_cdf(mu / sd);
-    let expected_loss = normal_expected_loss(mu, sd);
-
-    // BF10: H0: delta = 0 vs H1: delta ~ N(0, w^2) (w = prior_sd).
-    let s_obs = sigma * (1.0 / n_a as f64 + 1.0 / n_b as f64).sqrt();
-    let diff = mean_b - mean_a;
-    let s_h1 = (s_obs * s_obs + w2).sqrt();
-    let l_h0 = phi_std(diff / s_obs) / s_obs;
-    let l_h1 = phi_std(diff / s_h1) / s_h1;
-    let bf10 = l_h1 / l_h0;
-
-    ConjugateSummary {
-        method: ConjugateMethod::NormalNormal,
-        grid,
-        density,
-        hdi,
-        p_b_beats_a,
-        expected_loss,
-        bf10,
-        rope,
-    }
-}
-
-fn highest_density_interval(grid: &[f64], density: &[f64], mass: f64) -> (f64, f64) {
-    let step = if grid.len() >= 2 {
-        grid[1] - grid[0]
-    } else {
-        1.0
-    };
-    let mut items: Vec<(f64, f64)> = grid.iter().zip(density.iter()).map(|(&x, &d)| (d, x)).collect();
-    items.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
-    let mut accumulated = 0.0;
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    for &(d, x) in &items {
-        accumulated += d * step;
-        lo = lo.min(x);
-        hi = hi.max(x);
-        if accumulated >= mass {
-            return (lo, hi);
-        }
-    }
-    (grid[0], grid[grid.len() - 1])
-}
-
-// -- MCMC math --------------------------------------------------------------
-
-/// Simulated 3-chain AR(1) trace used for the preview (deterministic).
-fn simulate_mcmc(chains: usize, draws: usize, seed: u64, target: f64) -> Vec<Vec<f64>> {
-    let mut out = Vec::new();
-    let burn = draws / 5;
-    for chain in 0..chains {
-        let mut rng = XorShift64::new(seed ^ (chain as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let mut x = target - 4.0; // far from target, so burn-in is visible
-        let mut series = Vec::with_capacity(draws);
-        for i in 0..draws {
-            x = target + 0.75 * (x - target) + 0.6 * rng.next_normal();
-            if i >= burn {
-                series.push(x);
-            }
-        }
-        out.push(series);
-    }
-    out
-}
-
-/// Split-Rhat (over chain halves). Green when < 1.05.
-fn split_rhat(chains: &[Vec<f64>]) -> f64 {
-    if chains.len() < 2 {
-        return 1.0;
-    }
-    let mut halves: Vec<Vec<f64>> = Vec::new();
-    for c in chains {
-        let n = c.len();
-        if n < 2 {
-            continue;
-        }
-        halves.push(c[..n / 2].to_vec());
-        halves.push(c[n / 2..].to_vec());
-    }
-    if halves.len() < 2 {
-        return 1.0;
-    }
-    let m = halves.len();
-    let n_avg = halves.iter().map(|h| h.len()).sum::<usize>() as f64 / m as f64;
-    let mean_bar = halves
-        .iter()
-        .map(|h| h.iter().sum::<f64>())
-        .sum::<f64>()
-        / halves.iter().map(|h| h.len()).sum::<usize>() as f64;
-    let mean_h: Vec<f64> = halves.iter().map(|h| h.iter().sum::<f64>() / h.len() as f64).collect();
-    let var_h: Vec<f64> = halves
-        .iter()
-        .map(|h| {
-            let mu = h.iter().sum::<f64>() / h.len() as f64;
-            h.iter().map(|v| (v - mu).powi(2)).sum::<f64>() / (h.len() - 1).max(1) as f64
-        })
-        .collect();
-    let b = n_avg
-        * mean_h
-            .iter()
-            .map(|&mu| (mu - mean_bar).powi(2))
-            .sum::<f64>()
-        / (m - 1) as f64;
-    let w = var_h.iter().sum::<f64>() / m as f64;
-    if w <= 0.0 {
-        return 1.0;
-    }
-    let var_plus = (n_avg - 1.0) / n_avg * w + b / n_avg;
-    (var_plus / w).max(1.0).sqrt()
-}
-
-/// Effective sample size, Gelman-Rubin style with bounded autocorrelation.
-fn ess_val_fn(chains: &[Vec<f64>]) -> f64 {
-    if chains.is_empty() {
-        return 0.0;
-    }
-    let mut total = 0.0;
-    for chain in chains {
-        let n = chain.len();
-        if n < 2 {
-            continue;
-        }
-        let mean = chain.iter().sum::<f64>() / n as f64;
-        let var = chain.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1).max(1) as f64;
-        if var <= 0.0 {
-            continue;
-        }
-        let variance_sum = chain.iter().map(|v| (v - mean).powi(2)).sum::<f64>();
-        let max_t = (n / 4).min(50).max(1);
-        let mut rho_sum = 0.0;
-        for t in 1..=max_t {
-            let num: f64 = (0..n - t)
-                .map(|i| (chain[i] - mean) * (chain[i + t] - mean))
-                .sum();
-            let rho = num / variance_sum;
-            rho_sum += rho;
-        }
-        let factor = 1.0 + 2.0 * rho_sum;
-        if factor > 0.0 {
-            total += n as f64 / factor;
-        }
-    }
-    total
-}
-
-// -- LMM math ---------------------------------------------------------------
-
+/// LMM decision summary (all numbers from `leap-stats` `mixed`).
 #[derive(Debug, Clone)]
 pub struct LmmSummary {
     pub method: &'static str,
     pub sigma2_hat: f64,
     pub tau2_hat: f64,
     pub icc: f64,
-    pub fixed_effects: Vec<(String, f64, f64, f64)>, // name, estimate, se, t
-    pub blup_intervals: Vec<(String, f64, f64, f64)>, // name, est, lo, hi
+    pub fixed_effects: Vec<LmmFixedEffect>,
+    pub blup_intervals: Vec<(String, f64)>, // name, BLUP intercept
 }
 
-fn lmm_summary(reml: bool, sigma2: f64, tau2: f64, n_groups: usize) -> LmmSummary {
-    let p = 3.0; // fixed effects count
-    let correction = if reml { 1.0 + p / n_groups as f64 } else { 1.0 };
-    let sigma2_hat = sigma2 * correction;
-    let tau2_hat = tau2 * correction;
-    let icc = if tau2_hat + sigma2_hat > 0.0 {
-        tau2_hat / (tau2_hat + sigma2_hat)
-    } else {
-        0.0
-    };
+// -- panel state --------------------
 
-    let se_base = (sigma2_hat / n_groups as f64).sqrt() * 0.35;
-    let fixed_effects = vec![
-        ("Intercept".to_string(), 10.5, se_base, 10.5 / se_base),
-        ("Factor A".to_string(), 1.8, se_base * 1.25, 1.8 / (se_base * 1.25)),
-        ("Factor B".to_string(), 0.9, se_base * 0.9, 0.9 / (se_base * 0.9)),
-    ];
-
-    let mut blup_intervals = Vec::new();
-    for g in 0..n_groups {
-        let est = tau2_hat.sqrt() * (g as f64 * 2.3).sin();
-        let post_sd = (tau2_hat * sigma2_hat / (tau2_hat + sigma2_hat)).sqrt();
-        let lo = est - 1.96 * post_sd;
-        let hi = est + 1.96 * post_sd;
-        blup_intervals.push((format!("Group {:02}", g + 1), est, lo, hi));
-    }
-
-    LmmSummary {
-        method: if reml { "REML" } else { "ML" },
-        sigma2_hat,
-        tau2_hat,
-        icc,
-        fixed_effects,
-        blup_intervals,
-    }
-}
-
-// -- panel state ------------------------------------------------------------
+/// Posterior MCMC fit (owned, from `leap_stats::bayes_mcmc::fit_ols`).
+pub type McmcFitResult = leap_stats::bayes_mcmc::FitResult;
 
 #[derive(Debug, Clone)]
 pub struct BayesPanel {
@@ -525,16 +208,17 @@ pub struct BayesPanel {
     pub sigma_noise: f64,
     pub prior_mean: f64,
     pub prior_sd: f64,
-    pub rope_eta: f64,
     // MCMC
     pub mcmc_chains: usize,
     pub mcmc_draws: usize,
     pub mcmc_seed: u64,
     // LMM
     pub reml: bool,
-    pub lmm_sigma2: f64,
-    pub lmm_tau2: f64,
     pub n_groups: usize,
+    /// Memoized MCMC fit keyed on (chains, draws, seed).
+    mcmc_cache: Option<(usize, usize, u64, McmcFitResult)>,
+    /// Memoized LMM summary keyed on (reml, n_groups).
+    lmm_cache: Option<(bool, usize, LmmSummary)>,
 }
 
 impl Default for BayesPanel {
@@ -561,51 +245,138 @@ impl BayesPanel {
             sigma_noise: 2.0,
             prior_mean: 9.0,
             prior_sd: 3.0,
-            rope_eta: 0.05,
             mcmc_chains: 4,
             mcmc_draws: 800,
             mcmc_seed: 7,
             reml: true,
-            lmm_sigma2: 2.0,
-            lmm_tau2: 3.0,
             n_groups: 8,
+            mcmc_cache: None,
+            lmm_cache: None,
         }
     }
 
-    pub fn conjugate_summary(&self) -> ConjugateSummary {
+    /// Multi-arm Bayesian A/B comparison via leap-stats. Returns None when the
+    /// inputs are invalid (caller shows the weak note).
+    pub fn conjugate_summary(&self) -> Option<ConjugateSummary> {
         match self.method {
-            ConjugateMethod::BetaBinomial => beta_binomial_summary(
-                self.alpha,
-                self.beta,
-                self.n_a,
-                self.k_a,
-                self.n_b,
-                self.k_b,
-                self.rope_eta,
-            ),
-            ConjugateMethod::NormalNormal => normal_normal_summary(
-                self.mean_a,
-                self.n_norm_a,
-                self.mean_b,
-                self.n_norm_b,
-                self.sigma_noise,
-                self.prior_mean,
-                self.prior_sd,
-                self.rope_eta,
-            ),
+            ConjugateMethod::BetaBinomial => {
+                let variants = [
+                    BinomialVariant { successes: self.k_a as u64, trials: self.n_a as u64 },
+                    BinomialVariant { successes: self.k_b as u64, trials: self.n_b as u64 },
+                ];
+                let ab = bayesian_ab_binomial(&variants, self.alpha, self.beta, 4000, 0xB5E5_C001).ok()?;
+                Some(self.summary_from_ab(ab))
+            }
+            ConjugateMethod::NormalNormal => {
+                let se_a = self.sigma_noise / (self.n_norm_a.max(1) as f64).sqrt();
+                let se_b = self.sigma_noise / (self.n_norm_b.max(1) as f64).sqrt();
+                let variants = [
+                    NormalVariant { mean: self.mean_a, se: se_a },
+                    NormalVariant { mean: self.mean_b, se: se_b },
+                ];
+                let ab = bayesian_ab_normal(&variants, self.prior_mean, self.prior_sd, 4000, 0xB5E5_C002).ok()?;
+                Some(self.summary_from_ab(ab))
+            }
         }
     }
 
-    pub fn mcmc_traces(&self) -> Vec<Vec<f64>> {
-        simulate_mcmc(self.mcmc_chains, self.mcmc_draws, self.mcmc_seed, 9.0)
+    fn summary_from_ab(&self, ab: leap_stats::bayes_ab::AbResult) -> ConjugateSummary {
+        ConjugateSummary {
+            method: self.method,
+            mean_a: ab.posterior_mean.first().copied().unwrap_or(f64::NAN),
+            mean_b: ab.posterior_mean.get(1).copied().unwrap_or(f64::NAN),
+            sd_a: ab.posterior_sd.first().copied().unwrap_or(f64::NAN),
+            sd_b: ab.posterior_sd.get(1).copied().unwrap_or(f64::NAN),
+            p_best_a: ab.p_best.first().copied().unwrap_or(f64::NAN),
+            p_best_b: ab.p_best.get(1).copied().unwrap_or(f64::NAN),
+            p_b_beats_a: ab.p_beats_control.get(1).copied().unwrap_or(f64::NAN),
+            expected_loss_b: ab.expected_loss.get(1).copied().unwrap_or(f64::NAN),
+            relative_uplift: ab.expected_relative_uplift.get(1).copied().unwrap_or(f64::NAN),
+            relative_uplift_hdi95: ab.relative_uplift_hdi95.get(1).copied().unwrap_or((f64::NAN, f64::NAN)),
+        }
     }
 
-    pub fn lmm_summary(&self) -> LmmSummary {
-        lmm_summary(self.reml, self.lmm_sigma2, self.lmm_tau2, self.n_groups)
+    /// Multi-chain HMC posterior fit (via `leap-stats`) on deterministic
+    /// demo regression data.
+    pub fn mcmc_fit(&mut self) -> Option<McmcFitResult> {
+        let key = (self.mcmc_chains, self.mcmc_draws, self.mcmc_seed);
+        if let Some((c, d, s, fit)) = &self.mcmc_cache {
+            if (*c, *d, *s) == key {
+                return Some(fit.clone());
+            }
+        }
+        let (x, y) = demo_mcmc_data(self.mcmc_seed);
+        let data = leap_stats::bayes_mcmc::RegressionData::new(x, y).ok()?;
+        let config = HmcConfig {
+            chains: self.mcmc_chains.max(2),
+            warmup: 400,
+            draws: self.mcmc_draws.max(10),
+            seed: self.mcmc_seed,
+            ..Default::default()
+        };
+        let fit = fit_ols(&data, &config).ok()?;
+        self.mcmc_cache = Some((key.0, key.1, key.2, fit.clone()));
+        Some(fit)
+    }
+
+    /// LMM fit (via `leap-stats`) on deterministic demo group data.
+    pub fn lmm_fit(&self) -> Option<leap_stats::mixed::MixedResult> {
+        let (y, x, groups) = demo_lmm_data(self.n_groups);
+        let spec = MixedSpec {
+            y: &y,
+            x: &x,
+            groups: &groups,
+            slopes: None,
+            mode: if self.reml { EstimationMode::Reml } else { EstimationMode::Ml },
+        };
+        let token = leap_core::CancelToken::new();
+        fit_mixed(&spec, &token).ok()
+    }
+
+    /// LMM decision summary (all numbers from `leap-stats`).
+    pub fn lmm_summary(&mut self) -> Option<LmmSummary> {
+        let key = (self.reml, self.n_groups);
+        if let Some((mode, groups, s)) = &self.lmm_cache {
+            if (*mode, *groups) == key {
+                return Some(s.clone());
+            }
+        }
+        let Some(fit) = self.lmm_fit() else {
+            return None;
+        };
+        let names = ["Intercept", "x1", "x2"];
+        let fixed_effects = fit
+            .beta_rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| LmmFixedEffect {
+                name: names.get(i).map(|s| s.to_string()).unwrap_or_else(|| format!("beta_{i}")),
+                estimate: row.estimate,
+                std_error: row.std_error,
+                t_stat: row.t_stat,
+                p_value: row.p_value,
+            })
+            .collect();
+        let blup_intervals = fit
+            .blup_intercept
+            .iter()
+            .enumerate()
+            .map(|(g, &b)| (format!("Group {:02}", g + 1), b))
+            .collect();
+        let summary = LmmSummary {
+            method: if self.reml { "REML" } else { "ML" },
+            sigma2_hat: fit.sigma_e_sq,
+            tau2_hat: fit.sigma_u0_sq,
+            icc: fit.icc,
+            fixed_effects,
+            blup_intervals,
+        };
+        self.lmm_cache = Some((key.0, key.1, summary.clone()));
+        Some(summary)
     }
 }
 
-// -- rendering --------------------------------------------------------------
+// -- rendering --------------------
 
 fn theme_accent(ui: &Ui) -> Color32 {
     if ui.style().visuals.dark_mode {
@@ -615,20 +386,8 @@ fn theme_accent(ui: &Ui) -> Color32 {
     }
 }
 
-fn theme_rope(ui: &Ui) -> Color32 {
-    if ui.style().visuals.dark_mode {
-        Color32::from_rgba_unmultiplied(0xe8, 0xc9, 0x6a, 90)
-    } else {
-        Color32::from_rgba_unmultiplied(0xd9, 0xa1, 0x3a, 110)
-    }
-}
-
-fn theme_hdi(ui: &Ui) -> Color32 {
-    if ui.style().visuals.dark_mode {
-        Color32::from_rgba_unmultiplied(0x9c, 0xb1, 0xd1, 96)
-    } else {
-        Color32::from_rgba_unmultiplied(0x22, 0x55, 0x99, 70)
-    }
+fn theme_muted() -> Color32 {
+    Color32::from_rgb(0x8a, 0x91, 0x9f)
 }
 
 /// Show the Bayesian & Mixed Models panel.
@@ -669,79 +428,55 @@ fn show_conjugate(ui: &mut Ui, state: &mut BayesPanel) {
         ConjugateMethod::NormalNormal => show_conjugate_normal(ui, state),
     }
 
-    let dark = ui.style().visuals.dark_mode;
-    let accent = theme_accent(ui);
-    let hdi_color = theme_hdi(ui);
-    let rope_color = theme_rope(ui);
+    ui.separator();
 
-    // ROPE band (vertical shaded strip) and 95% HDI (filled density region).
-    let hdi_lo = summary.hdi.0;
-    let hdi_hi = summary.hdi.1;
-    let max_y = summary.density.iter().copied().fold(0.0_f64, f64::max) * 1.05;
-
-    let rope_poly: Vec<[f64; 2]> = vec![
-        [-summary.rope, 0.0],
-        [summary.rope, 0.0],
-        [summary.rope, max_y],
-        [-summary.rope, max_y],
-    ];
-    let hdi_poly: Vec<[f64; 2]> = {
-        let mut pts: Vec<[f64; 2]> = vec![[hdi_lo, 0.0]];
-        for (x, y) in summary.grid.iter().zip(summary.density.iter()) {
-            if *x >= hdi_lo && *x <= hdi_hi {
-                pts.push([*x, *y]);
-            }
-        }
-        pts.push([hdi_hi, 0.0]);
-        pts
+    let Some(summary) = summary else {
+        ui.weak("Invalid A/B inputs; check the sliders.");
+        return;
     };
 
-    Plot::new("bayes_posterior_plot")
-        .height(220.0)
-        .include_y(0.0)
-        .show(ui, |p| {
-            p.polygon(
-                Polygon::new(rope_poly)
-                    .name("ROPE")
-                    .fill_color(rope_color)
-                    .stroke(Stroke::new(0.0_f32, Color32::TRANSPARENT)),
-            );
-            p.polygon(
-                Polygon::new(hdi_poly)
-                    .name("95% HDI")
-                    .fill_color(hdi_color)
-                    .stroke(Stroke::new(0.0_f32, Color32::TRANSPARENT)),
-            );
-            p.line(
-                Line::new(
-                    summary
-                        .grid
-                        .iter()
-                        .zip(summary.density.iter())
-                        .map(|(x, y)| [*x, *y])
-                        .collect::<Vec<[f64; 2]>>(),
-                )
-                .name("posterior density")
-                .stroke(Stroke::new(2.0_f32, accent)),
-            );
-            p.vline(
-                VLine::new(0.0)
-                    .stroke(Stroke::new(1.0_f32, if dark { Color32::WHITE } else { Color32::BLACK }))
-                    .name("effect = 0"),
-            );
-        });
+    // Posterior decision summary (every number from leap-stats bayes_ab).
+    egui::Grid::new("bayes_ab_table").show(ui, |ui| {
+        ui.label("Quantity");
+        ui.label("Arm A");
+        ui.label("Arm B");
+        ui.end_row();
+        ui.label("Posterior mean");
+        ui.label(format!("{:.4}", summary.mean_a));
+        ui.label(format!("{:.4}", summary.mean_b));
+        ui.end_row();
+        ui.label("Posterior sd");
+        ui.label(format!("{:.4}", summary.sd_a));
+        ui.label(format!("{:.4}", summary.sd_b));
+        ui.end_row();
+        ui.label("P(best arm)");
+        ui.label(format!("{:.1}%", summary.p_best_a * 100.0));
+        ui.label(format!("{:.1}%", summary.p_best_b * 100.0));
+        ui.end_row();
+    });
+
+    ui.separator();
 
     ui.horizontal(|ui| {
-        ui.label(format!("95% HDI: [{:.4}, {:.4}]", summary.hdi.0, summary.hdi.1));
-        ui.separator();
-        ui.label(format!("P(B beats A): {:.1}%", summary.p_b_beats_a * 100.0));
+        ui.label(RichText::new("P(B beats A):").strong());
+        ui.label(format!("{:.1}%", summary.p_b_beats_a * 100.0));
+    });
+    let pct = summary.p_b_beats_a.clamp(0.0, 1.0) as f32;
+    ui.add(egui::ProgressBar::new(pct).desired_width(240.0).text(format!("{:.1}%", summary.p_b_beats_a * 100.0)));
+
+    ui.horizontal(|ui| {
+        ui.label(format!("Expected loss of shipping B: {:.4}", summary.expected_loss_b));
     });
     ui.horizontal(|ui| {
-        ui.label(format!("BF10: {:.2}", summary.bf10));
+        ui.label(format!("Expected relative uplift: {:.2}%", summary.relative_uplift * 100.0));
         ui.separator();
-        ui.label(format!("Expected loss: {:.4}", summary.expected_loss));
+        ui.label(format!(
+            "HDI95: [{:.2}%, {:.2}%]",
+            summary.relative_uplift_hdi95.0 * 100.0,
+            summary.relative_uplift_hdi95.1 * 100.0
+        ));
     });
-    ui.weak("BF10 = m(H1)/m(H0), H1: effect != 0 vs H0: effect = 0. ROPE band shaded; HDI dark.");
+    ui.weak("Multi-arm Bayesian A/B (control = A) computed by leap-stats; deterministic MC draws.");
 }
 
 fn show_conjugate_beta(ui: &mut Ui, state: &mut BayesPanel) {
@@ -774,10 +509,7 @@ fn show_conjugate_beta(ui: &mut Ui, state: &mut BayesPanel) {
     if state.k_b > state.n_b {
         state.k_b = state.n_b;
     }
-    ui.horizontal(|ui| {
-        ui.label("ROPE eta");
-        ui.add(egui::Slider::new(&mut state.rope_eta, 0.0..=0.30).step_by(0.01));
-    });
+    ui.weak("Binomial arms; prior Beta(alpha, beta).");
 }
 
 fn show_conjugate_normal(ui: &mut Ui, state: &mut BayesPanel) {
@@ -801,88 +533,66 @@ fn show_conjugate_normal(ui: &mut Ui, state: &mut BayesPanel) {
         ui.label("prior sd");
         ui.add(egui::Slider::new(&mut state.prior_sd, 0.5..=10.0).step_by(0.1));
     });
-    ui.horizontal(|ui| {
-        ui.label("ROPE eta");
-        ui.add(egui::Slider::new(&mut state.rope_eta, 0.0..=3.0).step_by(0.1));
-    });
+    ui.weak("Normal arms (known sigma); prior Normal(prior_mean, prior_sd).");
 }
 
 fn show_mcmc(ui: &mut Ui, state: &mut BayesPanel) {
     ui.horizontal(|ui| {
         ui.label("Chains");
-        ui.add(egui::Slider::new(&mut state.mcmc_chains, 1..=8).step_by(1.0));
+        ui.add(egui::Slider::new(&mut state.mcmc_chains, 2..=8).step_by(1.0));
         ui.label("Draws");
         ui.add(egui::Slider::new(&mut state.mcmc_draws, 100..=2000).step_by(50.0));
         ui.label("Seed");
         ui.add(egui::DragValue::new(&mut state.mcmc_seed));
     });
 
-    let traces = state.mcmc_traces();
     let accent = theme_accent(ui);
+    let muted = theme_muted();
 
-    Plot::new("bayes_trace_plot")
-        .height(200.0)
-        .show(ui, |p| {
-            for (i, chain) in traces.iter().enumerate() {
-                if chain.is_empty() {
-                    continue;
-                }
-                let pts: Vec<[f64; 2]> = chain
-                    .iter()
-                    .enumerate()
-                    .map(|(j, &v)| [j as f64, v])
-                    .collect();
-                let color = if i % 2 == 0 { accent } else { Color32::from_rgb(0x9c, 0x60, 0x3a) };
-                p.line(
-                    Line::new(pts)
-                        .name(format!("chain {:02}", i + 1))
-                        .stroke(Stroke::new(1.0_f32, color)),
-                );
-            }
-        });
-
-    let rhat = split_rhat(&traces);
-    let ess_val = ess_val_fn(&traces);
-    let green = Color32::from_rgb(0x2f, 0xb0, 0x4f);
-    let red = Color32::from_rgb(0xe0, 0x55, 0x33);
-    let good = rhat < 1.05;
-
-    ui.horizontal(|ui| {
-        ui.label(format!("Split-Rhat: {:.3}", rhat));
-        ui.colored_label(
-            if good { green } else { red },
-            if good { "OK < 1.05" } else { "CHECK" },
-        );
-        ui.separator();
-        ui.label(format!("ESS: {:.0}", ess_val));
-    });
+    let Some(fit) = state.mcmc_fit() else {
+        ui.weak("MCMC fit failed for these settings.");
+        return;
+    };
 
     egui::Grid::new("bayes_mcmc_table").show(ui, |ui| {
-        ui.label("Chain");
+        ui.label("Parameter");
         ui.label("Mean");
         ui.label("SD");
+        ui.label("HDI95");
+        ui.label("Split-Rhat");
         ui.label("ESS");
         ui.end_row();
-        for (i, chain) in traces.iter().enumerate() {
-            if chain.is_empty() {
-                continue;
-            }
-            let mean = chain.iter().sum::<f64>() / chain.len() as f64;
-            let var = chain.iter().map(|v| (v - mean).powi(2)).sum::<f64>()
-                / (chain.len().max(2) - 1) as f64;
-            let chain_ess = ess_val_fn(&[chain.clone()]);
-            ui.label(format!("{:02}", i + 1));
-            ui.label(format!("{:.3}", mean));
-            ui.label(format!("{:.3}", var.sqrt()));
-            ui.label(format!("{:.0}", chain_ess));
+        for (i, name) in fit.param_names.iter().enumerate() {
+            let rhat = fit.rhat.get(i).copied().unwrap_or(f64::NAN);
+            let ess = fit.ess.get(i).copied().unwrap_or(f64::NAN);
+            let (hlo, hhi) = fit.hdi95.get(i).copied().unwrap_or((f64::NAN, f64::NAN));
+            ui.label(name);
+            ui.label(format!("{:.3}", fit.mean.get(i).copied().unwrap_or(f64::NAN)));
+            ui.label(format!("{:.3}", fit.sd.get(i).copied().unwrap_or(f64::NAN)));
+            ui.label(format!("[{:.2}, {:.2}]", hlo, hhi));
+            ui.colored_label(if rhat < 1.05 && rhat >= 1.0 { Color32::from_rgb(0x2f, 0xb0, 0x4f) } else { Color32::from_rgb(0xe0, 0x55, 0x33) }, format!("{:.3}", rhat));
+            ui.label(format!("{:.0}", ess));
             ui.end_row();
         }
     });
 
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label(format!("lppd: {:.1}", fit.lppd));
+        ui.separator();
+        ui.label(format!("WAIC: {:.1}", fit.waic));
+        ui.separator();
+        ui.label(format!("draws/chain: {}", fit.draws_per_chain));
+        ui.separator();
+        let divergences: usize = fit.divergences.iter().sum();
+        ui.label(format!("divergences: {}", divergences));
+    });
+    let fallback = fit.used_fallback.iter().any(|&b| b);
     ui.weak(format!(
-        "SIMULATED PREPREVIEW (clean-room, deterministic). Chains: {} | Draws/chain: {} | Target: 9.0",
-        state.mcmc_chains, state.mcmc_draws
+        "HMC via leap-stats (deterministic demo data, seeded). {}",
+        if fallback { "Random-walk fallback used for at least one chain." } else { "HMC only." }
     ));
+    let _ = (accent, muted);
 }
 
 fn show_lmm(ui: &mut Ui, state: &mut BayesPanel) {
@@ -897,13 +607,14 @@ fn show_lmm(ui: &mut Ui, state: &mut BayesPanel) {
             state.reml = true;
         }
         ui.separator();
-        ui.label("sigma^2");
-        ui.add(egui::Slider::new(&mut state.lmm_sigma2, 0.25..=10.0).step_by(0.25));
-        ui.label("tau^2");
-        ui.add(egui::Slider::new(&mut state.lmm_tau2, 0.0..=10.0).step_by(0.25));
         ui.label("groups");
         ui.add(egui::Slider::new(&mut state.n_groups, 4..=12).step_by(1.0));
     });
+
+    let Some(summary) = summary else {
+        ui.weak("LMM fit failed for these settings.");
+        return;
+    };
 
     // Fixed-effects table.
     egui::Grid::new("bayes_lmm_fixed").show(ui, |ui| {
@@ -911,12 +622,14 @@ fn show_lmm(ui: &mut Ui, state: &mut BayesPanel) {
         ui.label("Estimate");
         ui.label("SE");
         ui.label("t");
+        ui.label("p");
         ui.end_row();
-        for (name, est, se, t) in &summary.fixed_effects {
+        for (name, est, se, t, p_val) in summary.fixed_effects.iter().map(|r| (&r.name, r.estimate, r.std_error, r.t_stat, r.p_value)) {
             ui.label(name);
             ui.label(format!("{:.3}", est));
             ui.label(format!("{:.3}", se));
             ui.label(format!("{:.2}", t));
+            ui.label(format!("{:.3}", p_val));
             ui.end_row();
         }
     });
@@ -942,27 +655,23 @@ fn show_lmm(ui: &mut Ui, state: &mut BayesPanel) {
     ui.separator();
 
     // BLUP list.
-    ui.label("BLUP random effects (95% CI):");
+    ui.label("BLUP random effects:");
     egui::ScrollArea::vertical()
         .max_height(160.0)
         .show(ui, |ui| {
             egui::Grid::new("bayes_lmm_blup").show(ui, |ui| {
-                for (name, est, lo, hi) in &summary.blup_intervals {
+                for (name, est) in &summary.blup_intervals {
                     ui.label(name);
                     ui.label(format!("{:.3}", est));
-                    ui.label(format!("[{:.3}, {:.3}]", lo, hi));
                     ui.end_row();
                 }
             });
         });
 
-    ui.weak(format!(
-        "Method: {} | demo values; clean-room, deterministic.",
-        summary.method
-    ));
+    ui.weak(format!("Method: {} | fit via leap-stats (deterministic demo data).", summary.method));
 }
 
-// -- tests ------------------------------------------------------------------
+// -- tests ------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -984,53 +693,49 @@ mod tests {
     }
 
     #[test]
-    fn beta_binomial_posterior_and_hdi_cover_95_mass() {
+    fn beta_binomial_summary_is_sane() {
         let panel = BayesPanel::new();
-        let s = panel.conjugate_summary();
+        let s = panel.conjugate_summary().expect("summary");
         assert!(s.p_b_beats_a > 0.5, "B should beat A: {}", s.p_b_beats_a);
-        assert!(s.bf10 > 0.0 && s.bf10.is_finite());
-        assert!(s.expected_loss >= 0.0);
-        let mass: f64 = s
-            .grid
-            .iter()
-            .zip(s.density.iter())
-            .filter(|&(&x, _)| x >= s.hdi.0 && x <= s.hdi.1)
-            .map(|(_, &d)| d * (s.grid[1] - s.grid[0]))
-            .sum();
-        assert!(mass > 0.90 && mass < 0.99, "HDI mass = {mass}");
+        assert!(s.expected_loss_b >= 0.0);
+        assert!(s.p_best_a + s.p_best_b > 0.0 && s.p_best_a + s.p_best_b <= 1.0 + 1e-6);
+        assert!(s.mean_b > s.mean_a);
     }
 
     #[test]
     fn normal_normal_summary_sane() {
         let mut panel = BayesPanel::new();
         panel.method = ConjugateMethod::NormalNormal;
-        let s = panel.conjugate_summary();
+        let s = panel.conjugate_summary().expect("summary");
         assert!(s.p_b_beats_a > 0.5);
-        assert!(s.hdi.0 < s.hdi.1);
-        assert!(s.expected_loss >= 0.0);
-        assert!(s.bf10 > 0.0 && s.bf10.is_finite());
+        assert!(s.p_b_beats_a.is_finite());
+        assert!(s.expected_loss_b >= 0.0);
+        assert!(s.relative_uplift_hdi95.0 <= s.relative_uplift_hdi95.1);
     }
 
     #[test]
-    fn mcmc_traces_and_diagnostics_are_finite() {
-        let panel = BayesPanel::new();
-        let traces = panel.mcmc_traces();
-        assert_eq!(traces.len(), panel.mcmc_chains);
-        let rhat = split_rhat(&traces);
-        let ess_val = ess_val_fn(&traces);
-        assert!(rhat.is_finite() && rhat >= 1.0);
-        assert!(ess_val.is_finite() && ess_val > 0.0);
-    }
-
-    #[test]
-    fn lmm_summary_is_bounded() {
-        let panel = BayesPanel::new();
-        let s = panel.lmm_summary();
-        assert!(s.icc >= 0.0 && s.icc <= 1.0);
-        assert!(s.blup_intervals.len() == panel.n_groups);
-        for (_, est, lo, hi) in &s.blup_intervals {
-            assert!(lo <= est && est <= hi);
+    fn mcmc_fit_has_finite_diagnostics() {
+        let mut panel = BayesPanel::new();
+        let fit = panel.mcmc_fit().expect("fit");
+        assert!(fit.param_names.len() >= 2);
+        for (i, _) in fit.rhat.iter().enumerate() {
+            assert!(fit.rhat[i].is_finite() && fit.rhat[i] < 1.5, "rhat {i}");
         }
+        for (i, _) in fit.ess.iter().enumerate() {
+            assert!(fit.ess[i].is_finite() && fit.ess[i] > 0.0, "ess {i}");
+        }
+        assert!(fit.lppd.is_finite());
+    }
+
+    #[test]
+    fn lmm_fit_is_bounded_and_groups_match() {
+        let mut panel = BayesPanel::new();
+        let n_groups = panel.n_groups;
+        let s = panel.lmm_summary().expect("summary");
+        assert!(s.icc >= 0.0 && s.icc <= 1.0, "icc {}", s.icc);
+        assert_eq!(s.fixed_effects.len(), 3);
+        assert_eq!(s.blup_intervals.len(), n_groups);
+        assert!(s.sigma2_hat > 0.0 && s.tau2_hat >= 0.0);
     }
 
     #[test]
@@ -1066,7 +771,7 @@ mod tests {
             .collect();
         for bad in [
             "jmp", "minitab", "statistica", "instat", "mstat", "ffmpeg", "stan",
-            "brms", "rstanarm", "jmb", "stata", "sas", "spss", "jamovi", "jamovi",
+            "brms", "rstanarm", "jmb", "stata", "sas", "spss", "jamovi",
         ] {
             let exact: Vec<&str> = words.iter().copied().filter(|w| *w == bad).collect();
             assert!(exact.is_empty(), "trademark or third-party word {bad:?} found");

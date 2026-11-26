@@ -393,7 +393,9 @@ impl HarnessApp {
             HarnessStep::OpenEngineeringTab { tab } => {
                 let known = matches!(
                     tab.to_lowercase().as_str(),
-                    "doe" | "quality" | "reliability" | "none" | "off" | "close" | "closed"
+                    "doe" | "quality" | "reliability" | "timeseries" | "bayes" | "plugins"
+                        | "time_series" | "time_series_dsp" | "bayesian" | "bayesian_inference"
+                        | "plugins_extensions" | "none" | "off" | "close" | "closed"
                 );
                 if !known {
                     self.fail(ctx, format!("unknown engineering tab {tab:?}"));

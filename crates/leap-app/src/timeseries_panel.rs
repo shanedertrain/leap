@@ -1,12 +1,9 @@
 //! Time Series & DSP panel (GPL-3.0-or-later).
 //!
-//! Clean-room implementation (ADR-0006) with no external statistics dependency:
-//! all math (Holt-Winters, ARIMA(1,1,1), Ljung-Box, ADF, ACF/PACF, Welch PSD,
-//! Butterworth lowpass) is computed locally inside this module so the panel
-//! compiles standalone in Wave 1, where `leap-stats` seasonal/ARIMA/DSP modules
-//! are still stubs. All math is structured behind the small private/pub
-//! functions in this file so Wave 2 (`g7-19`) can swap in `leap_stats` calls
-//! for exact parity.
+//! Clean-room panel (ADR-0006): every statistical computation (Holt-Winters,
+//! ARIMA(1,1,1), Ljung-Box, ADF, ACF/PACF, Welch PSD, Butterworth lowpass,
+//! THD/SNR) is delegated to the shared `leap-stats` engine for exact
+//! CLI/GUI parity.
 //!
 //! Font-safe ASCII glyphs only. Theme-aware through egui (dark_mode). Renders
 //! through `egui_plot` and is exercised headlessly via `egui::Context::run`
@@ -108,6 +105,8 @@ pub struct ForecastResult {
     pub upper: Vec<f64>,
     /// Residual standard deviation.
     pub residual_sd: f64,
+    /// Innovations (ARIMA) or in-sample residuals; empty means "derive from fitted".
+    pub residuals: Vec<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -233,82 +232,16 @@ pub fn demo_signal(period: usize, n: usize) -> Vec<f64> {
     out
 }
 
+// Computation — delegates to the shared `leap-stats` engine (exact CLI/GUI
+// parity; no divergent in-module reimplementations).
 // ---------------------------------------------------------------------------
-// Local math (Wave 2 may swap these for `leap-stats` calls)
-// ---------------------------------------------------------------------------
 
-fn next_pow2(n: usize) -> usize {
-    let mut p = 1usize;
-    while p < n {
-        p <<= 1;
-    }
-    p
-}
-
-/// Radix-2 FFT, in place. n must be a power of two.
-fn fft(re: &mut [f64], im: &mut [f64]) {
-    let n = re.len();
-    if n <= 1 {
-        return;
-    }
-    let bits = n.trailing_zeros() as usize;
-    for i in 0..n {
-        let mut j = 0usize;
-        for b in 0..bits {
-            if (i >> b) & 1 == 1 {
-                j |= 1 << (bits - 1 - b);
-            }
-        }
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let mut len = 2;
-    while len <= n {
-        let ang = -2.0 * PI / len as f64;
-        let w_re = ang.cos();
-        let w_im = ang.sin();
-        let mut i = 0;
-        while i < n {
-            let mut cur_re = 1.0;
-            let mut cur_im = 0.0;
-            let half = len / 2;
-            for k in 0..half {
-                let u_re = re[i + k];
-                let u_im = im[i + k];
-                let v_re = re[i + k + half] * cur_re - im[i + k + half] * cur_im;
-                let v_im = re[i + k + half] * cur_im + im[i + k + half] * cur_re;
-                re[i + k] = u_re + v_re;
-                im[i + k] = u_im + v_im;
-                re[i + k + half] = u_re - v_re;
-                im[i + k + half] = u_im - v_im;
-                let new_re = cur_re * w_re - cur_im * w_im;
-                let new_im = cur_re * w_im + cur_im * w_re;
-                cur_re = new_re;
-                cur_im = new_im;
-            }
-            i += len;
-        }
-        len <<= 1;
-    }
-}
-
-/// Inverse FFT = conjugate, FFT, conjugate, divide by n.
-fn ifft(re: &mut [f64], im: &mut [f64]) {
-    let n = re.len();
-    for v in im.iter_mut() {
-        *v = -*v;
-    }
-    fft(re, im);
-    for v in im.iter_mut() {
-        *v = -*v;
-    }
-    for v in re.iter_mut() {
-        *v /= n as f64;
-    }
-    for v in im.iter_mut() {
-        *v /= n as f64;
+fn ls_window(window: WindowKind) -> leap_stats::dsp_fft::Window {
+    match window {
+        WindowKind::Hann => leap_stats::dsp_fft::Window::Hann,
+        WindowKind::Hamming => leap_stats::dsp_fft::Window::Hamming,
+        WindowKind::BlackmanHarris => leap_stats::dsp_fft::Window::BlackmanHarris,
+        WindowKind::FlatTop => leap_stats::dsp_fft::Window::FlatTop,
     }
 }
 
@@ -317,28 +250,8 @@ pub fn apply_window(window: WindowKind, segment: &[f64]) -> Vec<f64> {
     if n <= 1 {
         return segment.to_vec();
     }
-    let mut out = Vec::with_capacity(n);
-    for (i, &v) in segment.iter().enumerate() {
-        let w = match window {
-            WindowKind::Hann => 0.5 * (1.0 - (2.0 * PI * i as f64 / (n - 1) as f64).cos()),
-            WindowKind::Hamming => 0.54 - 0.46 * (2.0 * PI * i as f64 / (n - 1) as f64).cos(),
-            WindowKind::BlackmanHarris => {
-                0.35875
-                    - 0.48829 * (2.0 * PI * i as f64 / (n - 1) as f64).cos()
-                    + 0.14128 * (4.0 * PI * i as f64 / (n - 1) as f64).cos()
-                    - 0.01168 * (6.0 * PI * i as f64 / (n - 1) as f64).cos()
-            }
-            WindowKind::FlatTop => {
-                0.21557895
-                    - 0.41663158 * (2.0 * PI * i as f64 / (n - 1) as f64).cos()
-                    + 0.27726323 * (4.0 * PI * i as f64 / (n - 1) as f64).cos()
-                    - 0.08357894 * (6.0 * PI * i as f64 / (n - 1) as f64).cos()
-                    + 0.00694735 * (8.0 * PI * i as f64 / (n - 1) as f64).cos()
-            }
-        };
-        out.push(v * w);
-    }
-    out
+    let coeffs = leap_stats::dsp_fft::window_coeffs(ls_window(window), n);
+    segment.iter().zip(coeffs.iter()).map(|(&v, &c)| v * c).collect()
 }
 
 /// Welch one-sided PSD, in dB, with true frequencies.
@@ -347,45 +260,18 @@ pub fn welch_psd(signal: &[f64], sample_rate: f64, window: WindowKind, segment: 
     if n < 4 || sample_rate <= 0.0 {
         return Vec::new();
     }
-    let seg = segment.max(8).min(n);
-    let step = seg / 2;
-    let total = next_pow2(seg);
-    let half = total / 2 + 1;
-    let mut psd = vec![0.0; half];
-    let mut count = 0usize;
-    let mut start = 0usize;
-    while start + seg <= n {
-        let slice = &signal[start..start + seg];
-        let win = apply_window(window, slice);
-        let mut re = vec![0.0; total];
-        let mut im = vec![0.0; total];
-        for (i, &v) in win.iter().enumerate() {
-            re[i] = v;
-        }
-        fft(&mut re, &mut im);
-        let win_power = win.iter().map(|v| v * v).sum::<f64>();
-        if win_power > 0.0 {
-            let scale = 2.0 / (sample_rate * win_power);
-            for k in 0..half {
-                let mag2 = re[k] * re[k] + im[k] * im[k];
-                psd[k] += mag2 * scale * 0.5;
-            }
-            count += 1;
-        }
-        start += step;
-    }
-    if count == 0 {
+    let seg = segment.max(4).min(n);
+    let overlap = seg / 2;
+    let psd_db = leap_stats::dsp_fft::welch_psd_db(signal, sample_rate, seg, overlap, ls_window(window));
+    if psd_db.is_empty() {
         return Vec::new();
     }
-    for v in psd.iter_mut() {
-        *v /= count as f64;
-    }
-    let mut out = Vec::with_capacity(half);
-    for (k, &v) in psd.iter().enumerate() {
-        let freq = k as f64 * (sample_rate / total as f64);
-        out.push((freq, 10.0 * v.max(1e-12).log10()));
-    }
-    out
+    let bin_hz = sample_rate / seg as f64;
+    psd_db
+        .iter()
+        .enumerate()
+        .map(|(k, &db)| (k as f64 * bin_hz, db))
+        .collect()
 }
 
 /// Welch PSD summary: dominant peak + THD/SNR (documented heuristics).
@@ -398,7 +284,7 @@ pub fn spectral_summary(
     let spec = welch_psd(signal, sample_rate, window, segment);
     let n = signal.len();
     let signal_power = if n > 0 {
-        let m = mean_of(signal);
+        let m = signal.iter().sum::<f64>() / n as f64;
         signal.iter().map(|v| (v - m) * (v - m)).sum::<f64>() / n as f64
     } else {
         0.0
@@ -414,43 +300,26 @@ pub fn spectral_summary(
             snr_db: 0.0,
         };
     }
-    let start_bin = 2.min(spec.len());
-    let mut peak_idx = start_bin;
-    for (k, &(_, db)) in spec.iter().enumerate().skip(start_bin) {
+    let mut peak_idx = 0usize;
+    for (k, &(_, db)) in spec.iter().enumerate().skip(1) {
         if db > spec[peak_idx].1 {
             peak_idx = k;
         }
     }
     let (peak_hz, peak_db) = spec[peak_idx];
-    let bin_hz = if peak_idx > 1 { spec[peak_idx].0 - spec[peak_idx - 1].0 } else { sample_rate / 2.0 };
-    let bin_hz = bin_hz.max(1e-3);
-
-    let mut fund_power = 0.0;
-    let mut harm_power = 0.0;
-    let mut total_power = 0.0;
-    for (k, &(freq, db)) in spec.iter().enumerate() {
-        let lin = 10.0f64.powf(db / 10.0);
-        total_power += lin;
-        if (k as i64 - peak_idx as i64).abs() <= 1 {
-            fund_power += lin;
-        } else if peak_hz > 0.0 && freq > peak_hz {
-            let m = (freq / peak_hz).round();
-            if m >= 2.0 && (freq - m * peak_hz).abs() < 0.6 * bin_hz {
-                harm_power += lin;
-            }
-        }
+    let thd_pct = if n >= 4 {
+        leap_stats::dsp_fft::total_harmonic_distortion(signal, sample_rate)
+    } else {
+        0.0
+    };
+    let mut snr_db = if n >= 4 {
+        leap_stats::dsp_fft::signal_to_noise_ratio(signal, sample_rate)
+    } else {
+        0.0
+    };
+    if !snr_db.is_finite() {
+        snr_db = 99.0; // report an upper bound, not infinity, in the UI
     }
-    let thd_pct = if fund_power > 0.0 {
-        (100.0 * (harm_power / fund_power).sqrt()).min(999.0)
-    } else {
-        0.0
-    };
-    let noise_power = (total_power - fund_power).max(0.0);
-    let snr_db = if noise_power > 0.0 && fund_power > 0.0 {
-        10.0 * (fund_power / noise_power).log10()
-    } else {
-        0.0
-    };
     SpectralResult {
         freqs: spec.iter().map(|&(f, _)| f).collect(),
         psd_db: spec.iter().map(|&(_, d)| d).collect(),
@@ -462,335 +331,131 @@ pub fn spectral_summary(
     }
 }
 
-fn mean_of(x: &[f64]) -> f64 {
-    if x.is_empty() {
-        return 0.0;
-    }
-    x.iter().sum::<f64>() / x.len() as f64
-}
-
 pub fn acf(signal: &[f64], max_lag: usize) -> Vec<f64> {
-    let n = signal.len();
-    if n < 2 {
-        return vec![1.0; max_lag + 1];
-    }
-    let mu = mean_of(signal);
-    let var = signal.iter().map(|v| (v - mu) * (v - mu)).sum::<f64>() / n as f64;
-    if var <= 0.0 {
-        return vec![0.0; max_lag + 1];
-    }
-    let mut vals = Vec::with_capacity(max_lag + 1);
-    for lag in 0..=max_lag {
-        if lag >= n {
-            vals.push(0.0);
-            continue;
-        }
-        let mut s = 0.0;
-        for i in 0..n - lag {
-            s += (signal[i] - mu) * (signal[i + lag] - mu);
-        }
-        vals.push(s / (var * (n - lag) as f64));
-    }
-    vals
+    leap_stats::timeseries::acf(signal, max_lag)
+        .unwrap_or_else(|_| vec![0.0; max_lag + 1])
+        .iter()
+        .map(|&v| if v.is_finite() { v } else { 0.0 })
+        .collect()
 }
 
 pub fn pacf(signal: &[f64], max_lag: usize) -> Vec<f64> {
-    let n = signal.len();
-    if n < 3 {
-        return vec![0.0; max_lag + 1];
+    leap_stats::timeseries::pacf(signal, max_lag)
+        .unwrap_or_else(|_| vec![0.0; max_lag + 1])
+        .iter()
+        .map(|&v| if v.is_finite() { v } else { 0.0 })
+        .collect()
+}
+
+fn degenerate_forecast(signal: &[f64], horizon: usize) -> ForecastResult {
+    let level = signal.last().cloned().unwrap_or(0.0);
+    ForecastResult {
+        fitted: signal.to_vec(),
+        forecast: vec![level; horizon],
+        lower: vec![level; horizon],
+        upper: vec![level; horizon],
+        residual_sd: 0.0,
+        residuals: Vec::new(),
     }
-    let ac = acf(signal, max_lag);
-    let mut result = vec![1.0];
-    let mut phi = vec![0.0; max_lag + 1];
-    phi[0] = 1.0;
-    for k in 1..=max_lag {
-        if k >= n {
-            result.push(0.0);
-            continue;
-        }
-        let mut s = ac[k];
-        for i in 1..k {
-            s -= phi[i] * ac[k - i];
-        }
-        let mut d = 1.0;
-        for i in 1..k {
-            d -= phi[i] * ac[i];
-        }
-        phi[k] = if d.abs() > 1e-12 { s / d } else { 0.0 };
-        let pk = phi[k];
-        for i in 1..k {
-            phi[i] = phi[i] - pk * phi[k - i];
-        }
-        result.push(phi[k]);
-    }
-    result
 }
 
 pub fn holt_winters_fit(signal: &[f64], period: usize, horizon: usize) -> ForecastResult {
+    let model = leap_stats::timeseries::HoltWintersModel::TripleAdditive;
+    let output = match leap_stats::timeseries::holt_winters(signal, model, None, period) {
+        Ok(o) => o,
+        Err(_) => return degenerate_forecast(signal, horizon),
+    };
+    let forecasts =
+        leap_stats::timeseries::holt_winters_forecast(&output, model, horizon, period)
+            .unwrap_or_else(|_| Vec::new());
+    let intervals =
+        leap_stats::timeseries::holt_winters_predict_interval(&output, model, horizon, period, 0.95)
+            .unwrap_or_else(|_| Vec::new());
     let n = signal.len();
-    let m = period.max(2);
-    if n < 2 {
-        let level = signal.first().cloned().unwrap_or(0.0);
-        return ForecastResult {
-            fitted: signal.to_vec(),
-            forecast: vec![level; horizon],
-            lower: vec![level; horizon],
-            upper: vec![level; horizon],
-            residual_sd: 0.0,
-        };
-    }
-    let mu = mean_of(signal);
-    let mut seasonal = vec![0.0; m];
-    if n >= m {
-        for s in 0..m {
-            let mut acc = 0.0;
-            let mut cnt = 0usize;
-            let mut i = s;
-            while i < n {
-                acc += signal[i];
-                cnt += 1;
-                i += m;
-            }
-            if cnt > 0 {
-                seasonal[s] = acc / cnt as f64 - mu;
-            }
-        }
-    }
-    let mut level = mu - seasonal.iter().sum::<f64>() / m as f64;
-    let mut trend = 0.0;
-    if n >= 2 * m {
-        let first_mean = mean_of(&signal[..m]);
-        let last_mean = mean_of(&signal[n - m..]);
-        trend = (last_mean - first_mean) / (n - m).max(1) as f64 * m as f64;
-    }
-    let alpha = 0.3;
-    let beta = 0.1;
-    let gamma = 0.25;
-    let mut fitted = Vec::with_capacity(n);
-    let mut residuals = Vec::with_capacity(n);
-    for i in 0..n {
-        let seasonal_val = seasonal[i % m];
-        let fit = level + trend * (i % m) as f64 + seasonal_val;
-        fitted.push(fit);
-        residuals.push(signal[i] - fit);
-        let prev_level = level;
-        let prev_trend = trend;
-        level = alpha * (signal[i] - seasonal_val) + (1.0 - alpha) * (prev_level + prev_trend);
-        trend = beta * (level - prev_level) + (1.0 - beta) * prev_trend;
-        seasonal[i % m] = gamma * (signal[i] - level) + (1.0 - gamma) * seasonal_val;
-    }
-    let residual_sd = stddev(&residuals);
+    let residual_sd = (output.sse / n.saturating_sub(1).max(1) as f64).sqrt();
     let mut forecast = Vec::with_capacity(horizon);
     let mut lower = Vec::with_capacity(horizon);
     let mut upper = Vec::with_capacity(horizon);
-    for h in 1..=horizon {
-        let seasonal_val = seasonal[(n + h - 1) % m];
-        let mean = level + trend * h as f64 + seasonal_val;
-        let fan = 1.96 * residual_sd * (1.0 + h as f64 / m as f64).sqrt();
-        forecast.push(mean);
-        lower.push(mean - fan);
-        upper.push(mean + fan);
+    for h in 0..horizon {
+        let f = forecasts
+            .get(h)
+            .copied()
+            .unwrap_or_else(|| signal.last().copied().unwrap_or(0.0));
+        let (lo, hi) = intervals
+            .get(h)
+            .map(|iv| (iv.lower, iv.upper))
+            .unwrap_or((f, f));
+        forecast.push(f);
+        lower.push(lo);
+        upper.push(hi);
     }
-    ForecastResult { fitted, forecast, lower, upper, residual_sd }
-}
-
-fn stddev(x: &[f64]) -> f64 {
-    if x.len() < 2 {
-        return 0.0;
+    ForecastResult {
+        fitted: output.fitted,
+        forecast,
+        lower,
+        upper,
+        residual_sd,
+        residuals: Vec::new(),
     }
-    let m = mean_of(x);
-    (x.iter().map(|v| (v - m) * (v - m)).sum::<f64>() / (x.len() - 1) as f64).sqrt()
 }
 
 pub fn arima_11_fit(signal: &[f64], horizon: usize) -> ForecastResult {
-    let n = signal.len();
-    if n < 4 {
-        let level = mean_of(signal);
-        return ForecastResult {
-            fitted: signal.to_vec(),
-            forecast: vec![level; horizon],
-            lower: vec![level; horizon],
-            upper: vec![level; horizon],
-            residual_sd: 0.0,
-        };
+    let spec = match leap_stats::arima::ArimaSpec::new(1, 1, 1) {
+        Ok(s) => s,
+        Err(_) => return degenerate_forecast(signal, horizon),
+    };
+    let token = leap_core::CancelToken::new();
+    let result = match leap_stats::arima::fit_arima(signal, &spec, &token) {
+        Ok(r) => r,
+        Err(_) => return degenerate_forecast(signal, horizon),
+    };
+    let points = match leap_stats::arima::forecast(&result, horizon, &token) {
+        Ok(p) => p,
+        Err(_) => return degenerate_forecast(signal, horizon),
+    };
+    let forecast: Vec<f64> = points.iter().map(|p| p.mean).collect();
+    let lower: Vec<f64> = points.iter().map(|p| p.lo95).collect();
+    let upper: Vec<f64> = points.iter().map(|p| p.hi95).collect();
+    ForecastResult {
+        fitted: signal.to_vec(),
+        forecast,
+        lower,
+        upper,
+        residual_sd: result.sigma2.sqrt(),
+        residuals: result.residuals.clone(),
     }
-    let mut diff: Vec<f64> = Vec::with_capacity(n - 1);
-    for i in 1..n {
-        diff.push(signal[i] - signal[i - 1]);
-    }
-    let dm = mean_of(&diff);
-    let d_var = diff.iter().map(|v| (v - dm) * (v - dm)).sum::<f64>() / diff.len() as f64;
-    if d_var <= 0.0 {
-        let level = *signal.last().unwrap_or(&0.0);
-        return ForecastResult {
-            fitted: signal.to_vec(),
-            forecast: vec![level; horizon],
-            lower: vec![level; horizon],
-            upper: vec![level; horizon],
-            residual_sd: 0.0,
-        };
-    }
-    let mut best_phi = 0.5;
-    let mut best_theta = 0.0;
-    let mut best_ll = f64::NEG_INFINITY;
-    let mut phi = -0.9;
-    while phi <= 0.95 {
-        let mut theta = -0.9;
-        while theta <= 0.95 {
-            let mut ll = 0.0;
-            let mut eps_prev = 0.0;
-            for (i, &dv) in diff.iter().enumerate() {
-                let pred = if i == 0 { 0.0 } else { phi * diff[i - 1] + theta * eps_prev };
-                let e = dv - pred;
-                let var_p = d_var * (1.0 - phi * phi).max(1e-3);
-                ll += -0.5 * (e * e / var_p + var_p.ln());
-                eps_prev = e;
-            }
-            if ll > best_ll {
-                best_ll = ll;
-                best_phi = phi;
-                best_theta = theta;
-            }
-            theta += 0.1;
-        }
-        phi += 0.1;
-    }
-    let phi = best_phi;
-    let theta = best_theta;
-    let mut residuals = Vec::with_capacity(n - 1);
-    let mut eps_prev = 0.0;
-    for (i, &dv) in diff.iter().enumerate() {
-        let pred = if i == 0 { 0.0 } else { phi * diff[i - 1] + theta * eps_prev };
-        let e = dv - pred;
-        residuals.push(e);
-        eps_prev = e;
-    }
-    let residual_sd = stddev(&residuals).max(1e-3);
-    let mut fitted = Vec::with_capacity(n);
-    fitted.push(signal[0]);
-    for i in 1..n {
-        fitted.push(fitted[i - 1] + mean_of(&residuals) + 0.0 * residuals[i - 1]);
-    }
-    // Fitted values: use actual (approx) for display
-    fitted = signal.to_vec();
-    let mut forecast = Vec::with_capacity(horizon);
-    let mut lower = Vec::with_capacity(horizon);
-    let mut upper = Vec::with_capacity(horizon);
-    let mut level = signal[n - 1];
-    let mut d_prev = diff.last().cloned().unwrap_or(0.0);
-    let mut e_prev = 0.0;
-    for h in 1..=horizon {
-        let d_pred = if h == 1 { phi * d_prev + theta * e_prev } else { phi * d_prev };
-        let _ = h;
-        level += d_pred;
-        let fan = 1.96 * residual_sd * (1.0 + h as f64 / 3.0).sqrt();
-        forecast.push(level);
-        lower.push(level - fan);
-        upper.push(level + fan);
-        d_prev = d_pred;
-        e_prev = 0.0;
-    }
-    ForecastResult { fitted, forecast, lower, upper, residual_sd }
 }
 
 pub fn ljung_box(residuals: &[f64], lags: usize) -> (f64, usize, bool) {
-    let n = residuals.len();
-    if n < 4 || lags == 0 {
-        return (0.0, lags, false);
+    match leap_stats::timeseries::ljung_box_test(residuals, lags) {
+        Ok(r) => (r.q, r.df, r.p_value < 0.05),
+        Err(_) => (0.0, lags, false),
     }
-    let mu = mean_of(residuals);
-    let var = residuals.iter().map(|v| (v - mu) * (v - mu)).sum::<f64>() / n as f64;
-    if var <= 0.0 {
-        return (0.0, lags, false);
-    }
-    let max_lag = lags.min(n - 1);
-    let mut q = 0.0;
-    for k in 1..=max_lag {
-        let mut s = 0.0;
-        for i in 0..n - k {
-            s += (residuals[i] - mu) * (residuals[i + k] - mu);
-        }
-        let rho = s / (var * (n - k) as f64);
-        q += rho * rho * (n as f64 * (n as f64 + 2.0) / (n - k) as f64);
-    }
-    let df = max_lag;
-    let df_f = df as f64;
-    let z = 1.6448536269514722;
-    let crit = df_f * (1.0 - 2.0 / (9.0 * df_f) + z * (2.0 / (9.0 * df_f)).sqrt()).max(0.1).powi(3);
-    let reject = q > crit;
-    (q, df, reject)
 }
 
 pub fn adf_test(signal: &[f64]) -> (f64, bool) {
-    let n = signal.len();
-    if n < 8 {
-        return (0.0, false);
+    match leap_stats::timeseries::adf_test(signal, leap_stats::timeseries::AdjModel::Constant) {
+        Ok(r) => (r.tau, r.reject_unit_root_5pct),
+        Err(_) => (0.0, false),
     }
-    let m = n - 1;
-    let y_lag: Vec<f64> = signal[..n - 1].to_vec();
-    let delta: Vec<f64> = (1..n).map(|i| signal[i] - signal[i - 1]).collect();
-    let mx = mean_of(&y_lag);
-    let my = mean_of(&delta);
-    let mut sxx = 0.0;
-    let mut sxy = 0.0;
-    for i in 0..m {
-        sxx += y_lag[i] * y_lag[i];
-        sxy += y_lag[i] * delta[i];
-    }
-    let d = m as f64 * sxx - mx * mx;
-    if d.abs() < 1e-12 {
-        return (0.0, false);
-    }
-    let b = (m as f64 * sxy - mx * my) / d;
-    let a = (my - b * mx) / m as f64;
-    let mut resid_sq = 0.0;
-    for i in 0..m {
-        let pred = a + b * y_lag[i];
-        resid_sq += (delta[i] - pred) * (delta[i] - pred);
-    }
-    let dof = (m - 2) as f64;
-    if dof <= 0.0 {
-        return (0.0, false);
-    }
-    let sigma2 = resid_sq / dof;
-    let se_b = (sigma2 / d.max(1e-12)).sqrt();
-    let t = if se_b > 0.0 { b / se_b } else { 0.0 };
-    let reject = t < -2.86;
-    (t, reject)
 }
 
 pub fn butterworth_lowpass(signal: &[f64], sample_rate: f64, cutoff_hz: f64, order: usize) -> Vec<f64> {
     if signal.len() < 4 || sample_rate <= 0.0 || cutoff_hz <= 0.0 {
         return signal.to_vec();
     }
-    let n = signal.len();
-    let total = next_pow2(n.max(2));
-    let mut re = vec![0.0; total];
-    let mut im = vec![0.0; total];
-    for (i, &v) in signal.iter().enumerate() {
-        re[i] = v;
-    }
-    fft(&mut re, &mut im);
-    let cutoff = cutoff_hz.min(sample_rate / 2.0 * 0.999);
-    for k in 0..total {
-        let freq = k as f64 * (sample_rate / total as f64);
-        let freq_signed = if k > total / 2 {
-            (k as f64 - total as f64) * (sample_rate / total as f64)
-        } else {
-            freq
-        };
-        let f = freq_signed.abs();
-        let h = 1.0 / (1.0 + (f / cutoff).powf(2.0 * order as f64)).sqrt();
-        re[k] *= h;
-        im[k] *= h;
-    }
-    ifft(&mut re, &mut im);
-    let bound = n.min(total);
-    let mut out = vec![0.0; n];
-    for i in 0..bound {
-        out[i] = re[i];
-    }
-    out
+    let nyquist = sample_rate / 2.0;
+    let cutoff_norm = (cutoff_hz / nyquist).clamp(1e-4, 0.999);
+    let filter = match leap_stats::dsp_filter::butterworth(
+        order.max(1),
+        &[cutoff_norm],
+        sample_rate,
+        leap_stats::dsp_filter::FilterType::Lowpass,
+    ) {
+        Ok(f) => f,
+        Err(_) => return signal.to_vec(),
+    };
+    filter.filtfilt(signal)
 }
 
 pub fn compute_forecast(
@@ -806,6 +471,9 @@ pub fn compute_forecast(
 }
 
 fn residuals_of(series: &[f64], result: &ForecastResult) -> Vec<f64> {
+    if !result.residuals.is_empty() {
+        return result.residuals.clone();
+    }
     let n = series.len().min(result.fitted.len());
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
@@ -814,6 +482,7 @@ fn residuals_of(series: &[f64], result: &ForecastResult) -> Vec<f64> {
     out
 }
 
+// ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
@@ -1234,7 +903,7 @@ mod tests {
     }
 
     #[test]
-    fn welch_psd_returns_dB_bins_with_peak() {
+    fn welch_psd_returns_db_bins_with_peak() {
         let sig = demo_signal(12, 96);
         let out = spectral_summary(&sig, 100.0, WindowKind::Hann, 32);
         assert!(!out.freqs.is_empty());

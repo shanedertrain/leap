@@ -26,6 +26,7 @@
 //! - The grid and the linked plots always render the same underlying data.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::collections::HashMap;
@@ -122,12 +123,15 @@ fn launch_report_tree(headline: String, lines: &[String]) -> Vec<report::ReportN
     vec![report::ReportNode::new("launch", headline).with_children(children)]
 }
 
-/// Which G5 engineering workbench tab is open (None = closed).
+/// Which engineering workbench tab is open (None = closed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineeringTab {
     Doe,
     Quality,
     Reliability,
+    Timeseries,
+    Bayes,
+    Plugins,
 }
 
 impl EngineeringTab {
@@ -136,6 +140,9 @@ impl EngineeringTab {
             EngineeringTab::Doe => "DOE Workbench",
             EngineeringTab::Quality => "Quality & Process",
             EngineeringTab::Reliability => "Reliability & Survival",
+            EngineeringTab::Timeseries => "Time Series & DSP",
+            EngineeringTab::Bayes => "Bayesian & Mixed Models",
+            EngineeringTab::Plugins => "Plugins & Extensions",
         }
     }
 
@@ -145,6 +152,15 @@ impl EngineeringTab {
             "quality" | "quality_process" | "quality&process" => Some(EngineeringTab::Quality),
             "reliability" | "reliability_survival" | "reliability&survival" => {
                 Some(EngineeringTab::Reliability)
+            }
+            "timeseries" | "time_series" | "time-series" | "time_series_dsp" | "timeseries&dsp" => {
+                Some(EngineeringTab::Timeseries)
+            }
+            "bayes" | "bayesian" | "bayesian_inference" | "bayes_inference" | "bayesian_mixed_models" => {
+                Some(EngineeringTab::Bayes)
+            }
+            "plugins" | "plugin" | "plugins_extensions" | "plugins&extensions" => {
+                Some(EngineeringTab::Plugins)
             }
             _ => None,
         }
@@ -181,6 +197,9 @@ pub struct FitReport {
     /// True when an explicit selection restricted the fit.
     pub selected_only: bool,
 }
+
+/// Monotonic per-process counter for unique demo-registry mount tags.
+static PLUGIN_MOUNT_SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// Leap desktop application: the G3 vertical-slice wiring.
 ///
@@ -229,6 +248,14 @@ pub struct LeapApp {
     doe_panel: doe_panel::DoePanel,
     quality_panel: quality_panel::QualityPanel,
     reliability_panel: reliability_panel::ReliabilityState,
+    // -- G7 Expansion wiring --
+    timeseries_panel: timeseries_panel::TimeSeriesPanel,
+    bayes_panel: bayes_panel::BayesPanel,
+    plugin_panel: plugin_panel::PluginPanel,
+    /// Unique per-instance tag for the demo-registry mount path.
+    plugins_mount_tag: u32,
+    /// Last demo-registry mount failure (if any), surfaced to tests/users.
+    last_engineering_mount_error: Option<String>,
 }
 
 /// Comparison operator for the view filter (numeric only).
@@ -298,6 +325,11 @@ impl LeapApp {
             doe_panel: doe_panel::DoePanel::new(),
             quality_panel: quality_panel::QualityPanel::default(),
             reliability_panel: reliability_panel::ReliabilityState::default(),
+            timeseries_panel: timeseries_panel::TimeSeriesPanel::new(),
+            bayes_panel: bayes_panel::BayesPanel::new(),
+            plugin_panel: plugin_panel::PluginPanel::new(),
+            plugins_mount_tag: PLUGIN_MOUNT_SEQ.fetch_add(1, Ordering::Relaxed),
+            last_engineering_mount_error: None,
         }
     }
 
@@ -1686,6 +1718,37 @@ impl LeapApp {
         &mut self.doe_panel
     }
 
+    pub fn timeseries_panel(&self) -> &timeseries_panel::TimeSeriesPanel {
+        &self.timeseries_panel
+    }
+
+    pub fn timeseries_panel_mut(&mut self) -> &mut timeseries_panel::TimeSeriesPanel {
+        &mut self.timeseries_panel
+    }
+
+    pub fn bayes_panel(&self) -> &bayes_panel::BayesPanel {
+        &self.bayes_panel
+    }
+
+    pub fn bayes_panel_mut(&mut self) -> &mut bayes_panel::BayesPanel {
+        &mut self.bayes_panel
+    }
+
+    pub fn plugin_panel(&self) -> &plugin_panel::PluginPanel {
+        &self.plugin_panel
+    }
+
+    pub fn plugin_panel_mut(&mut self) -> &mut plugin_panel::PluginPanel {
+        &mut self.plugin_panel
+    }
+
+    /// Err (if any) from the most recent demo-registry mount in
+    /// [`open_engineering_tab`](Self::open_engineering_tab). Surfaced so the
+    /// acceptance path cannot silently no-op.
+    pub fn last_engineering_mount_error(&self) -> Option<&str> {
+        self.last_engineering_mount_error.as_deref()
+    }
+
     /// Open (or close with "none") an engineering tab. When opening, the
     /// Quality panel is re-fed from the live dataset's first numeric column
     /// (demo presets are retained when no numeric column exists).
@@ -1700,6 +1763,20 @@ impl LeapApp {
         if tab == EngineeringTab::Quality {
             self.sync_quality_panel_from_dataset();
         }
+        if tab == EngineeringTab::Plugins && self.plugin_panel.plugins.is_empty() {
+            // Mount the deterministic demo registry (intentionally untrusted)
+            // so the panel is renderable and inspectable out of the box.
+            // Each app instance gets its own isolated registry directory so
+            // parallel tests/users never race on the same files.
+            let tag = format!("app-{}", self.plugins_mount_tag);
+            let dir = plugin_panel::demo_registry_root_with_tag(&tag);
+            if let Err(e) = self.plugin_panel.refresh_registry(&dir) {
+                self.last_engineering_mount_error = Some(e.clone());
+                self.plugin_panel.set_status_message(format!("Demo registry mount failed: {e}"));
+            } else {
+                self.last_engineering_mount_error = None;
+            }
+        }
     }
 
     /// Reset the three engineering panels to their built-in demo presets.
@@ -1707,6 +1784,9 @@ impl LeapApp {
         self.doe_panel = doe_panel::DoePanel::new();
         self.quality_panel = quality_panel::QualityPanel::default();
         self.reliability_panel = reliability_panel::ReliabilityState::default();
+        self.timeseries_panel = timeseries_panel::TimeSeriesPanel::new();
+        self.bayes_panel = bayes_panel::BayesPanel::new();
+        self.plugin_panel = plugin_panel::PluginPanel::new();
     }
 
     /// Copy the first numeric dataset column into the Quality panel's
@@ -1800,6 +1880,20 @@ impl LeapApp {
             MenuAction::ReliabilityCoxAlt => {
                 self.reliability_panel.view = reliability_panel::ReliabilityView::CoxAlt;
                 self.open_engineering_tab("reliability");
+            }
+            MenuAction::MixedModels => {
+                self.bayes_panel.tab = bayes_panel::BayesTab::Lmm;
+                self.open_engineering_tab("bayes");
+            }
+            MenuAction::TimeSeriesDsp => {
+                self.open_engineering_tab("timeseries");
+            }
+            MenuAction::BayesianInference => {
+                self.bayes_panel.tab = bayes_panel::BayesTab::Conjugate;
+                self.open_engineering_tab("bayes");
+            }
+            MenuAction::PluginsExtensions => {
+                self.open_engineering_tab("plugins");
             }
         }
     }
@@ -2215,7 +2309,7 @@ impl LeapApp {
             .default_height(620.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.weak("G5 Engineering Beta");
+                    ui.weak("G7 Expansion");
                     if ui.button("Demo preset").clicked() {
                         self.load_engineering_demo_presets();
                     }
@@ -2234,6 +2328,15 @@ impl LeapApp {
                     }
                     EngineeringTab::Reliability => {
                         reliability_panel::show(ui, &mut self.reliability_panel);
+                    }
+                    EngineeringTab::Timeseries => {
+                        timeseries_panel::show(ui, &mut self.timeseries_panel);
+                    }
+                    EngineeringTab::Bayes => {
+                        bayes_panel::show(ui, &mut self.bayes_panel);
+                    }
+                    EngineeringTab::Plugins => {
+                        plugin_panel::show(ui, &mut self.plugin_panel);
                     }
                 }
             });
