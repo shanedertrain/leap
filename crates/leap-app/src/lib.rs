@@ -1245,6 +1245,18 @@ impl LeapApp {
             AnalysisPlatform::ReliabilitySurvival => Err(LeapError::InvalidInput(
                 "Reliability / Survival is not an analysis launcher yet".to_string(),
             )),
+            AnalysisPlatform::MixedModels => Err(LeapError::InvalidInput(
+                "Mixed Models is not an analysis launcher yet".to_string(),
+            )),
+            AnalysisPlatform::TimeSeriesDsp => Err(LeapError::InvalidInput(
+                "Time Series / DSP is not an analysis launcher yet".to_string(),
+            )),
+            AnalysisPlatform::BayesianInference => Err(LeapError::InvalidInput(
+                "Bayesian Inference is not an analysis launcher yet".to_string(),
+            )),
+            AnalysisPlatform::PluginRunner => Err(LeapError::InvalidInput(
+                "Plugin Runner is not an analysis launcher yet".to_string(),
+            )),
         }
     }
 
@@ -2880,6 +2892,10 @@ mod tests {
             AnalysisPlatform::ProcessCapability,
             AnalysisPlatform::GageRr,
             AnalysisPlatform::ReliabilitySurvival,
+            AnalysisPlatform::MixedModels,
+            AnalysisPlatform::TimeSeriesDsp,
+            AnalysisPlatform::BayesianInference,
+            AnalysisPlatform::PluginRunner,
         ] {
             let request = LaunchRequest {
                 platform,
