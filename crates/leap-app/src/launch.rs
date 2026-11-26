@@ -231,12 +231,17 @@ impl RoleAssignments {
 
 /// Hashable key for the per-platform last-run assignment cache.
 ///
-/// [`AnalysisPlatform`] lives in `leap-core`, which is outside this change's
-/// scope and does not derive `Hash`/`Ord`. This newtype gives it a stable
-/// `HashMap` key so [`AnalysisLaunchDialog::last_assignments`] can use the
-/// requested map shape without modifying shared domain types. Swapping in
-/// `HashMap<AnalysisPlatform, RoleAssignments>` later only requires deriving
-/// `Hash` on the platform enum in leap-core.
+/// [`AnalysisPlatform`] is defined in `leap-core`, which is outside this
+/// change's allowed files and derives neither `Hash` nor `Ord` (only
+/// `PartialEq, Eq, Serialize, Deserialize`). The orphan rule prevents this
+/// crate from adding `impl Hash for AnalysisPlatform`, so the cache uses this
+/// transparent newtype key instead of the ideally-shaped
+/// `HashMap<AnalysisPlatform, RoleAssignments>`. It adds no state: the stable
+/// discriminant below is the only hashed data and conversion is lossless both
+/// ways. Callers that do not need the key can use
+/// [`AnalysisLaunchDialog::last_assignments_for`] and never see this type.
+/// If `leap-core` ever derives `Hash`, the field can become the requested map
+/// without changing any lookup semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlatformKey(pub AnalysisPlatform);
 
@@ -288,9 +293,9 @@ pub struct AnalysisLaunchDialog {
     pub active_role: Option<AnalysisRole>,
     /// Role → assigned columns. A column occupies at most one zone.
     pub assignments: RoleAssignments,
-    /// Last successful Run assignments per platform. Keyed by a stable
-    /// [`PlatformKey`] wrapper because the shared platform enum does not yet
-    /// implement `Hash` (see [`PlatformKey`]).
+    /// Last successful Run assignments per platform (exactly one entry per
+    /// platform). See [`PlatformKey`] for why the key is wrapped rather than
+    /// the shared [`AnalysisPlatform`] enum itself.
     pub last_assignments: HashMap<PlatformKey, RoleAssignments>,
 }
 
@@ -352,6 +357,12 @@ impl AnalysisLaunchDialog {
     pub fn record_last(&mut self) {
         self.last_assignments
             .insert(PlatformKey(self.platform), self.assignments.clone());
+    }
+
+    /// Read the last-run assignments for `platform` without constructing a
+    /// [`PlatformKey`]. Returns `None` when that platform has never run.
+    pub fn last_assignments_for(&self, platform: AnalysisPlatform) -> Option<&RoleAssignments> {
+        self.last_assignments.get(&PlatformKey(platform))
     }
 
     pub fn set_search(&mut self, search: impl Into<String>) {
@@ -1012,6 +1023,22 @@ mod tests {
         assert_eq!(d.last_assignments.len(), 1);
         assert!(d.last_assignments.contains_key(&key));
         assert_eq!(d.last_assignments[&key].x, vec!["group".to_string()]);
+    }
+
+    #[test]
+    fn last_assignments_are_readable_by_platform_without_the_key_wrapper() {
+        let mut d = AnalysisLaunchDialog::new(AnalysisPlatform::Distribution);
+        d.assign_column(AnalysisRole::YResponse, "temperature");
+        d.record_last();
+
+        let saved = d
+            .last_assignments_for(AnalysisPlatform::Distribution)
+            .expect("stored assignments for the active platform");
+        assert_eq!(saved.y, vec!["temperature".to_string()]);
+        assert!(
+            d.last_assignments_for(AnalysisPlatform::FitModel).is_none(),
+            "platforms without a run must not see another platform's entry"
+        );
     }
 
     #[test]
