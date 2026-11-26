@@ -7,6 +7,7 @@ cd "$(dirname "$0")/.."
 VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
 ARCH="$(uname -m)"
 OUT="dist/leap-${VERSION}-${ARCH}"
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 
 echo "Building LEAP ${VERSION} (${ARCH})..."
 cargo build --release --offline --locked -p leap-cli -p leap-app
@@ -14,8 +15,8 @@ cargo build --release --offline --locked -p leap-cli -p leap-app
 rm -rf "$OUT"
 mkdir -p "$OUT/docs"
 
-cp target/release/leap "$OUT/leap"
-cp target/release/leap-desktop "$OUT/leap-desktop"
+cp "$TARGET_DIR/release/leap" "$OUT/leap"
+cp "$TARGET_DIR/release/leap-desktop" "$OUT/leap-desktop"
 
 cp LICENSE "$OUT/LICENSE"
 [ -f THIRD_PARTY_NOTICES.md ] && cp THIRD_PARTY_NOTICES.md "$OUT/THIRD_PARTY_NOTICES.md" || echo "note: THIRD_PARTY_NOTICES.md not present, skipping"

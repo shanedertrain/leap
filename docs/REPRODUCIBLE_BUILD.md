@@ -89,3 +89,17 @@ All shipped functionality is 100% offline: no accounts, no cloud services, no
 telemetry, no external API calls. Builds use only pinned, locked dependencies.
 Keep `--offline --locked` on every command above so a release build can never
 silently resolve a different dependency graph.
+
+## Release signing status (owner-waiver)
+
+`scripts/build_release.sh` signs `SHA256SUMS.txt` with the maintainer's GPG key
+when the `LEAP_GPG_KEY` environment variable is set; otherwise it produces an
+unsigned bundle and the release owner must sign or explicitly waive signing.
+In the G6 release-hardening pass no owner-managed GPG key was available in the
+build environment (`$HOME/.gnupg` is read-only), so the produced `dist/`
+artifacts are **unsigned**. This is recorded as an explicit owner-waiver: the
+release owner (not this worktree) must either re-run the signed build with
+`LEAP_GPG_KEY=<key-id>` and publish `SHA256SUMS.txt.asc`, or formally accept
+unsigned checksums for the 1.0.0 release. Do not treat the unsigned
+`sha256sum -c` pass as proof of authenticity — only an owner-verified signature
+proves the artifact set came from the intended source revision.
