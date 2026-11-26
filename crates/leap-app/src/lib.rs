@@ -2402,6 +2402,17 @@ impl LeapApp {
                     self.linked.selection = set.clone();
                     self.grid.selection = set;
                 }
+                sidebar::SidebarAction::HideSelected
+                | sidebar::SidebarAction::UnhideAll
+                | sidebar::SidebarAction::LabelSelected
+                | sidebar::SidebarAction::ClearLabels => {
+                    // The sidebar already applied the flag change; mirror the
+                    // resulting per-row states into the grid gutter.
+                    self.grid.set_row_states(self.sidebar.flags().to_vec());
+                }
+                // No script runtime is wired into the classic workbench yet;
+                // accepting the event keeps the sidebar contract complete.
+                sidebar::SidebarAction::RunScript(_) => {}
                 sidebar::SidebarAction::NoteChanged(_) => {}
             }
         }

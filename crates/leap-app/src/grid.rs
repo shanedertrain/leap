@@ -391,22 +391,17 @@ impl Grid {
                 resp.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Label, true, a11y.clone())
                 });
-                resp.context_menu(|ui| {
-                    if ui.button("Sort Ascending").clicked() {
-                        pending.push(GridHeaderAction::SortAsc(col_idx));
-                    }
-                    if ui.button("Sort Descending").clicked() {
-                        pending.push(GridHeaderAction::SortDesc(col_idx));
-                    }
-                    if ui.button("Clear Sort").clicked() {
-                        pending.push(GridHeaderAction::ClearSort);
-                    }
-                    if ui.button("Cycle Modeling Type").clicked() {
-                        pending.push(GridHeaderAction::CycleModelingType(col_idx));
-                    }
-                    if ui.button("Add Formula Column...").clicked() {
-                        pending.push(GridHeaderAction::NewFormulaColumn);
-                    }
+                resp.context_menu(|ui| header_menu_items(ui, col_idx, &mut pending));
+                // Visible, clickable header menu affordance in addition to the
+                // right-click context menu above.
+                let menu_rect = egui::Rect::from_min_max(
+                    egui::pos2(rect.right() - 18.0, rect.top() + 3.0),
+                    egui::pos2(rect.right() - 2.0, rect.bottom() - 3.0),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(menu_rect), |ui| {
+                    ui.menu_button("v", |ui| {
+                        header_menu_items(ui, col_idx, &mut pending);
+                    });
                 });
             }
         });
@@ -666,6 +661,33 @@ fn gutter_header_w() -> f32 {
     78.0
 }
 
+fn header_menu_items(
+    ui: &mut egui::Ui,
+    col_idx: usize,
+    pending: &mut Vec<GridHeaderAction>,
+) {
+    if ui.button("Sort Ascending").clicked() {
+        pending.push(GridHeaderAction::SortAsc(col_idx));
+        ui.close_menu();
+    }
+    if ui.button("Sort Descending").clicked() {
+        pending.push(GridHeaderAction::SortDesc(col_idx));
+        ui.close_menu();
+    }
+    if ui.button("Clear Sort").clicked() {
+        pending.push(GridHeaderAction::ClearSort);
+        ui.close_menu();
+    }
+    if ui.button("Cycle Modeling Type").clicked() {
+        pending.push(GridHeaderAction::CycleModelingType(col_idx));
+        ui.close_menu();
+    }
+    if ui.button("Add Formula Column...").clicked() {
+        pending.push(GridHeaderAction::NewFormulaColumn);
+        ui.close_menu();
+    }
+}
+
 fn modeling_type_label(ty: ModelingType) -> &'static str {
     match ty {
         ModelingType::Continuous => "continuous",
@@ -701,13 +723,13 @@ pub fn synthetic_grid(rows: usize) -> GridData {
 }
 
 /// One headless frame on a fresh context (tests reuse the context across frames).
-pub fn headless_frame(ctx: &egui::Context, grid: &mut Grid, screen: egui::Vec2, tick: f64) {
-    let raw = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), screen)),
-        time: Some(tick),
-        ..Default::default()
-    };
-    let _ = ctx.run(raw, |ctx| grid.ui(ctx));
+pub fn headless_frame(
+    ctx: &egui::Context,
+    grid: &mut Grid,
+    screen: egui::Vec2,
+    tick: f64,
+) -> egui::FullOutput {
+    headless_frame_with_events(ctx, grid, screen, tick, Vec::new())
 }
 
 /// One headless frame with injected input events.
@@ -717,14 +739,14 @@ pub fn headless_frame_with_events(
     screen: egui::Vec2,
     tick: f64,
     events: Vec<egui::Event>,
-) {
+) -> egui::FullOutput {
     let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), screen)),
         time: Some(tick),
         events,
         ..Default::default()
     };
-    let _ = ctx.run(raw, |ctx| grid.ui(ctx));
+    ctx.run(raw, |ctx| grid.ui(ctx))
 }
 
 /// Build a synthetic key-press event.
@@ -892,8 +914,83 @@ mod tests {
         assert!(grid.row_states[0].is_labeled());
     }
 
+    fn frame_with_visuals(
+        ctx: &egui::Context,
+        grid: &mut Grid,
+        dark: bool,
+    ) -> egui::FullOutput {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), screen())),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let visuals = if dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
+        ctx.run(raw, |ctx| {
+            ctx.set_visuals(visuals.clone());
+            grid.ui(ctx);
+        })
+    }
+
+    fn collect_text(
+        shape: &egui::Shape,
+        out: &mut Vec<(String, egui::Pos2, egui::Color32)>,
+    ) {
+        match shape {
+            egui::Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect_text(s, out);
+                }
+            }
+            egui::Shape::Text(text) => {
+                out.push((
+                    text.galley.text().to_string(),
+                    text.pos,
+                    text.fallback_color,
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_lines(
+        shape: &egui::Shape,
+        out: &mut Vec<([egui::Pos2; 2], egui::Stroke)>,
+    ) {
+        match shape {
+            egui::Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect_lines(s, out);
+                }
+            }
+            egui::Shape::LineSegment { points, stroke } => out.push((*points, *stroke)),
+            _ => {}
+        }
+    }
+
+    fn painted_text(output: &egui::FullOutput) -> Vec<(String, egui::Pos2, egui::Color32)> {
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn find_text<'a>(
+        texts: &'a [(String, egui::Pos2, egui::Color32)],
+        needle: &str,
+    ) -> &'a (String, egui::Pos2, egui::Color32) {
+        texts
+            .iter()
+            .find(|(text, _, _)| text == needle)
+            .unwrap_or_else(|| panic!("text {needle:?} was not painted"))
+    }
+
     #[test]
-    fn row_states_gutter_renders_in_light_and_dark() {
+    fn row_states_gutter_draws_badges_and_strikethrough_in_light_and_dark() {
         for dark in [false, true] {
             let ctx = egui::Context::default();
             let mut grid = Grid::new(synthetic_grid(8));
@@ -902,17 +999,61 @@ mod tests {
                 RowStateFlags::new(false, false, true, false, None, None).unwrap(),
                 RowStateFlags::new(false, false, false, true, None, None).unwrap(),
             ]);
-            let raw = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), screen())),
-                time: Some(0.0),
-                ..Default::default()
+            let output = frame_with_visuals(&ctx, &mut grid, dark);
+            assert_eq!(grid.frame_stats.rows_rendered, 8);
+
+            let muted_red = if dark {
+                egui::Color32::from_rgb(230, 110, 100)
+            } else {
+                egui::Color32::from_rgb(170, 50, 45)
             };
-            let visuals = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
-            let _ = ctx.run(raw, |ctx| {
-                ctx.set_visuals(visuals.clone());
-                grid.ui(ctx);
-            });
-            assert!(grid.frame_stats.rows_rendered >= 1);
+            let muted_slate = if dark {
+                egui::Color32::from_rgb(150, 165, 185)
+            } else {
+                egui::Color32::from_rgb(90, 105, 125)
+            };
+            let teal = if dark {
+                egui::Color32::from_rgb(90, 210, 200)
+            } else {
+                egui::Color32::from_rgb(0, 110, 110)
+            };
+
+            let texts = painted_text(&output);
+            assert_eq!(find_text(&texts, "X").2, muted_red);
+            assert_eq!(find_text(&texts, "H").2, muted_slate);
+            assert_eq!(find_text(&texts, "L").2, teal);
+
+            // Excluded rows dim their row-number/index text relative to a normal row.
+            let excluded_index = find_text(&texts, "0").2;
+            let normal_index = find_text(&texts, "3").2;
+            assert!(
+                excluded_index.r() < normal_index.r(),
+                "excluded index should be dimmed (dark={dark})"
+            );
+
+            // A horizontal strikethrough in the muted excluded color is painted.
+            let strike_color = muted_red.linear_multiply(0.5);
+            let mut lines = Vec::new();
+            for clipped in &output.shapes {
+                collect_lines(&clipped.shape, &mut lines);
+            }
+            assert!(
+                lines.iter().any(|(points, stroke)| {
+                    (points[0].y - points[1].y).abs() < 0.01
+                        && (points[1].x - points[0].x).abs() > 100.0
+                        && stroke.color == strike_color
+                }),
+                "excluded row must draw a horizontal muted strikethrough (dark={dark})"
+            );
+
+            // Numeric cells are right-aligned inside their column rect; a
+            // left-aligned value would start just after the 78px gutter.
+            let numeric = find_text(&texts, "0.0000").1;
+            assert!(
+                numeric.x > 300.0,
+                "numeric cell must be right-aligned (dark={dark}), got x={}",
+                numeric.x
+            );
         }
     }
 
@@ -923,8 +1064,23 @@ mod tests {
         grid.set_row_states(vec![
             RowStateFlags::new(false, true, false, false, None, None).unwrap(),
         ]);
-        // Should render without panic; excluded row remains legible.
-        headless_frame(&ctx, &mut grid, screen(), 0.0);
+        let output = headless_frame(&ctx, &mut grid, screen(), 0.0);
         assert!(grid.frame_stats.rows_rendered >= 1);
+        let texts = painted_text(&output);
+        assert_eq!(texts.iter().filter(|(t, _, _)| t == "X").count(), 1);
+    }
+
+    #[test]
+    fn text_cells_are_left_aligned_while_numeric_cells_are_right_aligned() {
+        let ctx = egui::Context::default();
+        let mut grid = Grid::new(synthetic_grid(2));
+        let output = headless_frame(&ctx, &mut grid, screen(), 0.0);
+        let texts = painted_text(&output);
+        let numeric = find_text(&texts, "0.0000").1;
+        let text = find_text(&texts, "g0").1;
+        // The text cell lives in the second column, but numeric right
+        // alignment still places the value far from the gutter/left edge.
+        assert!(numeric.x > 300.0, "numeric value should hug the column right edge");
+        assert!(text.x > numeric.x, "text value should start at its column left edge");
     }
 }

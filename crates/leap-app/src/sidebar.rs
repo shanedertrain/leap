@@ -162,6 +162,9 @@ pub struct Sidebar {
     flags: Vec<RowStateFlags>,
     pending_actions: Vec<SidebarAction>,
     pub scripts: Vec<TableScript>,
+    /// Screen rects of the script `Run` buttons from the most recent frame.
+    /// Exposed so headless interaction tests can drive the real widget path.
+    pub last_script_run_rects: Vec<egui::Rect>,
 }
 
 impl Sidebar {
@@ -174,6 +177,7 @@ impl Sidebar {
             flags: vec![RowStateFlags::default(); row_count],
             pending_actions: Vec::new(),
             scripts: Vec::new(),
+            last_script_run_rects: Vec::new(),
         }
     }
 
@@ -373,6 +377,7 @@ impl Sidebar {
         let screen_w = ctx.screen_rect().width().max(640.0);
         let default_w = (screen_w * 0.22).clamp(170.0, 250.0);
         let max_w = (screen_w * 0.30).max(190.0);
+        let mut script_run_rects: Vec<egui::Rect> = Vec::new();
         egui::SidePanel::left("sidebar_3_pane")
             .resizable(true)
             .default_width(default_w)
@@ -415,7 +420,9 @@ impl Sidebar {
                             ui.horizontal(|ui| {
                                 ui.weak(format!("[{}]", script.kind));
                                 ui.label(&script.label);
-                                if ui.small_button("Run").clicked() {
+                                let run_resp = ui.small_button("Run");
+                                script_run_rects.push(run_resp.rect);
+                                if run_resp.clicked() {
                                     ran = true;
                                 }
                             });
@@ -495,6 +502,7 @@ impl Sidebar {
                 });
                 });
             });
+        self.last_script_run_rects = script_run_rects;
     }
 }
 
@@ -515,12 +523,39 @@ mod tests {
     }
 
     fn headless_frame(ctx: &egui::Context, sidebar: &mut Sidebar) {
+        let _ = headless_frame_with_events(ctx, sidebar, 0.0, Vec::new());
+    }
+
+    fn headless_frame_with_events(
+        ctx: &egui::Context,
+        sidebar: &mut Sidebar,
+        tick: f64,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
         let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0))),
-            time: Some(0.0),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 800.0),
+            )),
+            time: Some(tick),
+            events,
             ..Default::default()
         };
-        let _ = ctx.run(raw, |ctx| sidebar.render_panes(ctx));
+        ctx.run(raw, |ctx| sidebar.render_panes(ctx))
+    }
+
+    fn pointer_click_events(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+        let mut events = Vec::new();
+        if pressed {
+            events.push(egui::Event::PointerMoved(pos));
+        }
+        events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        });
+        events
     }
 
     #[test]
@@ -642,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn set_and_add_scripts_and_run_emits_run_script() {
+    fn set_and_add_scripts_exposes_script_metadata() {
         let mut sidebar = sample_sidebar(1);
         assert!(sidebar.scripts.is_empty());
         sidebar.set_scripts(vec![sample_script("a"), sample_script("b")]);
@@ -650,10 +685,33 @@ mod tests {
         sidebar.add_script(sample_script("c"));
         assert_eq!(sidebar.scripts.len(), 3);
         assert_eq!(sidebar.scripts[0].kind, "transform");
-        // Simulate the Run button handler path.
-        let id = sidebar.scripts[1].id.clone();
-        sidebar.emit(SidebarAction::RunScript(id));
-        assert_eq!(sidebar.take_actions(), vec![SidebarAction::RunScript("b".into())]);
+        assert_eq!(sidebar.scripts[2].id, "c");
+    }
+
+    #[test]
+    fn run_script_button_click_emits_run_script_via_widget_path() {
+        let ctx = egui::Context::default();
+        let mut sidebar = sample_sidebar(2);
+        sidebar.set_scripts(vec![sample_script("a"), sample_script("b")]);
+
+        // First frame lays out the panes and records the real Run button rects.
+        headless_frame_with_events(&ctx, &mut sidebar, 0.0, Vec::new());
+        assert_eq!(sidebar.last_script_run_rects.len(), 2);
+        let center = sidebar.last_script_run_rects[1].center();
+
+        // Press on the second script's Run button, then release on it.
+        headless_frame_with_events(&ctx, &mut sidebar, 0.1, pointer_click_events(center, true));
+        assert!(
+            sidebar.actions().is_empty(),
+            "click must be emitted on release, not press"
+        );
+        headless_frame_with_events(&ctx, &mut sidebar, 0.2, pointer_click_events(center, false));
+
+        assert_eq!(
+            sidebar.take_actions(),
+            vec![SidebarAction::RunScript("b".into())],
+            "the clicked Run button must emit the script id"
+        );
     }
 
     #[test]
@@ -663,6 +721,51 @@ mod tests {
         sidebar.add_script(sample_script("g"));
         headless_frame(&ctx, &mut sidebar);
         assert!(!sidebar.scripts.is_empty());
+        assert_eq!(sidebar.last_script_run_rects.len(), 1);
+        assert!(sidebar.last_script_run_rects[0].width() > 0.0);
+    }
+
+    fn collect_painted_shapes(shape: &egui::Shape, circles: &mut usize, rects: &mut usize, paths: &mut usize) {
+        match shape {
+            egui::Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect_painted_shapes(s, circles, rects, paths);
+                }
+            }
+            egui::Shape::Circle(_) => *circles += 1,
+            egui::Shape::Rect(_) => *rects += 1,
+            egui::Shape::Path(_) => *paths += 1,
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn modeling_badge_paints_vector_shapes_for_each_type() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(320.0, 200.0),
+            )),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let output = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for ty in [MT::Continuous, MT::Ordinal, MT::Nominal] {
+                    paint_modeling_badge(ui, ty);
+                }
+            });
+        });
+        let mut circles = 0usize;
+        let mut rects = 0usize;
+        let mut paths = 0usize;
+        for clipped in &output.shapes {
+            collect_painted_shapes(&clipped.shape, &mut circles, &mut rects, &mut paths);
+        }
+        assert!(rects >= 7, "expected bar/step rectangles for all badges, got {rects}");
+        assert!(circles >= 2, "expected nominal dot/ring circles, got {circles}");
+        assert!(paths >= 1, "expected the continuous ramp path, got {paths}");
     }
 
     #[test]
