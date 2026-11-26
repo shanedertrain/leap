@@ -488,6 +488,11 @@ impl NormalInverseGamma {
 
 #[cfg(test)]
 mod tests {
+    // Closed-form reference values were computed independently of the
+    // implementation (plain `math.lgamma` / `math.erf` / continued-fraction
+    // regularized incomplete beta, plus elementary Gamma/Normal/t formulas)
+    // and hardcoded here. The tests therefore do not re-derive expectations
+    // from the same code paths the implementation uses.
     use super::*;
 
     fn close(a: f64, b: f64, tol: f64) {
@@ -503,28 +508,26 @@ mod tests {
         close(bb.posterior_alpha(), 9.0, 1e-12);
         close(bb.posterior_beta(), 6.0, 1e-12);
         let s = bb.summary(0.05).unwrap();
-        close(s.mean.unwrap(), 9.0 / 15.0, 1e-12); // 0.6
-        close(s.mode.unwrap(), 8.0 / 13.0, 1e-12); // (a-1)/(a+b-2)
-        // Equal-tailed CI covers 95% at the endpoints.
-        let post = bb.posterior();
-        let mass = post.cdf(s.equal_tailed.1) - post.cdf(s.equal_tailed.0);
-        close(mass, 0.95, 1e-6);
-        // HDI has the same mass and is no wider than the equal-tailed interval.
-        let hdi_mass = post.cdf(s.hdi.1) - post.cdf(s.hdi.0);
-        close(hdi_mass, 0.95, 1e-6);
+        // Reference: mean a/(a+b) = 0.6, mode (a-1)/(a+b-2) = 8/13.
+        close(s.mean.unwrap(), 0.6, 1e-12);
+        close(s.mode.unwrap(), 8.0 / 13.0, 1e-12);
+        // Reference quantile/HDI endpoints (independent incomplete-beta computation).
+        close(s.median, 0.6045567443921196, 1e-8);
+        close(s.equal_tailed.0, 0.3513801106159914, 1e-8);
+        close(s.equal_tailed.1, 0.8233889100178822, 1e-8);
+        close(s.hdi.0, 0.36123378688922414, 1e-7);
+        close(s.hdi.1, 0.8318303018027334, 1e-7);
         assert!(s.hdi.1 - s.hdi.0 <= s.equal_tailed.1 - s.equal_tailed.0 + 1e-8);
-        // Savage-Dickey BF10 at theta0 = 0.5 against prior Beta(2,3).
+        // Savage-Dickey BF10 at theta0 = 0.5 against prior Beta(2,3):
+        // independent pdf ratio f_post(0.5)/f_prior(0.5).
         let bf = bb.bayes_factor(0.5).unwrap();
-        let prior = Beta::new(2.0, 3.0).unwrap();
-        let expected = post.pdf(0.5) / prior.pdf(0.5);
-        close(bf, expected, 1e-12);
-        assert!(bf > 0.0);
-        // ROPE: P(0.2 <= theta <= 0.8).
+        close(bf, 1.466308593750004, 1e-8);
+        // ROPE: P(0.2 <= theta <= 0.8) (independent incomplete-beta CDF).
         let rope = bb.rope_probability(0.2, 0.8).unwrap();
-        close(rope, post.cdf(0.8) - post.cdf(0.2), 1e-12);
-        // Predictive mean: m * E[theta].
+        close(rope, 0.9557636898816, 1e-8);
+        // Predictive mean: m * E[theta] = 10 * 0.6.
         let pred = bb.predictive(10).unwrap();
-        close(pred.mean.unwrap(), 10.0 * 0.6, 1e-12);
+        close(pred.mean.unwrap(), 6.0, 1e-12);
     }
 
     #[test]
@@ -543,16 +546,22 @@ mod tests {
         close(gp.posterior_shape(), 7.0, 1e-12);
         close(gp.posterior_rate(), 4.0, 1e-12);
         let s = gp.summary(0.05).unwrap();
+        // Reference: mean k/r = 1.75, mode (k-1)/r = 1.5.
         close(s.mean.unwrap(), 7.0 / 4.0, 1e-12);
         close(s.mode.unwrap(), 6.0 / 4.0, 1e-12);
-        let post = gp.posterior();
-        let mass = post.cdf(s.hdi.1) - post.cdf(s.hdi.0);
-        close(mass, 0.95, 1e-6);
+        // Reference quantile/HDI endpoints (independent Poisson-sum CDF).
+        close(s.median, 1.6674092686374427, 1e-8);
+        close(s.equal_tailed.0, 0.7035907628799658, 1e-8);
+        close(s.equal_tailed.1, 3.2648685056296705, 1e-8);
+        close(s.hdi.0, 0.5875581136854326, 1e-7);
+        close(s.hdi.1, 3.0655867771637233, 1e-7);
+        assert!(s.hdi.1 - s.hdi.0 <= s.equal_tailed.1 - s.equal_tailed.0 + 1e-8);
+        // Savage-Dickey BF10 at lambda0 = 1.0: independent pdf ratio.
         let bf = gp.bayes_factor(1.0).unwrap();
-        let prior = Gamma::new(2.0, 1.0).unwrap();
-        close(bf, post.pdf(1.0) / prior.pdf(1.0), 1e-12);
+        close(bf, 1.1329324001931693, 1e-8);
+        // ROPE: P(1.0 <= lambda <= 3.0) (independent Poisson-sum CDF).
         let rope = gp.rope_probability(1.0, 3.0).unwrap();
-        close(rope, post.cdf(3.0) - post.cdf(1.0), 1e-12);
+        close(rope, 0.843503714708775, 1e-8);
         let pred = gp.predictive(2.0).unwrap();
         close(pred.mean.unwrap(), 2.0 * 7.0 / 4.0, 1e-12);
     }
@@ -571,21 +580,30 @@ mod tests {
         // mu ~ N(0, 2^2), sigma = 1, n = 4, x_bar = 1.0.
         let nn = NormalNormal::new(0.0, 2.0, 1.0, 4, 1.0).unwrap();
         let tau0_sq = 4.0;
-        let v_n = 1.0 / (1.0 / tau0_sq + 4.0 / 1.0); // 1/(0.25+4)
+        let v_n = 1.0 / (1.0 / tau0_sq + 4.0 / 1.0); // 1/(0.25+4) = 4/17
         let mu_n = v_n * (0.0 / tau0_sq + 4.0 * 1.0 / 1.0);
         close(nn.posterior_variance(), v_n, 1e-12);
         close(nn.posterior_mean(), mu_n, 1e-12);
+        close(v_n, 0.23529411764705882, 1e-12);
+        close(mu_n, 0.9411764705882353, 1e-12);
         let s = nn.summary(0.05).unwrap();
         close(s.mean.unwrap(), mu_n, 1e-12);
         close(s.mode.unwrap(), mu_n, 1e-12);
         close(s.median, mu_n, 1e-9);
-        let post = nn.posterior();
-        let mass = post.cdf(s.hdi.1) - post.cdf(s.hdi.0);
-        close(mass, 0.95, 1e-6);
-        // Savage-Dickey BF10 at mu = 0: prior N(0,4), posterior as above.
+        // Analytic references: z_{0.975} = 1.959963984540054; the symmetric
+        // normal HDI equals the equal-tailed interval.
+        let sd_n = v_n.sqrt();
+        let z = 1.959963984540054;
+        close(s.equal_tailed.0, mu_n - z * sd_n, 1e-10);
+        close(s.equal_tailed.1, mu_n + z * sd_n, 1e-10);
+        close(s.hdi.0, mu_n - z * sd_n, 1e-8);
+        close(s.hdi.1, mu_n + z * sd_n, 1e-8);
+        // Savage-Dickey BF10 at mu = 0: independent normal pdf ratio.
         let bf = nn.bayes_factor(0.0).unwrap();
-        let prior = Normal::new(0.0, 2.0).unwrap();
-        close(bf, post.pdf(0.0) / prior.pdf(0.0), 1e-12);
+        close(bf, 0.6276665222058934, 1e-8);
+        // ROPE: P(-1 <= mu <= 3) (independent normal CDF).
+        let rope = nn.rope_probability(-1.0, 3.0).unwrap();
+        close(rope, 0.9999576135590007, 1e-8);
         let pred = nn.predictive();
         close(pred.mean.unwrap(), mu_n, 1e-12);
         close(pred.variance.unwrap(), 1.0 + v_n, 1e-12);
@@ -616,24 +634,29 @@ mod tests {
         let post = nig.posterior();
         close(post.location(), mu_n, 1e-12);
         close(post.freedom(), 2.0 * alpha_n, 1e-12);
-        // Savage-Dickey BF10: t posterior / t prior density ratio at mu = 0.
+        // Marginal posterior is symmetric t centered at mu_n: median = mode = mu_n.
+        let s = nig.summary(0.05).unwrap();
+        close(s.median, mu_n, 1e-9);
+        close(s.mode.unwrap(), mu_n, 1e-12);
+        // Reference ET/HDI endpoints (independent t-CDF computation). Symmetric
+        // unimodal t => HDI equals the equal-tailed interval.
+        close(s.equal_tailed.0, -1.3673457648012373, 1e-6);
+        close(s.equal_tailed.1, 2.738774336229808, 1e-6);
+        close(s.hdi.0, -1.3673457648012373, 1e-6);
+        close(s.hdi.1, 2.738774336229808, 1e-6);
+        // Savage-Dickey BF10 at mu = 0: independent t pdf ratio.
         let bf = nig.bayes_factor(0.0).unwrap();
-        let prior = nig.prior_mu();
-        close(bf, post.pdf(0.0) / prior.pdf(0.0), 1e-12);
-        // ROPE: P(-0.5 <= mu <= 1.5).
+        close(bf, 1.2592113799957398, 1e-8);
+        // ROPE: P(-0.5 <= mu <= 1.5) (independent t CDF).
         let rope = nig.rope_probability(-0.5, 1.5).unwrap();
-        close(rope, post.cdf(1.5) - post.cdf(-0.5), 1e-12);
-        // Predictive: t with mean mu_n and scale^2 = beta_n (kappa_n+1)/(alpha_n kappa_n).
+        close(rope, 0.6966234141523656, 1e-8);
+        // Predictive: t-scale^2 = beta_n (kappa_n+1)/(alpha_n kappa_n).
         let pred = nig.predictive();
         close(pred.mean.unwrap(), mu_n, 1e-12);
         let nu = 2.0 * alpha_n;
         let scale_sq = beta_n * (kappa_n + 1.0) / (alpha_n * kappa_n);
         close(pred.variance.unwrap(), scale_sq * nu / (nu - 2.0), 1e-12);
-        // Marginal posterior median is mu_n (symmetric t).
-        let s = nig.summary(0.05).unwrap();
-        close(s.median, mu_n, 1e-9);
-        close(s.mode.unwrap(), mu_n, 1e-12);
-        assert!(s.hdi.1 - s.hdi.0 <= s.equal_tailed.1 - s.equal_tailed.0 + 1e-8);
+        close(pred.variance.unwrap(), 1.0568707482993198, 1e-8);
     }
 
     #[test]
@@ -645,4 +668,3 @@ mod tests {
         assert!(NormalInverseGamma::new(0.0, 1.0, 1.0, 1.0, 6, 0.8, -1.0).is_err());
     }
 }
-
