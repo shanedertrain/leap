@@ -797,7 +797,9 @@ pub fn render_quick_toolbar(
             events.push(MenuAction::Redo);
         }
 
-        // Right side: compact open-report pills + Graph Builder indicator.
+        // Right side (after a separator): compact open-report pills + Graph
+        // Builder active indicator.
+        ui.separator();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if graph_builder_open {
                 let (rect, _) = ui.allocate_at_least(egui::vec2(14.0, 14.0), egui::Sense::hover());

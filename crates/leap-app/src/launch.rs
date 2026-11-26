@@ -1030,6 +1030,69 @@ mod tests {
     }
 
     #[test]
+    fn modal_recall_click_restores_last_assignments() {
+        let cols = sample_columns();
+        let mut d = AnalysisLaunchDialog::new(AnalysisPlatform::FitYByX);
+        d.assign_column(AnalysisRole::YResponse, "temperature");
+        d.assign_column(AnalysisRole::XFactor, "group");
+        d.record_last();
+        d.assignments = RoleAssignments::default();
+        assert!(!d.is_valid());
+
+        let event = two_frame_click(&mut d, &cols, "Recall");
+        assert_eq!(event, LaunchDialogEvent::None);
+        assert_eq!(d.assignments_for(AnalysisRole::YResponse), vec!["temperature".to_string()]);
+        assert_eq!(d.assignments_for(AnalysisRole::XFactor), vec!["group".to_string()]);
+        assert!(d.is_valid());
+    }
+
+    #[test]
+    fn modal_clear_click_clears_assignments() {
+        let cols = sample_columns();
+        let mut d = AnalysisLaunchDialog::new(AnalysisPlatform::Distribution);
+        d.assign_column(AnalysisRole::YResponse, "temperature");
+        assert!(d.is_valid());
+
+        let event = two_frame_click(&mut d, &cols, "Clear");
+        assert_eq!(event, LaunchDialogEvent::None);
+        assert!(d.assignments.all_columns().is_empty());
+        assert!(!d.is_valid());
+    }
+
+    #[test]
+    fn picker_badges_are_vector_painted_in_clean_palette() {
+        let cols = sample_columns();
+        let mut d = AnalysisLaunchDialog::new(AnalysisPlatform::FitYByX);
+        let ctx = Context::default();
+        let mut raw = RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 800.0)));
+        let output = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = d.render_modal(ui, &cols);
+            });
+        });
+        let fills: Vec<Color32> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Rect(r) => Some(r.fill),
+                _ => None,
+            })
+            .collect();
+        for ty in [ModelingType::Continuous, ModelingType::Ordinal, ModelingType::Nominal] {
+            assert!(
+                fills.contains(&badge_color(ty)),
+                "missing vector badge fill for {ty:?}: {fills:?}"
+            );
+        }
+        // Badges are painted shapes, not text-only decorations.
+        assert!(
+            output.shapes.iter().filter(|s| matches!(&s.shape, Shape::Rect(_))).count() >= 3,
+            "expected painted badge rects"
+        );
+    }
+
+    #[test]
     fn g5_stub_platforms_have_labels_and_no_role_zones() {
         for (platform, label) in [
             (AnalysisPlatform::DoeDesigner, "DOE Designer"),
