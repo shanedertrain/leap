@@ -230,13 +230,12 @@ impl Sidebar {
         self.emit(SidebarAction::HideSelected);
     }
 
-    /// Clear the hidden flag on every row.
+    /// Clear the hidden flag on every row, normalizing the selection flag so
+    /// an excluded row never remains selected.
     pub fn unhide_all(&mut self) {
         for i in 0..self.flags.len() {
             let f = self.flags[i].clone();
-            if f.is_hidden() {
-                self.flags[i] = self.make_flags(&f, f.is_selected(), f.is_excluded(), false, f.is_labeled());
-            }
+            self.flags[i] = self.make_flags(&f, selectable(&f), f.is_excluded(), false, f.is_labeled());
         }
         self.emit(SidebarAction::UnhideAll);
     }
@@ -253,13 +252,12 @@ impl Sidebar {
         self.emit(SidebarAction::LabelSelected);
     }
 
-    /// Clear the labeled flag on every row.
+    /// Clear the labeled flag on every row, normalizing the selection flag so
+    /// an excluded row never remains selected.
     pub fn clear_labels(&mut self) {
         for i in 0..self.flags.len() {
             let f = self.flags[i].clone();
-            if f.is_labeled() {
-                self.flags[i] = self.make_flags(&f, f.is_selected(), f.is_excluded(), f.is_hidden(), false);
-            }
+            self.flags[i] = self.make_flags(&f, selectable(&f), f.is_excluded(), f.is_hidden(), false);
         }
         self.emit(SidebarAction::ClearLabels);
     }
@@ -867,6 +865,53 @@ mod tests {
                 sidebar.render_panes(ctx);
             });
         }
+    }
+
+    #[test]
+    fn row_state_actions_preserve_selected_excluded_invariant() {
+        // All four row-state actions must normalize flags that enter through
+        // set_flags, leaving no row both selected and excluded.
+        let flags = || {
+            vec![
+                RowStateFlags::new(true, false, false, false, None, None).unwrap(),
+                RowStateFlags::new(false, true, false, false, None, None).unwrap(),
+                RowStateFlags::new(false, false, true, true, None, None).unwrap(),
+            ]
+        };
+        for action in 0..4 {
+            let mut sidebar = sample_sidebar(3);
+            sidebar.set_flags(flags());
+            match action {
+                0 => sidebar.hide_selected(),
+                1 => sidebar.unhide_all(),
+                2 => sidebar.label_selected(),
+                _ => sidebar.clear_labels(),
+            }
+            for f in sidebar.flags() {
+                assert!(
+                    !(f.is_selected() && f.is_excluded()),
+                    "action {action} left a row selected and excluded"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unhide_all_and_clear_labels_keep_selection_without_hidden_or_labeled() {
+        let mut sidebar = sample_sidebar(2);
+        sidebar.set_flags(vec![
+            RowStateFlags::new(true, false, false, false, None, None).unwrap(),
+            RowStateFlags::new(false, false, true, true, None, None).unwrap(),
+        ]);
+        sidebar.unhide_all();
+        assert!(!sidebar.flags[1].is_hidden());
+        assert!(sidebar.flags[0].is_selected());
+        sidebar.clear_labels();
+        for f in sidebar.flags() {
+            assert!(!f.is_labeled());
+            assert!(!(f.is_selected() && f.is_excluded()));
+        }
+        assert!(sidebar.flags[0].is_selected());
     }
 
     #[test]
