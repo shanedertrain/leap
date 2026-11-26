@@ -1,0 +1,22 @@
+{
+  "name": "verify_g7_expansion_panels",
+  "steps": [
+    { "action": "load_demo" },
+    { "action": "set_theme", "theme": "dark" },
+    { "action": "open_engineering_tab", "tab": "timeseries" },
+    { "action": "wait_frames", "count": 4 },
+    { "action": "assert_stable", "frames": 10 },
+    { "action": "screenshot", "path": "target/ui-verify/g7_01_timeseries_dsp.png" },
+    { "action": "open_engineering_tab", "tab": "bayes" },
+    { "action": "wait_frames", "count": 4 },
+    { "action": "assert_stable", "frames": 10 },
+    { "action": "screenshot", "path": "target/ui-verify/g7_02_bayes_mixed.png" },
+    { "action": "open_engineering_tab", "tab": "plugins" },
+    { "action": "set_theme", "theme": "light" },
+    { "action": "wait_frames", "count": 4 },
+    { "action": "assert_stable", "frames": 10 },
+    { "action": "screenshot", "path": "target/ui-verify/g7_03_plugins_light.png" },
+    { "action": "dump_state", "path": "target/ui-verify/g7_state.json" },
+    { "action": "quit" }
+  ]
+}
