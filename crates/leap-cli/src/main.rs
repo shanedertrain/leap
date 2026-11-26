@@ -27,6 +27,15 @@
 //! - `leap cox <file> --time <col> --event <col> --x <cols>` — Cox PH regression
 //! - `leap alt <file> --lifetime <col> --event <col> --model Arrhenius|InversePowerLaw --temperature-k <col>|--stress <col>`
 //!
+//! Subcommands (G7 Expansion):
+//! - `leap mixed <file> --y <col> --x <cols> --group <col> [--slope <col>] [--mode reml|ml] [--svg <path>]`
+//! - `leap timeseries <file> --column <col> --mode acf|pacf|ljung-box|adf|holt-winters [--svg <path>]`
+//! - `leap arima <file> --column <col> [--p --d --q --horizon] [--svg <path>]`
+//! - `leap fft <file> --column <col> --fs <hz> --mode psd|peaks|thd|snr|all [--svg <path>]`
+//! - `leap filter <file> --column <col> --mode butterworth|savgol [--svg <path>]`
+//! - `leap bayes <file> --mode conjugate|mcmc|ab [--svg <path>]`
+//! - `leap plugin <root> list|trust|revoke|run [--svg <path>]`
+//!
 //! Note on numeric value extraction: leap-cli deliberately carries no direct
 //! `arrow` dependency (workspace lockfile is frozen). Cell values are read
 //! through `leap_data::io::export_csv` into a temporary file and parsed back
@@ -86,6 +95,26 @@ use leap_plot::svg::{
     compute_histogram, render_histogram_svg, render_svg, render_to_file, write_svg_file,
     HistogramValue, PlotPoint, SvgOptions,
 };
+use leap_stats::mixed::{fit_mixed, EstimationMode, MixedSpec};
+use leap_stats::timeseries::{
+    acf_with_bounds, adf_test, holt_winters, holt_winters_forecast, holt_winters_predict_interval,
+    ljung_box_test, pacf, AdjModel, HoltWintersModel, HoltWintersParams,
+};
+use leap_stats::arima::{fit_arima, forecast as arima_forecast, ArimaSpec};
+use leap_stats::dsp_fft::{
+    spectral_peaks, signal_to_noise_ratio, total_harmonic_distortion, welch_psd, Window,
+};
+use leap_stats::dsp_filter::{butterworth, savgol_filter, FilterType};
+use leap_stats::bayes_conjugate::{
+    BetaBinomial, GammaPoisson, NormalNormal, NormalInverseGamma,
+};
+use leap_stats::bayes_mcmc::{fit_logistic, fit_ols as mcmc_fit_ols, HmcConfig, RegressionData};
+use leap_stats::bayes_ab::{
+    bayesian_ab_binomial, bayesian_ab_normal, BinomialVariant, NormalVariant,
+};
+use leap_data::plugin_registry::{discover as plugin_discover, TrustStore};
+use leap_data::plugin_host::run_plugin;
+use leap_core::{PluginRequest, PluginTrustState};
 
 #[derive(Parser)]
 #[command(name = "leap", version, about = "LEAP — Linked Exploratory Analysis & Plotting (GPL-3.0-or-later)")]
@@ -431,6 +460,268 @@ enum Command {
         #[arg(long)]
         use_condition: f64,
         /// Optional SVG export (histogram of lifetimes).
+        #[arg(long)]
+        svg: Option<PathBuf>,
+    },
+    /// G7: linear mixed-effects model (REML/ML).
+    Mixed {
+        file: PathBuf,
+        /// Response column.
+        #[arg(long)]
+        y: String,
+        /// Comma-separated fixed-effect predictor columns.
+        #[arg(long, value_delimiter = ',')]
+        x: Vec<String>,
+        /// Group column (categorical; remapped to 0..g-1).
+        #[arg(long)]
+        group: String,
+        /// Optional per-row slope weight column (fit random slope).
+        #[arg(long)]
+        slope: Option<String>,
+        /// Estimation mode.
+        #[arg(long, value_parser = ["reml", "ml"], default_value = "reml")]
+        mode: String,
+        /// Comma-separated row ids to restrict the fit to.
+        #[arg(long)]
+        selected: Option<String>,
+        /// Optional SVG export (BLUP per group).
+        #[arg(long)]
+        svg: Option<PathBuf>,
+    },
+    /// G7: time-series analysis (ACF/PACF/Ljung-Box/ADF/Holt-Winters).
+    Timeseries {
+        file: PathBuf,
+        /// Numeric series column.
+        #[arg(long)]
+        column: String,
+        /// Analysis mode.
+        #[arg(long, value_parser = ["acf", "pacf", "ljung-box", "adf", "holt-winters"])]
+        mode: String,
+        /// Maximum lag (acf/pacf/ljung-box).
+        #[arg(long, default_value = "10")]
+        max_lag: usize,
+        /// Period for holt-winters (required for triple-* models).
+        #[arg(long)]
+        period: Option<usize>,
+        /// Holt-Winters model.
+        #[arg(long, value_parser = ["simple", "holt", "triple-additive", "triple-multiplicative"], default_value = "simple")]
+        hw_model: String,
+        /// Explicit alpha (holt-winters).
+        #[arg(long)]
+        alpha: Option<f64>,
+        /// Explicit beta (holt-winters).
+        #[arg(long)]
+        beta: Option<f64>,
+        /// Explicit gamma (holt-winters).
+        #[arg(long)]
+        gamma: Option<f64>,
+        /// Forecast horizon in steps (holt-winters).
+        #[arg(long, default_value = "0")]
+        h: usize,
+        /// ADF regressor model.
+        #[arg(long, value_parser = ["constant", "constant-trend", "none"], default_value = "constant")]
+        adf_model: String,
+        /// Optional SVG export (the series).
+        #[arg(long)]
+        svg: Option<PathBuf>,
+    },
+    /// G7: ARIMA(p,d,q) fit and forecast.
+    Arima {
+        file: PathBuf,
+        /// Numeric series column.
+        #[arg(long)]
+        column: String,
+        #[arg(long, default_value = "1")]
+        p: usize,
+        #[arg(long, default_value = "0")]
+        d: usize,
+        #[arg(long, default_value = "0")]
+        q: usize,
+        /// Forecast horizon (0 = skip forecast).
+        #[arg(long, default_value = "0")]
+        horizon: usize,
+        /// Optional SVG export (series + forecasts).
+        #[arg(long)]
+        svg: Option<PathBuf>,
+    },
+    /// G7: FFT / spectral analysis (Welch PSD / peaks / THD / SNR).
+    Fft {
+        file: PathBuf,
+        /// Numeric series column.
+        #[arg(long)]
+        column: String,
+        /// Sampling rate in Hz.
+        #[arg(long)]
+        fs: f64,
+        /// Output mode.
+        #[arg(long, value_parser = ["psd", "peaks", "thd", "snr", "all"], default_value = "all")]
+        mode: String,
+        /// Welch segment length (default: len/2).
+        #[arg(long)]
+        segment_len: Option<usize>,
+        /// Welch overlap as a fraction of segment_len (0..1).
+        #[arg(long, default_value = "0.5")]
+        overlap_frac: f64,
+        /// Window function.
+        #[arg(long, value_parser = ["rectangular", "hann", "hamming", "blackman-harris", "flat-top"], default_value = "hann")]
+        window: String,
+        /// Peak threshold fraction (peaks mode).
+        #[arg(long, default_value = "0.3")]
+        threshold_frac: f64,
+        /// Optional SVG export (magnitude spectrum).
+        #[arg(long)]
+        svg: Option<PathBuf>,
+    },
+    /// G7: digital filters (Butterworth filtfilt / Savitzky-Golay).
+    Filter {
+        file: PathBuf,
+        /// Numeric series column.
+        #[arg(long)]
+        column: String,
+        /// Filter mode.
+        #[arg(long, value_parser = ["butterworth", "savgol"])]
+        mode: String,
+        /// Butterworth kind (lp | hp | bp).
+        #[arg(long, value_parser = ["lp", "hp", "bp"], default_value = "lp")]
+        kind: String,
+        /// Butterworth order (1..=8).
+        #[arg(long, default_value = "4")]
+        order: usize,
+        /// Normalized cutoff in (0,1) (lp/hp).
+        #[arg(long)]
+        cutoff: Option<f64>,
+        /// Normalized high cutoff for bandpass.
+        #[arg(long)]
+        cutoff_high: Option<f64>,
+        /// Savitzky-Golay window length (odd, >= 3).
+        #[arg(long)]
+        window_length: Option<usize>,
+        /// Savitzky-Golay polynomial order.
+        #[arg(long, default_value = "2")]
+        poly_order: usize,
+        /// Optional SVG export (filtered series).
+        #[arg(long)]
+        svg: Option<PathBuf>,
+    },
+    /// G7: Bayesian analysis (conjugate / MCMC / A-B).
+    Bayes {
+        file: PathBuf,
+        /// Bayes mode.
+        #[arg(long, value_parser = ["conjugate", "mcmc", "ab"])]
+        mode: String,
+        /// Conjugate family.
+        #[arg(long, value_parser = ["beta-binomial", "gamma-poisson", "normal-normal", "normal-inverse-gamma"], default_value = "beta-binomial")]
+        kind: String,
+        /// Numeric column for mcmc mode.
+        #[arg(long)]
+        y: Option<String>,
+        /// Comma-separated covariate columns (mcmc mode; with --logistic).
+        #[arg(long, value_delimiter = ',')]
+        x: Vec<String>,
+        /// Treat y as 0/1 logistic (mcmc mode).
+        #[arg(long)]
+        logistic: bool,
+        /// Known sampling standard deviation (normal-normal mode).
+        #[arg(long)]
+        sigma: Option<f64>,
+        /// Known exposure for gamma-poisson (default: number of observations).
+        #[arg(long)]
+        exposure: Option<f64>,
+        /// Group column (ab mode).
+        #[arg(long)]
+        group: Option<String>,
+        /// Group numeric column (ab mode).
+        #[arg(long)]
+        value: Option<String>,
+        /// A/B distribution family.
+        #[arg(long, value_parser = ["normal", "binomial"], default_value = "normal")]
+        ab_kind: String,
+        /// Prior mean (normal-normal / ab-normal).
+        #[arg(long, default_value = "0.0")]
+        prior_mean: f64,
+        /// Prior sd (normal-normal / ab-normal).
+        #[arg(long, default_value = "1.0")]
+        prior_sd: f64,
+        /// Prior scale for beta-binomial alpha (prior_alpha / prior_beta).
+        #[arg(long, default_value = "1.0")]
+        prior_alpha: f64,
+        /// Prior beta (beta-binomial).
+        #[arg(long, default_value = "1.0")]
+        prior_beta: f64,
+        /// Prior shape (gamma-poisson).
+        #[arg(long, default_value = "1.0")]
+        prior_shape: f64,
+        /// Prior rate (gamma-poisson).
+        #[arg(long, default_value = "1.0")]
+        prior_rate: f64,
+        /// Normal-Inverse-Gamma prior: mu0.
+        #[arg(long, default_value = "0.0")]
+        mu0: f64,
+        /// Normal-Inverse-Gamma prior: kappa0.
+        #[arg(long, default_value = "1.0")]
+        kappa0: f64,
+        /// Normal-Inverse-Gamma prior: alpha0.
+        #[arg(long, default_value = "1.0")]
+        alpha0: f64,
+        /// Normal-Inverse-Gamma prior: beta0.
+        #[arg(long, default_value = "1.0")]
+        beta0: f64,
+        /// Significance level for credible intervals (conjugate mode).
+        #[arg(long, default_value = "0.05")]
+        alpha: f64,
+        /// MCMC chains / warmup / draws (mcmc mode).
+        #[arg(long, default_value = "4")]
+        chains: usize,
+        #[arg(long, default_value = "200")]
+        warmup: usize,
+        #[arg(long, default_value = "200")]
+        draws: usize,
+        /// MCMC seed (mcmc mode).
+        #[arg(long, default_value = "12345")]
+        seed: u64,
+        /// A-B posterior draws (ab mode).
+        #[arg(long, default_value = "1000")]
+        n_draws: usize,
+        /// Optional SVG export (primary numeric series).
+        #[arg(long)]
+        svg: Option<PathBuf>,
+    },
+    /// G7: plugin registry and host (ADR-0005).
+    Plugin {
+        /// Registry root (plugin.json or a directory of plugin roots).
+        root: PathBuf,
+        #[command(subcommand)]
+        cmd: PluginCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PluginCommand {
+    /// List discovered plugins with trust state.
+    List,
+    /// Trust a plugin by id (explicit opt-in, persisted in trust.json).
+    Trust {
+        /// Plugin id.
+        plugin_id: String,
+    },
+    /// Revoke trust for a plugin id (optionally only for one sha256).
+    Revoke {
+        plugin_id: String,
+        /// Only revoke this exact hash.
+        #[arg(long)]
+        sha256: Option<String>,
+    },
+    /// Run a plugin (refuses unless TrustedPinned).
+    Run {
+        /// Plugin id.
+        plugin_id: String,
+        /// JSON string merged into the request params.
+        #[arg(long, default_value = "{}")]
+        params: String,
+        /// Optional CSV data file to send as the plugin's table.
+        #[arg(long)]
+        data: Option<PathBuf>,
+        /// Optional SVG export (first numeric table column).
         #[arg(long)]
         svg: Option<PathBuf>,
     },
@@ -3688,6 +3979,1153 @@ fn cmd_alt(
 // Main
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// G7 helpers
+// ---------------------------------------------------------------------------
+
+/// Extract the finite numeric values of a column (missing/non-numeric -> skip).
+fn finite_numeric_column(data: &CsvData, name: &str) -> Result<Vec<f64>, leap_core::LeapError> {
+    let values = numeric_column(data, name)?
+        .ok_or_else(|| leap_core::LeapError::InvalidInput(format!("column {name:?} is not numeric (or is empty)")))?;
+    let mut out = Vec::with_capacity(values.len());
+    for v in &values {
+        if let Some(v) = v {
+            if v.is_finite() {
+                out.push(*v);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Write a line SVG of `(x, y)` points.
+fn write_series_svg(out: &Path, points: &[(f64, f64)], title: &str) -> Result<(), leap_core::LeapError> {
+    if points.is_empty() {
+        return Err(leap_core::LeapError::InvalidInput("no points to plot".into()));
+    }
+    let plot_points: Vec<PlotPoint> = points
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, y))| PlotPoint { row_id: RowId(i as u64), x: i as f64, y })
+        .collect();
+    let spec = PlotSpec {
+        spec_version: 1,
+        kind: PlotKind::Line,
+        x_col: "x".to_string(),
+        y_col: Some(title.to_string()),
+        title: Some(title.to_string()),
+        x_label: Some("index".to_string()),
+        y_label: Some(title.to_string()),
+        selection: None,
+        bins: None,
+        legend: true,
+    };
+    let svg = render_svg(&spec, &plot_points, &SvgOptions::default())
+        .map_err(|e| leap_core::LeapError::Storage(format!("SVG export failed: {e}")))?;
+    write_svg_file(out, &svg).map_err(|e| leap_core::LeapError::Storage(format!("SVG export failed: {e}")))?;
+    Ok(())
+}
+
+fn map_filter_kind(kind: &str) -> FilterType {
+    match kind {
+        "lp" => FilterType::Lowpass,
+        "hp" => FilterType::Highpass,
+        "bp" => FilterType::Bandpass,
+        _ => FilterType::Lowpass,
+    }
+}
+
+fn map_window(window: &str) -> Window {
+    match window {
+        "rectangular" => Window::Rectangular,
+        "hann" => Window::Hann,
+        "hamming" => Window::Hamming,
+        "blackman-harris" => Window::BlackmanHarris,
+        "flat-top" => Window::FlatTop,
+        _ => Window::Hann,
+    }
+}
+
+fn map_hw_model(model: &str) -> HoltWintersModel {
+    match model {
+        "simple" => HoltWintersModel::Simple,
+        "holt" => HoltWintersModel::Holt,
+        "triple-additive" => HoltWintersModel::TripleAdditive,
+        "triple-multiplicative" => HoltWintersModel::TripleMultiplicative,
+        _ => HoltWintersModel::Simple,
+    }
+}
+
+fn map_adj_model(model: &str) -> AdjModel {
+    match model {
+        "constant-trend" => AdjModel::ConstantTrend,
+        "none" => AdjModel::None,
+        _ => AdjModel::Constant,
+    }
+}
+
+fn json_err(err: impl std::fmt::Display) -> leap_core::LeapError {
+    leap_core::LeapError::Numerical(err.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// G7: mixed
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_mixed(
+    file: &Path,
+    y: &str,
+    x: &[String],
+    group: &str,
+    slope: Option<&str>,
+    mode: &str,
+    selected: Option<&str>,
+    svg: Option<&Path>,
+) -> Result<String, leap_core::LeapError> {
+    if x.is_empty() {
+        return Err(leap_core::LeapError::InvalidInput("--x requires at least one predictor column".into()));
+    }
+    let format = format_of(file)?;
+    let outcome = import_file(file)?;
+    let mut cols_needed: Vec<&str> = vec![y, group];
+    cols_needed.extend(x.iter().map(|s| s.as_str()));
+    if let Some(s) = slope { cols_needed.push(s); }
+    required_columns(&outcome, cols_needed.as_slice())?;
+
+    let data = read_csv(&outcome)?;
+    let row_ids = row_ids_u64(&data)?;
+    let y_values = required_numeric(&data, &outcome, y)?;
+    let mut x_columns: Vec<Vec<Option<f64>>> = Vec::with_capacity(x.len());
+    for name in x {
+        x_columns.push(required_numeric(&data, &outcome, name)?);
+    }
+    let slope_values = match slope {
+        Some(s) => Some(required_numeric(&data, &outcome, s)?),
+        None => None,
+    };
+    let group_col = column_cells(&data, group)
+        .ok_or_else(|| leap_core::LeapError::InvalidInput(format!("unknown column {group:?}")))?;
+
+    let selection = select_ids(selected)?;
+    let mask: Option<Vec<bool>> = selection.as_ref().map(|sel| {
+        row_ids.iter().map(|&id| sel.contains(RowId(id))).collect()
+    });
+
+    // Eligible rows: finite y, all x, non-empty group label.
+    let mut eligible: Vec<usize> = Vec::new();
+    for i in 0..row_ids.len() {
+        if let Some(m) = &mask { if !m[i] { continue; } }
+        let g = group_col.cells.get(i).map(|s| s.trim().to_string()).unwrap_or_default();
+        if g.is_empty() { continue; }
+        let y_ok = y_values[i].is_some_and(|v| v.is_finite());
+        let x_ok = x_columns.iter().all(|c| c.get(i).map(|v| v.is_some_and(|v| v.is_finite())).unwrap_or(false));
+        if y_ok && x_ok {
+            eligible.push(i);
+        }
+    }
+    if eligible.is_empty() {
+        return Err(leap_core::LeapError::InsufficientData("no eligible rows for mixed-effects fit".into()));
+    }
+
+    // Remap group labels to 0..g-1.
+    let mut group_map: BTreeMap<String, usize> = BTreeMap::new();
+    for &i in &eligible {
+        let g = group_col.cells[i].trim().to_string();
+        let next = group_map.len();
+        group_map.entry(g).or_insert(next);
+    }
+
+    let n = eligible.len();
+    let mut y_vec = Vec::with_capacity(n);
+    let mut x_vec: Vec<Vec<f64>> = Vec::with_capacity(n);
+    let mut groups = Vec::with_capacity(n);
+    let mut slopes_vec: Option<Vec<f64>> = slope.map(|_| Vec::with_capacity(n));
+    for &i in &eligible {
+        y_vec.push(y_values[i].unwrap());
+        let mut row = vec![1.0f64]; // intercept
+        for c in &x_columns { row.push(c[i].unwrap_or(f64::NAN)); }
+        x_vec.push(row);
+        groups.push(group_map[group_col.cells[i].trim()]);
+        if let Some(sv) = &mut slopes_vec {
+            let s = slope_values.as_ref().unwrap()[i].unwrap_or(f64::NAN);
+            if !s.is_finite() {
+                return Err(leap_core::LeapError::InvalidInput("slope column contains non-finite values".into()));
+            }
+            sv.push(s);
+        }
+    }
+
+    let mode = match mode {
+        "ml" => EstimationMode::Ml,
+        _ => EstimationMode::Reml,
+    };
+    let spec = MixedSpec {
+        y: &y_vec,
+        x: &x_vec,
+        groups: &groups,
+        slopes: slopes_vec.as_deref(),
+        mode,
+    };
+    let fit = fit_mixed(&spec, &CancelToken::new())?;
+
+    if let Some(out) = svg {
+        let blup: Vec<(f64, f64)> = fit.blup_intercept.iter().enumerate().map(|(i, v)| (i as f64, *v)).collect();
+        write_series_svg(out, &blup, "BLUP (random intercept)")?;
+    }
+
+    let mut beta_rows = Vec::with_capacity(fit.beta_rows.len());
+    let names: Vec<String> = std::iter::once("(Intercept)".to_string())
+        .chain(x.iter().cloned())
+        .collect();
+    for (j, row) in fit.beta_rows.iter().enumerate() {
+        beta_rows.push(serde_json::json!({
+            "name": names.get(j).map(|s| s.as_str()).unwrap_or("(?)"),
+            "estimate": num(row.estimate),
+            "std_error": opt_num(Some(row.std_error)),
+            "t_stat": num(row.t_stat),
+            "df": opt_num(Some(row.df)),
+            "p_value": opt_num(Some(row.p_value)),
+        }));
+    }
+
+    let summary = serde_json::json!({
+        "mode": "mixed",
+        "file": file.to_string_lossy().to_string(),
+        "format": format,
+        "estimation": if mode == EstimationMode::Ml { "ml" } else { "reml" },
+        "n_used": fit.n_used,
+        "n_excluded_missing": fit.n_excluded_missing,
+        "n_groups": fit.n_groups,
+        "p_fixed": fit.p_fixed,
+        "beta": fit.beta.iter().map(|v| num(*v)).collect::<Vec<_>>(),
+        "beta_rows": beta_rows,
+        "sigma_u0_sq": num(fit.sigma_u0_sq),
+        "sigma_u1_sq": fit.sigma_u1_sq.map(num),
+        "sigma_e_sq": num(fit.sigma_e_sq),
+        "theta": fit.theta.iter().map(|v| num(*v)).collect::<Vec<_>>(),
+        "icc": num(fit.icc),
+        "log_likelihood": num(fit.log_likelihood),
+        "aic": num(fit.aic),
+        "bic": num(fit.bic),
+        "blup_intercept": fit.blup_intercept.iter().map(|v| num(*v)).collect::<Vec<_>>(),
+        "blup_slope": fit.blup_slope.as_ref().map(|v| v.iter().map(|x| num(*x)).collect::<Vec<_>>()),
+    });
+    Ok(json_output(&summary, false))
+}
+
+// ---------------------------------------------------------------------------
+// G7: timeseries
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_timeseries(
+    file: &Path,
+    column: &str,
+    mode: &str,
+    max_lag: usize,
+    period: Option<usize>,
+    hw_model: &str,
+    alpha: Option<f64>,
+    beta: Option<f64>,
+    gamma: Option<f64>,
+    h: usize,
+    adf_model: &str,
+    svg: Option<&Path>,
+) -> Result<String, leap_core::LeapError> {
+    let format = format_of(file)?;
+    let outcome = import_file(file)?;
+    required_columns(&outcome, &[column])?;
+    let data = read_csv(&outcome)?;
+    let series = finite_numeric_column(&data, column)?;
+
+    if let Some(out) = svg {
+        let pts: Vec<(f64, f64)> = series.iter().enumerate().map(|(i, v)| (i as f64, *v)).collect();
+        write_series_svg(out, &pts, column)?;
+    }
+
+    match mode {
+        "acf" => {
+            let res = acf_with_bounds(&series, max_lag).map_err(json_err)?;
+            let lags: Vec<serde_json::Value> = res.acf.iter().enumerate().map(|(i, v)| serde_json::json!({"lag": i, "acf": num(*v)})).collect();
+            let summary = serde_json::json!({
+                "mode": "timeseries",
+                "analysis": "acf",
+                "file": file.to_string_lossy().to_string(),
+                "format": format,
+                "column": column,
+                "n": series.len(),
+                "bounds": num(res.bounds),
+                "lags": lags,
+            });
+            Ok(json_output(&summary, false))
+        }
+        "pacf" => {
+            let vals = pacf(&series, max_lag).map_err(json_err)?;
+            let lags: Vec<serde_json::Value> = vals.iter().enumerate().map(|(i, v)| serde_json::json!({"lag": i, "pacf": num(*v)})).collect();
+            let summary = serde_json::json!({
+                "mode": "timeseries",
+                "analysis": "pacf",
+                "file": file.to_string_lossy().to_string(),
+                "format": format,
+                "column": column,
+                "n": series.len(),
+                "lags": lags,
+            });
+            Ok(json_output(&summary, false))
+        }
+        "ljung-box" => {
+            let res = ljung_box_test(&series, max_lag).map_err(json_err)?;
+            let summary = serde_json::json!({
+                "mode": "timeseries",
+                "analysis": "ljung-box",
+                "file": file.to_string_lossy().to_string(),
+                "format": format,
+                "column": column,
+                "n": series.len(),
+                "q": num(res.q),
+                "df": res.df,
+                "p_value": num(res.p_value),
+                "tested_lags": res.tested_lags,
+            });
+            Ok(json_output(&summary, false))
+        }
+        "adf" => {
+            let res = adf_test(&series, map_adj_model(adf_model)).map_err(json_err)?;
+            let summary = serde_json::json!({
+                "mode": "timeseries",
+                "analysis": "adf",
+                "file": file.to_string_lossy().to_string(),
+                "format": format,
+                "column": column,
+                "adf_model": adf_model,
+                "n_obs": res.n_obs,
+                "tau": num(res.tau),
+                "critical_values": res.critical_values.iter().map(|v| num(*v)).collect::<Vec<_>>(),
+                "reject_unit_root_5pct": res.reject_unit_root_5pct,
+            });
+            Ok(json_output(&summary, false))
+        }
+        "holt-winters" => {
+            let model = map_hw_model(hw_model);
+            let needs_period = matches!(model, HoltWintersModel::TripleAdditive | HoltWintersModel::TripleMultiplicative);
+            let period = if needs_period {
+                period.ok_or_else(|| leap_core::LeapError::InvalidInput("--period is required for triple-* models".into()))?
+            } else {
+                period.unwrap_or(2)
+            };
+            let explicit = if alpha.is_some() || beta.is_some() || gamma.is_some() {
+                Some(HoltWintersParams {
+                    alpha: alpha.unwrap_or(0.5),
+                    beta: beta.unwrap_or(0.1),
+                    gamma: gamma.unwrap_or(0.1),
+                })
+            } else {
+                None
+            };
+            let out = holt_winters(&series, model, explicit, period).map_err(json_err)?;
+            let mut forecast = Vec::new();
+            let mut intervals = Vec::new();
+            if h > 0 {
+                let fc = holt_winters_forecast(&out, model, h, period).map_err(json_err)?;
+                let inter = holt_winters_predict_interval(&out, model, h, period, 0.95).map_err(json_err)?;
+                for i in 0..h {
+                    forecast.push(num(fc[i]));
+                    intervals.push(serde_json::json!({
+                        "h": i + 1,
+                        "forecast": num(fc[i]),
+                        "lower": num(inter[i].lower),
+                        "upper": num(inter[i].upper),
+                    }));
+                }
+            }
+            let summary = serde_json::json!({
+                "mode": "timeseries",
+                "analysis": "holt-winters",
+                "file": file.to_string_lossy().to_string(),
+                "format": format,
+                "column": column,
+                "hw_model": hw_model,
+                "period": period,
+                "params": {"alpha": num(out.params.alpha), "beta": num(out.params.beta), "gamma": num(out.params.gamma)},
+                "sse": num(out.sse),
+                "fitted": out.fitted.iter().map(|v| num(*v)).collect::<Vec<_>>(),
+                "level": num(out.level),
+                "trend": num(out.trend),
+                "seasonal_indices": out.seasonal_indices.iter().map(|v| num(*v)).collect::<Vec<_>>(),
+                "forecast": forecast,
+                "intervals_95": intervals,
+            });
+            Ok(json_output(&summary, false))
+        }
+        other => Err(leap_core::LeapError::InvalidInput(format!("unknown timeseries mode {other:?}"))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// G7: arima
+// ---------------------------------------------------------------------------
+
+fn cmd_arima(
+    file: &Path,
+    column: &str,
+    p: usize,
+    d: usize,
+    q: usize,
+    horizon: usize,
+    svg: Option<&Path>,
+) -> Result<String, leap_core::LeapError> {
+    let format = format_of(file)?;
+    let outcome = import_file(file)?;
+    required_columns(&outcome, &[column])?;
+    let data = read_csv(&outcome)?;
+    let series = finite_numeric_column(&data, column)?;
+
+    let spec = ArimaSpec::new(p, d, q)?;
+    let fit = fit_arima(&series, &spec, &CancelToken::new())?;
+
+    let mut forecasts = Vec::new();
+    if horizon > 0 {
+        let fc = arima_forecast(&fit, horizon, &CancelToken::new())?;
+        for fp in fc {
+            forecasts.push(serde_json::json!({
+                "h": fp.h,
+                "mean": num(fp.mean),
+                "variance": num(fp.variance),
+                "lo80": num(fp.lo80),
+                "hi80": num(fp.hi80),
+                "lo95": num(fp.lo95),
+                "hi95": num(fp.hi95),
+            }));
+        }
+    }
+
+    if let Some(out) = svg {
+        let mut pts: Vec<(f64, f64)> = series.iter().enumerate().map(|(i, v)| (i as f64, *v)).collect();
+        let n = series.len() as f64;
+        for (i, fp) in forecasts.iter().enumerate() {
+            let mean = fp["mean"].as_f64().unwrap_or(f64::NAN);
+            if mean.is_finite() {
+                pts.push((n + i as f64 + 1.0, mean));
+            }
+        }
+        write_series_svg(out, &pts, "ARIMA fit + forecast")?;
+    }
+
+    let summary = serde_json::json!({
+        "mode": "arima",
+        "file": file.to_string_lossy().to_string(),
+        "format": format,
+        "column": column,
+        "p": spec.p,
+        "d": spec.d,
+        "q": spec.q,
+        "phi": fit.phi.iter().map(|v| num(*v)).collect::<Vec<_>>(),
+        "theta": fit.theta.iter().map(|v| num(*v)).collect::<Vec<_>>(),
+        "sigma2": num(fit.sigma2),
+        "mean": num(fit.mean),
+        "n_used": fit.n_used,
+        "log_likelihood": num(fit.log_likelihood),
+        "aic": num(fit.aic),
+        "aicc": num(fit.aicc),
+        "bic": num(fit.bic),
+        "k": fit.k,
+        "ar_stationary": fit.ar_stationary,
+        "ma_invertible": fit.ma_invertible,
+        "ar_roots": fit.ar_roots.iter().map(|&(re, im)| serde_json::json!({"re": num(re), "im": num(im)})).collect::<Vec<_>>(),
+        "ma_roots": fit.ma_roots.iter().map(|&(re, im)| serde_json::json!({"re": num(re), "im": num(im)})).collect::<Vec<_>>(),
+        "forecasts": forecasts,
+    });
+    Ok(json_output(&summary, false))
+}
+
+// ---------------------------------------------------------------------------
+// G7: fft
+// ---------------------------------------------------------------------------
+
+fn cmd_fft(
+    file: &Path,
+    column: &str,
+    fs: f64,
+    mode: &str,
+    segment_len: Option<usize>,
+    overlap_frac: f64,
+    window: &str,
+    threshold_frac: f64,
+    svg: Option<&Path>,
+) -> Result<String, leap_core::LeapError> {
+    if !(fs > 0.0) || !fs.is_finite() {
+        return Err(leap_core::LeapError::InvalidInput("--fs must be positive".into()));
+    }
+    let format = format_of(file)?;
+    let outcome = import_file(file)?;
+    required_columns(&outcome, &[column])?;
+    let data = read_csv(&outcome)?;
+    let series = finite_numeric_column(&data, column)?;
+    if series.is_empty() {
+        return Err(leap_core::LeapError::InsufficientData("no finite values".into()));
+    }
+    let win = map_window(window);
+
+    let mut out_json = serde_json::json!({
+        "mode": "fft",
+        "analysis": mode,
+        "file": file.to_string_lossy().to_string(),
+        "format": format,
+        "column": column,
+        "fs": num(fs),
+        "n": series.len(),
+        "window": window,
+    });
+
+    if mode == "psd" || mode == "all" {
+        let seg = segment_len.unwrap_or((series.len() / 2).max(8)).max(1);
+        let overlap = ((seg as f64) * overlap_frac.clamp(0.0, 0.95)).floor() as usize;
+        let psd = welch_psd(&series, fs, seg, overlap, win);
+        let freqs: Vec<f64> = psd.iter().enumerate().map(|(i, _)| i as f64 * fs / seg as f64).collect();
+        let bins: Vec<serde_json::Value> = psd.iter().enumerate().map(|(i, v)| serde_json::json!({"freq_hz": num(freqs[i]), "power": num(*v)})).collect();
+        out_json["segment_len"] = serde_json::json!(seg);
+        out_json["overlap"] = serde_json::json!(overlap);
+        out_json["psd"] = serde_json::json!(bins);
+        if let Some(out) = svg {
+            let pts: Vec<(f64, f64)> = psd.iter().enumerate().map(|(i, v)| (freqs[i], *v)).collect();
+            write_series_svg(out, &pts, "PSD")?;
+        }
+    }
+
+    if mode == "peaks" || mode == "all" {
+        let peaks = spectral_peaks(&series, fs, threshold_frac);
+        let peak_json: Vec<serde_json::Value> = peaks.iter().map(|pk| serde_json::json!({
+            "freq_hz": num(pk.freq_hz),
+            "magnitude": num(pk.magnitude),
+            "power": num(pk.power),
+        })).collect();
+        out_json["peaks"] = serde_json::json!(peak_json);
+        if svg.is_some() && mode == "peaks" {
+            // plot the one-sided magnitude spectrum
+            let n = series.len();
+            let half = n / 2 + 1;
+            // simple magnitude from Welch-like DFT is not exposed; use PSD as fallback spectrum
+            let seg = segment_len.unwrap_or((series.len() / 2).max(8)).max(1);
+            let overlap = ((seg as f64) * overlap_frac.clamp(0.0, 0.95)).floor() as usize;
+            let psd = welch_psd(&series, fs, seg, overlap, win);
+            let pts: Vec<(f64, f64)> = psd.iter().enumerate().take(half).map(|(i, v)| (i as f64 * fs / seg as f64, *v)).collect();
+            write_series_svg(svg.unwrap(), &pts, "spectrum")?;
+        }
+    }
+
+    if mode == "thd" || mode == "all" {
+        out_json["thd_pct"] = num(total_harmonic_distortion(&series, fs));
+    }
+
+    if mode == "snr" || mode == "all" {
+        out_json["snr_db"] = num(signal_to_noise_ratio(&series, fs));
+    }
+
+    Ok(json_output(&out_json, false))
+}
+
+// ---------------------------------------------------------------------------
+// G7: filter
+// ---------------------------------------------------------------------------
+
+fn cmd_filter(
+    file: &Path,
+    column: &str,
+    mode: &str,
+    kind: &str,
+    order: usize,
+    cutoff: Option<f64>,
+    cutoff_high: Option<f64>,
+    window_length: Option<usize>,
+    poly_order: usize,
+    svg: Option<&Path>,
+) -> Result<String, leap_core::LeapError> {
+    let format = format_of(file)?;
+    let outcome = import_file(file)?;
+    required_columns(&outcome, &[column])?;
+    let data = read_csv(&outcome)?;
+    let series = finite_numeric_column(&data, column)?;
+    if series.is_empty() {
+        return Err(leap_core::LeapError::InsufficientData("no finite values".into()));
+    }
+
+    let (filtered, meta) = match mode {
+        "butterworth" => {
+            let filter_kind = map_filter_kind(kind);
+            let cutoffs: Vec<f64> = match filter_kind {
+                FilterType::Bandpass => {
+                    let low = cutoff.ok_or_else(|| leap_core::LeapError::InvalidInput("--cutoff is required for bandpass".into()))?;
+                    let high = cutoff_high.ok_or_else(|| leap_core::LeapError::InvalidInput("--cutoff-high is required for bandpass".into()))?;
+                    vec![low, high]
+                }
+                _ => vec![cutoff.ok_or_else(|| leap_core::LeapError::InvalidInput("--cutoff is required".into()))?],
+            };
+            let design = butterworth(order, &cutoffs, 1.0, filter_kind).map_err(json_err)?;
+            let filtered = design.filtfilt(&series);
+            (filtered, serde_json::json!({
+                "filter_type": "butterworth",
+                "order": order,
+                "kind": match filter_kind { FilterType::Lowpass => "lp", FilterType::Highpass => "hp", FilterType::Bandpass => "bp" },
+                "cutoffs": cutoffs,
+            }))
+        }
+        "savgol" => {
+            let window = window_length.ok_or_else(|| leap_core::LeapError::InvalidInput("--window-length is required for savgol".into()))?;
+            let res = savgol_filter(&series, window, poly_order).map_err(json_err)?;
+            (res.smoothed, serde_json::json!({
+                "filter_type": "savgol",
+                "window_length": window,
+                "poly_order": poly_order,
+            }))
+        }
+        other => return Err(leap_core::LeapError::InvalidInput(format!("unknown filter mode {other:?}"))),
+    };
+
+    if let Some(out) = svg {
+        let pts: Vec<(f64, f64)> = filtered.iter().enumerate().map(|(i, v)| (i as f64, *v)).collect();
+        write_series_svg(out, &pts, "filtered")?;
+    }
+
+    let mut meta = meta;
+    meta["mode"] = serde_json::json!("filter");
+    meta["file"] = serde_json::json!(file.to_string_lossy().to_string());
+    meta["format"] = serde_json::json!(format);
+    meta["column"] = serde_json::json!(column);
+    meta["n"] = serde_json::json!(series.len());
+    meta["output"] = serde_json::json!(filtered.iter().map(|v| num(*v)).collect::<Vec<_>>());
+    Ok(json_output(&meta, false))
+}
+
+// ---------------------------------------------------------------------------
+// G7: bayes
+// ---------------------------------------------------------------------------
+
+fn fit_numeric_column_stats(values: &[f64]) -> (f64, f64) {
+    let n = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / n;
+    let var = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
+    (mean, var.max(0.0).sqrt())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_bayes(
+    file: &Path,
+    mode: &str,
+    kind: &str,
+    y: Option<&str>,
+    x: &[String],
+    logistic: bool,
+    sigma: Option<f64>,
+    exposure: Option<f64>,
+    group: Option<&str>,
+    value: Option<&str>,
+    ab_kind: &str,
+    prior_mean: f64,
+    prior_sd: f64,
+    prior_alpha: f64,
+    prior_beta: f64,
+    prior_shape: f64,
+    prior_rate: f64,
+    mu0: f64,
+    kappa0: f64,
+    alpha0: f64,
+    beta0: f64,
+    alpha: f64,
+    chains: usize,
+    warmup: usize,
+    draws: usize,
+    seed: u64,
+    n_draws: usize,
+    svg: Option<&Path>,
+) -> Result<String, leap_core::LeapError> {
+    let format = format_of(file)?;
+    let outcome = import_file(file)?;
+
+    let data = read_csv(&outcome)?;
+    let primary_column = match mode {
+        "conjugate" => y.unwrap_or("y"),
+        "mcmc" => y.unwrap_or("y"),
+        "ab" => value.unwrap_or("value"),
+        _ => "y",
+    };
+
+    if mode != "ab" {
+        required_columns(&outcome, &[primary_column])?;
+    }
+
+    let mut out_json = serde_json::json!({
+        "mode": "bayes",
+        "analysis": mode,
+        "file": file.to_string_lossy().to_string(),
+        "format": format,
+    });
+
+    match mode {
+        "conjugate" => {
+            let values = finite_numeric_column(&data, primary_column)?;
+            if values.is_empty() {
+                return Err(leap_core::LeapError::InsufficientData("no finite values".into()));
+            }
+            out_json["kind"] = serde_json::json!(kind);
+            out_json["primary_column"] = serde_json::json!(primary_column);
+            out_json["n"] = serde_json::json!(values.len());
+            match kind {
+                "beta-binomial" => {
+                    // Binary successes: a row counts as a success when its value > 0.5.
+                    let trials = values.len() as u64;
+                    let successes = values.iter().filter(|v| **v > 0.5).count() as u64;
+                    let bb = BetaBinomial::new(prior_alpha, prior_beta, successes, trials).map_err(|e| leap_core::LeapError::InvalidInput(e.to_string()))?;
+                    let summary = bb.summary(alpha).map_err(|e| leap_core::LeapError::InvalidInput(e.to_string()))?;
+                    let post = bb.posterior();
+                    let rope_prob = bb.rope_probability(0.0, 1.0).unwrap_or(f64::NAN);
+                    let predictive = bb.predictive(1).unwrap_or(leap_stats::bayes_conjugate::Predictive { mean: None, variance: None, mode: None });
+                    let a = post.shape_a();
+                    let b = post.shape_b();
+                    let mean = if a + b > 0.0 { a / (a + b) } else { f64::NAN };
+                    let variance = if a + b + 1.0 > 0.0 { a * b / ((a + b).powi(2) * (a + b + 1.0)) } else { f64::NAN };
+                    out_json["posterior"] = serde_json::json!({
+                        "alpha": num(a),
+                        "beta": num(b),
+                        "mean": num(mean),
+                        "variance": num(variance),
+                    });
+                    out_json["summary"] = serde_json::json!({
+                        "mean": summary.mean.map(num),
+                        "median": num(summary.median),
+                        "mode": summary.mode.map(num),
+                        "equal_tailed": [num(summary.equal_tailed.0), num(summary.equal_tailed.1)],
+                        "hdi": [num(summary.hdi.0), num(summary.hdi.1)],
+                        "alpha": num(summary.alpha),
+                    });
+                    out_json["rope_probability"] = num(rope_prob);
+                    out_json["predictive"] = serde_json::json!({
+                        "mean": predictive.mean.map(num),
+                        "variance": predictive.variance.map(num),
+                        "mode": predictive.mode.map(num),
+                    });
+                }
+                "gamma-poisson" => {
+                    let events = values.iter().sum::<f64>();
+                    let exposure = exposure.unwrap_or(values.len() as f64);
+                    let gp = GammaPoisson::new(prior_shape, prior_rate, events, exposure).map_err(|e| leap_core::LeapError::InvalidInput(e.to_string()))?;
+                    let summary = gp.summary(alpha).map_err(|e| leap_core::LeapError::InvalidInput(e.to_string()))?;
+                    let post = gp.posterior();
+                    let rope_prob = gp.rope_probability(0.0, 5.0).unwrap_or(f64::NAN);
+                    let predictive = gp.predictive(1.0).map_err(|e| leap_core::LeapError::InvalidInput(e.to_string()))?;
+                    let shape = post.shape();
+                    let rate = post.rate();
+                    let mean = if rate > 0.0 { shape / rate } else { f64::NAN };
+                    let variance = if rate > 0.0 { shape / (rate * rate) } else { f64::NAN };
+                    out_json["posterior"] = serde_json::json!({
+                        "shape": num(shape),
+                        "rate": num(rate),
+                        "mean": num(mean),
+                        "variance": num(variance),
+                    });
+                    out_json["summary"] = serde_json::json!({
+                        "mean": summary.mean.map(num),
+                        "median": num(summary.median),
+                        "mode": summary.mode.map(num),
+                        "equal_tailed": [num(summary.equal_tailed.0), num(summary.equal_tailed.1)],
+                        "hdi": [num(summary.hdi.0), num(summary.hdi.1)],
+                        "alpha": num(summary.alpha),
+                    });
+                    out_json["rope_probability"] = num(rope_prob);
+                    out_json["predictive"] = serde_json::json!({
+                        "mean": predictive.mean.map(num),
+                        "variance": predictive.variance.map(num),
+                        "mode": predictive.mode.map(num),
+                    });
+                }
+                "normal-normal" => {
+                    let sigma_v = sigma.ok_or_else(|| leap_core::LeapError::InvalidInput("--sigma is required for normal-normal".into()))?;
+                    let (mean, _sd) = fit_numeric_column_stats(&values);
+                    let nn = NormalNormal::new(prior_mean, prior_sd, sigma_v, values.len() as u64, mean).map_err(|e| leap_core::LeapError::InvalidInput(e.to_string()))?;
+                    let summary = nn.summary(alpha).map_err(|e| leap_core::LeapError::InvalidInput(e.to_string()))?;
+                    let rope_prob = nn.rope_probability(f64::NEG_INFINITY, f64::INFINITY).unwrap_or(f64::NAN);
+                    let predictive = nn.predictive();
+                    out_json["posterior"] = serde_json::json!({
+                        "mean": num(nn.posterior_mean()),
+                        "variance": num(nn.posterior_variance()),
+                    });
+                    out_json["summary"] = serde_json::json!({
+                        "mean": summary.mean.map(num),
+                        "median": num(summary.median),
+                        "mode": summary.mode.map(num),
+                        "equal_tailed": [num(summary.equal_tailed.0), num(summary.equal_tailed.1)],
+                        "hdi": [num(summary.hdi.0), num(summary.hdi.1)],
+                        "alpha": num(summary.alpha),
+                    });
+                    out_json["rope_probability"] = num(rope_prob);
+                    out_json["predictive"] = serde_json::json!({
+                        "mean": predictive.mean.map(num),
+                        "variance": predictive.variance.map(num),
+                        "mode": predictive.mode.map(num),
+                    });
+                }
+                "normal-inverse-gamma" => {
+                    let n = values.len() as u64;
+                    let (mean, _sd) = fit_numeric_column_stats(&values);
+                    let sum_sq_dev: f64 = values.iter().map(|v| (v - mean).powi(2)).sum();
+                    let niv = NormalInverseGamma::new(mu0, kappa0, alpha0, beta0, n, mean, sum_sq_dev).map_err(|e| leap_core::LeapError::InvalidInput(e.to_string()))?;
+                    let summary = niv.summary(alpha).map_err(|e| leap_core::LeapError::InvalidInput(e.to_string()))?;
+                    let rope_prob = niv.rope_probability(f64::NEG_INFINITY, f64::INFINITY).unwrap_or(f64::NAN);
+                    let predictive = niv.predictive();
+                    out_json["posterior"] = serde_json::json!({
+                        "mu_n": num(niv.mu_n()),
+                        "kappa_n": num(niv.kappa_n()),
+                        "alpha_n": num(niv.alpha_n()),
+                        "beta_n": num(niv.beta_n()),
+                        "nu": num(niv.nu()),
+                        "scale_mu_n": num(niv.scale_mu_n()),
+                        "predictive_mean": num(niv.mu_n()),
+                        "predictive_variance": num({
+                            let nu = niv.nu();
+                            let s2 = niv.scale_mu_n() * niv.scale_mu_n();
+                            if nu > 2.0 { s2 * nu / (nu - 2.0) } else { f64::NAN }
+                        }),
+                    });
+                    out_json["summary"] = serde_json::json!({
+                        "mean": summary.mean.map(num),
+                        "median": num(summary.median),
+                        "mode": summary.mode.map(num),
+                        "equal_tailed": [num(summary.equal_tailed.0), num(summary.equal_tailed.1)],
+                        "hdi": [num(summary.hdi.0), num(summary.hdi.1)],
+                        "alpha": num(summary.alpha),
+                    });
+                    out_json["rope_probability"] = num(rope_prob);
+                    out_json["predictive"] = serde_json::json!({
+                        "mean": predictive.mean.map(num),
+                        "variance": predictive.variance.map(num),
+                        "mode": predictive.mode.map(num),
+                    });
+                }
+                other => return Err(leap_core::LeapError::InvalidInput(format!("unknown conjugate kind {other:?}"))),
+            }
+            if let Some(out) = svg {
+                let pts: Vec<(f64, f64)> = values.iter().enumerate().map(|(i, v)| (i as f64, *v)).collect();
+                write_series_svg(out, &pts, primary_column)?;
+            }
+            Ok(json_output(&out_json, false))
+        }
+        "mcmc" => {
+            let y_name = y.ok_or_else(|| leap_core::LeapError::InvalidInput("mcmc mode requires --y".into()))?;
+            let ys_all = required_numeric(&data, &outcome, y_name)?;
+            let mut eligible: Vec<usize> = Vec::new();
+            let mut x_columns: Vec<Vec<Option<f64>>> = Vec::with_capacity(x.len());
+            for name in x {
+                x_columns.push(required_numeric(&data, &outcome, name)?);
+            }
+            for i in 0..ys_all.len() {
+                let y_ok = ys_all[i].is_some_and(|v| v.is_finite());
+                let x_ok = x_columns.iter().all(|c| c.get(i).map(|v| v.is_some_and(|v| v.is_finite())).unwrap_or(false));
+                if y_ok && x_ok { eligible.push(i); }
+            }
+            if eligible.is_empty() {
+                return Err(leap_core::LeapError::InsufficientData("no eligible rows".into()));
+            }
+            let mut x_mat: Vec<Vec<f64>> = Vec::with_capacity(eligible.len());
+            let mut y_vec: Vec<f64> = Vec::with_capacity(eligible.len());
+            for &i in &eligible {
+                let mut row = vec![1.0f64]; // intercept
+                for c in &x_columns { row.push(c[i].unwrap_or(f64::NAN)); }
+                x_mat.push(row);
+                y_vec.push(ys_all[i].unwrap());
+            }
+            let svg_values = y_vec.clone();
+            let rdata = RegressionData::new(x_mat, y_vec).map_err(|e| leap_core::LeapError::InvalidInput(e.to_string()))?;
+            let config = HmcConfig { chains, warmup, draws, seed, ..Default::default() };
+            let fit = if logistic {
+                fit_logistic(&rdata, &config).map_err(|e| leap_core::LeapError::InvalidInput(e.to_string()))?
+            } else {
+                mcmc_fit_ols(&rdata, &config).map_err(|e| leap_core::LeapError::InvalidInput(e.to_string()))?
+            };
+            out_json["logistic"] = serde_json::json!(logistic);
+            out_json["param_names"] = serde_json::json!(fit.param_names);
+            out_json["mean"] = serde_json::json!(fit.mean.iter().map(|v| num(*v)).collect::<Vec<_>>());
+            out_json["sd"] = serde_json::json!(fit.sd.iter().map(|v| num(*v)).collect::<Vec<_>>());
+            out_json["hdi95"] = serde_json::json!(fit.hdi95.iter().map(|(lo, hi)| serde_json::json!([num(*lo), num(*hi)])).collect::<Vec<_>>());
+            out_json["ci95"] = serde_json::json!(fit.ci95.iter().map(|(lo, hi)| serde_json::json!([num(*lo), num(*hi)])).collect::<Vec<_>>());
+            out_json["rhat"] = serde_json::json!(fit.rhat.iter().map(|v| num(*v)).collect::<Vec<_>>());
+            out_json["ess"] = serde_json::json!(fit.ess.iter().map(|v| num(*v)).collect::<Vec<_>>());
+            out_json["lppd"] = num(fit.lppd);
+            out_json["p_waic"] = num(fit.p_waic);
+            out_json["waic"] = num(fit.waic);
+            out_json["draws_per_chain"] = serde_json::json!(fit.draws_per_chain);
+            out_json["elapsed_secs"] = num(fit.elapsed_secs);
+            if let Some(out) = svg {
+                let pts: Vec<(f64, f64)> = svg_values.iter().enumerate().map(|(i, v)| (i as f64, *v)).collect();
+                write_series_svg(out, &pts, y_name)?;
+            }
+            Ok(json_output(&out_json, false))
+        }
+        "ab" => {
+            let group_name = group.ok_or_else(|| leap_core::LeapError::InvalidInput("ab mode requires --group".into()))?;
+            let value_name = value.ok_or_else(|| leap_core::LeapError::InvalidInput("ab mode requires --value".into()))?;
+            required_columns(&outcome, &[group_name, value_name])?;
+            let group_col = column_cells(&data, group_name)
+                .ok_or_else(|| leap_core::LeapError::InvalidInput(format!("unknown column {group_name:?}")))?;
+            let values = required_numeric(&data, &outcome, value_name)?;
+            let mut groups: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+            for (i, cell) in group_col.cells.iter().enumerate() {
+                let label = cell.trim().to_string();
+                if label.is_empty() { continue; }
+                if let Some(v) = values[i] {
+                    if v.is_finite() {
+                        groups.entry(label).or_default().push(v);
+                    }
+                }
+            }
+            if groups.len() < 2 {
+                return Err(leap_core::LeapError::InsufficientData("ab mode requires at least 2 groups".into()));
+            }
+            let mut labels: Vec<String> = groups.keys().cloned().collect();
+            labels.sort();
+            let mut variant_names = Vec::new();
+            let mut variants_json = Vec::new();
+            let result = match ab_kind {
+                "binomial" => {
+                    let mut variants = Vec::new();
+                    for label in &labels {
+                        let vals = &groups[label];
+                        let trials = vals.len() as u64;
+                        let successes = vals.iter().filter(|v| **v > 0.5).count() as u64;
+                        variants.push(BinomialVariant { successes, trials });
+                        variant_names.push(label.clone());
+                        variants_json.push(serde_json::json!({
+                            "label": label,
+                            "successes": successes,
+                            "trials": trials,
+                        }));
+                    }
+                    bayesian_ab_binomial(&variants, prior_alpha, prior_beta, n_draws, seed).map_err(|e| leap_core::LeapError::InvalidInput(e.to_string()))?
+                }
+                "normal" => {
+                    let mut variants = Vec::new();
+                    for label in &labels {
+                        let vals = &groups[label];
+                        let n = vals.len();
+                        if n < 2 {
+                            return Err(leap_core::LeapError::InsufficientData(format!("group {label:?} has fewer than 2 observations")));
+                        }
+                        let (mean, sd) = fit_numeric_column_stats(vals);
+                        let se = sd / (n as f64).sqrt();
+                        variants.push(NormalVariant { mean, se });
+                        variant_names.push(label.clone());
+                        variants_json.push(serde_json::json!({
+                            "label": label,
+                            "mean": num(mean),
+                            "se": num(se),
+                            "n": n,
+                        }));
+                    }
+                    bayesian_ab_normal(&variants, prior_mean, prior_sd, n_draws, seed).map_err(|e| leap_core::LeapError::InvalidInput(e.to_string()))?
+                }
+                other => return Err(leap_core::LeapError::InvalidInput(format!("unknown ab_kind {other:?}"))),
+            };
+            out_json["ab_kind"] = serde_json::json!(ab_kind);
+            out_json["n_draws"] = serde_json::json!(result.n_draws);
+            out_json["variants"] = serde_json::json!(variants_json);
+            out_json["posterior_mean"] = serde_json::json!(result.posterior_mean.iter().map(|v| num(*v)).collect::<Vec<_>>());
+            out_json["posterior_sd"] = serde_json::json!(result.posterior_sd.iter().map(|v| num(*v)).collect::<Vec<_>>());
+            out_json["p_best"] = serde_json::json!(result.p_best.iter().map(|v| num(*v)).collect::<Vec<_>>());
+            out_json["p_beats_control"] = serde_json::json!(result.p_beats_control.iter().map(|v| num(*v)).collect::<Vec<_>>());
+            out_json["expected_relative_uplift"] = serde_json::json!(result.expected_relative_uplift.iter().map(|v| num(*v)).collect::<Vec<_>>());
+            out_json["relative_uplift_hdi95"] = serde_json::json!(result.relative_uplift_hdi95.iter().map(|(lo, hi)| serde_json::json!([num(*lo), num(*hi)])).collect::<Vec<_>>());
+            out_json["expected_loss"] = serde_json::json!(result.expected_loss.iter().map(|v| num(*v)).collect::<Vec<_>>());
+            if let Some(out) = svg {
+                let svg_values: Vec<(f64, f64)> = values.iter().enumerate()
+                    .filter_map(|(i, v)| v.map(|v| (i as f64, v)))
+                    .collect();
+                write_series_svg(out, &svg_values, value_name)?;
+            }
+            Ok(json_output(&out_json, false))
+        }
+        other => Err(leap_core::LeapError::InvalidInput(format!("unknown bayes mode {other:?}"))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// G7: plugin
+// ---------------------------------------------------------------------------
+
+fn plugin_load(root: &Path) -> Result<Vec<leap_data::plugin_registry::LoadedPlugin>, leap_core::LeapError> {
+    plugin_discover(root).map_err(|e| leap_core::LeapError::InvalidInput(format!("plugin registry error: {e}")))
+}
+
+fn plugin_find<'a>(plugins: &'a [leap_data::plugin_registry::LoadedPlugin], id: &str) -> Result<&'a leap_data::plugin_registry::LoadedPlugin, leap_core::LeapError> {
+    plugins.iter().find(|p| p.manifest.id == id).ok_or_else(|| leap_core::LeapError::InvalidInput(format!("unknown plugin id {id:?}")))
+}
+
+fn plugin_trust_state(root: &Path, plugin: &leap_data::plugin_registry::LoadedPlugin) -> PluginTrustState {
+    let store = TrustStore::load(root.join("trust.json")).ok();
+    match store {
+        Some(s) => s.trust_state(&plugin.manifest.id, &plugin.sha256),
+        None => PluginTrustState::Untrusted,
+    }
+}
+
+fn cmd_plugin_list(root: &Path) -> Result<String, leap_core::LeapError> {
+    let plugins = plugin_load(root)?;
+    let mut entries = Vec::new();
+    for p in &plugins {
+        let state = plugin_trust_state(root, p);
+        entries.push(serde_json::json!({
+            "id": p.manifest.id,
+            "name": p.manifest.name,
+            "version": p.manifest.version,
+            "command": p.manifest.command,
+            "capabilities": p.manifest.capabilities.iter().map(|c| serde_json::to_value(c).unwrap_or(serde_json::Value::Null)).collect::<Vec<_>>(),
+            "timeout_ms": p.manifest.timeout_ms,
+            "max_output_bytes": p.manifest.max_output_bytes,
+            "sha256": p.sha256,
+            "trust_state": if state == PluginTrustState::TrustedPinned { "trusted_pinned" } else { "untrusted" },
+        }));
+    }
+    let summary = serde_json::json!({
+        "mode": "plugin",
+        "action": "list",
+        "root": root.to_string_lossy().to_string(),
+        "plugins": entries,
+        "count": entries.len(),
+    });
+    Ok(json_output(&summary, false))
+}
+
+fn cmd_plugin_trust(root: &Path, plugin_id: &str) -> Result<String, leap_core::LeapError> {
+    let plugins = plugin_load(root)?;
+    let plugin = plugin_find(&plugins, plugin_id)?;
+    let mut store = TrustStore::load(root.join("trust.json")).map_err(|e| leap_core::LeapError::InvalidInput(e.to_string()))?;
+    store.trust(&plugin.manifest.id, &plugin.sha256);
+    store.save().map_err(|e| leap_core::LeapError::InvalidInput(e.to_string()))?;
+    let summary = serde_json::json!({
+        "mode": "plugin",
+        "action": "trust",
+        "root": root.to_string_lossy().to_string(),
+        "id": plugin.manifest.id,
+        "sha256": plugin.sha256,
+        "trust_state": "trusted_pinned",
+    });
+    Ok(json_output(&summary, false))
+}
+
+fn cmd_plugin_revoke(root: &Path, plugin_id: &str, sha256: Option<&str>) -> Result<String, leap_core::LeapError> {
+    let plugins = plugin_load(root)?;
+    let plugin = plugin_find(&plugins, plugin_id)?;
+    let mut store = TrustStore::load(root.join("trust.json")).map_err(|e| leap_core::LeapError::InvalidInput(e.to_string()))?;
+    store.revoke(&plugin.manifest.id, sha256);
+    store.save().map_err(|e| leap_core::LeapError::InvalidInput(e.to_string()))?;
+    let summary = serde_json::json!({
+        "mode": "plugin",
+        "action": "revoke",
+        "root": root.to_string_lossy().to_string(),
+        "id": plugin.manifest.id,
+        "sha256_filter": sha256,
+        "trust_state": "untrusted",
+    });
+    Ok(json_output(&summary, false))
+}
+
+fn cmd_plugin_run(
+    root: &Path,
+    plugin_id: &str,
+    params: &str,
+    data_file: Option<&Path>,
+    svg: Option<&Path>,
+) -> Result<String, leap_core::LeapError> {
+    let plugins = plugin_load(root)?;
+    let plugin = plugin_find(&plugins, plugin_id)?;
+    let trust_state = plugin_trust_state(root, plugin);
+
+    let params_json: serde_json::Value = serde_json::from_str(params)
+        .map_err(|e| leap_core::LeapError::InvalidInput(format!("--params is not valid JSON: {e}")))?;
+
+    let mut columns: Vec<String> = Vec::new();
+    let mut rows: Vec<Vec<CellValue>> = Vec::new();
+    if let Some(df) = data_file {
+        let outcome = import_file(df)?;
+        required_columns(&outcome, &[])?; // validates file is loadable
+        let data = read_csv(&outcome)?;
+        columns = data.header.clone();
+        for r in &data.rows {
+            let mut row: Vec<CellValue> = Vec::with_capacity(columns.len());
+            for cell in r {
+                let trimmed = cell.trim();
+                if trimmed.is_empty() {
+                    row.push(CellValue::Null);
+                    continue;
+                }
+                if let Ok(iv) = trimmed.parse::<i64>() {
+                    row.push(CellValue::Int(iv));
+                } else if let Ok(fv) = trimmed.parse::<f64>() {
+                    row.push(CellValue::Float(fv));
+                } else {
+                    row.push(CellValue::Text(trimmed.to_string()));
+                }
+            }
+            rows.push(row);
+        }
+    }
+
+    let request = PluginRequest {
+        protocol_version: 1,
+        plugin_id: plugin.manifest.id.clone(),
+        method: "run".to_string(),
+        params: params_json,
+        rows,
+        columns,
+    };
+
+    let response = run_plugin(&plugin.manifest, &request, trust_state)
+        .map_err(|e| leap_core::LeapError::InvalidInput(format!("plugin run failed: {e}")))?;
+
+    let mut table_json = serde_json::Value::Null;
+    if let Some(table) = &response.table {
+        let rows_json: Vec<Vec<serde_json::Value>> = table.iter().map(|r| r.iter().map(cell_value_json).collect()).collect();
+        table_json = serde_json::json!(rows_json);
+        if let Some(out) = svg {
+            // Plot the first numeric column of the emitted table.
+            if !table.is_empty() && !table[0].is_empty() {
+                let mut first_num_col: Option<usize> = None;
+                for j in 0..table[0].len() {
+                    let ok = table.iter().all(|r| match r.get(j) {
+                        Some(CellValue::Float(_)) | Some(CellValue::Int(_)) => true,
+                        _ => false,
+                    });
+                    if ok { first_num_col = Some(j); break; }
+                }
+                if let Some(j) = first_num_col {
+                    let pts: Vec<(f64, f64)> = table.iter().enumerate()
+                        .filter_map(|(i, r)| match r.get(j) {
+                            Some(CellValue::Float(v)) => Some((i as f64, *v)),
+                            Some(CellValue::Int(v)) => Some((i as f64, *v as f64)),
+                            _ => None,
+                        })
+                        .collect();
+                    if !pts.is_empty() {
+                        write_series_svg(out, &pts, "plugin table")?;
+                    }
+                }
+            }
+        }
+    }
+
+    let summary = serde_json::json!({
+        "mode": "plugin",
+        "action": "run",
+        "root": root.to_string_lossy().to_string(),
+        "id": plugin.manifest.id,
+        "trust_state": if trust_state == PluginTrustState::TrustedPinned { "trusted_pinned" } else { "untrusted" },
+        "ok": response.ok,
+        "metrics": response.metrics,
+        "table": table_json,
+        "warnings": response.warnings,
+        "error": response.error,
+    });
+    Ok(json_output(&summary, false))
+}
+
 fn run() -> Result<String, leap_core::LeapError> {
     let cli = Cli::parse();
     match cli.command {
@@ -3755,6 +5193,30 @@ fn run() -> Result<String, leap_core::LeapError> {
         Command::Alt { file, lifetime, event, model, distribution, temperature_k, stress, test_condition, use_condition, svg } => {
             cmd_alt(&file, &lifetime, &event, &model, &distribution, temperature_k.as_deref(), stress.as_deref(), test_condition, use_condition, svg.as_deref())
         }
+        Command::Mixed { file, y, x, group, slope, mode, selected, svg } => {
+            cmd_mixed(&file, &y, &x, &group, slope.as_deref(), &mode, selected.as_deref(), svg.as_deref())
+        }
+        Command::Timeseries { file, column, mode, max_lag, period, hw_model, alpha, beta, gamma, h, adf_model, svg } => {
+            cmd_timeseries(&file, &column, &mode, max_lag, period, &hw_model, alpha, beta, gamma, h, &adf_model, svg.as_deref())
+        }
+        Command::Arima { file, column, p, d, q, horizon, svg } => {
+            cmd_arima(&file, &column, p, d, q, horizon, svg.as_deref())
+        }
+        Command::Fft { file, column, fs, mode, segment_len, overlap_frac, window, threshold_frac, svg } => {
+            cmd_fft(&file, &column, fs, &mode, segment_len, overlap_frac, &window, threshold_frac, svg.as_deref())
+        }
+        Command::Filter { file, column, mode, kind, order, cutoff, cutoff_high, window_length, poly_order, svg } => {
+            cmd_filter(&file, &column, &mode, &kind, order, cutoff, cutoff_high, window_length, poly_order, svg.as_deref())
+        }
+        Command::Bayes { file, mode, kind, y, x, logistic, sigma, exposure, group, value, ab_kind, prior_mean, prior_sd, prior_alpha, prior_beta, prior_shape, prior_rate, mu0, kappa0, alpha0, beta0, alpha, chains, warmup, draws, seed, n_draws, svg } => {
+            cmd_bayes(&file, &mode, &kind, y.as_deref(), &x, logistic, sigma, exposure, group.as_deref(), value.as_deref(), &ab_kind, prior_mean, prior_sd, prior_alpha, prior_beta, prior_shape, prior_rate, mu0, kappa0, alpha0, beta0, alpha, chains, warmup, draws, seed, n_draws, svg.as_deref())
+        }
+        Command::Plugin { root, cmd } => match cmd {
+            PluginCommand::List => cmd_plugin_list(&root),
+            PluginCommand::Trust { plugin_id } => cmd_plugin_trust(&root, &plugin_id),
+            PluginCommand::Revoke { plugin_id, sha256 } => cmd_plugin_revoke(&root, &plugin_id, sha256.as_deref()),
+            PluginCommand::Run { plugin_id, params, data, svg } => cmd_plugin_run(&root, &plugin_id, &params, data.as_deref(), svg.as_deref()),
+        },
     }
 }
 
