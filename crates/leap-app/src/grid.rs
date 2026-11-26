@@ -1068,6 +1068,39 @@ mod tests {
     }
 
     #[test]
+    fn gutter_renders_combined_state_badges_on_one_row_in_light_and_dark() {
+        for dark in [false, true] {
+            let ctx = egui::Context::default();
+            let mut grid = Grid::new(synthetic_grid(3));
+            grid.set_row_states(vec![
+                RowStateFlags::new(false, true, true, true, None, None).unwrap(),
+            ]);
+            let output = frame_with_visuals(&ctx, &mut grid, dark);
+            let texts = painted_text(&output);
+
+            let muted_red = if dark {
+                egui::Color32::from_rgb(230, 110, 100)
+            } else {
+                egui::Color32::from_rgb(170, 50, 45)
+            };
+            let muted_slate = if dark {
+                egui::Color32::from_rgb(150, 165, 185)
+            } else {
+                egui::Color32::from_rgb(90, 105, 125)
+            };
+            let teal = if dark {
+                egui::Color32::from_rgb(90, 210, 200)
+            } else {
+                egui::Color32::from_rgb(0, 110, 110)
+            };
+
+            assert_eq!(find_text(&texts, "X").2, muted_red);
+            assert_eq!(find_text(&texts, "H").2, muted_slate);
+            assert_eq!(find_text(&texts, "L").2, teal);
+        }
+    }
+
+    #[test]
     fn excluded_row_text_is_dimmed_via_strikethrough_draw() {
         let ctx = egui::Context::default();
         let mut grid = Grid::new(synthetic_grid(5));

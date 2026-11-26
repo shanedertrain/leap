@@ -971,6 +971,24 @@ mod tests {
     }
 
     #[test]
+    fn rows_pane_unhide_all_button_emits_action_via_widget_path() {
+        let ctx = egui::Context::default();
+        let mut sidebar = sample_sidebar(3);
+        sidebar.flags[0] = RowStateFlags::new(false, false, true, false, None, None).unwrap();
+        sidebar.flags[1] = RowStateFlags::new(true, false, true, false, None, None).unwrap();
+        click_painted_label(&ctx, &mut sidebar, "Unhide All", 0.0);
+        assert!(
+            sidebar.actions().contains(&SidebarAction::UnhideAll),
+            "clicking Unhide All must emit the typed action, got {:?}",
+            sidebar.actions()
+        );
+        for f in sidebar.flags() {
+            assert!(!f.is_hidden());
+        }
+        assert!(sidebar.flags[1].is_selected(), "unhide must not alter selection");
+    }
+
+    #[test]
     fn glyph_unchanged_for_backward_compat() {
         assert_eq!(glyph_for(MT::Continuous), "[C]");
         assert_eq!(glyph_for(MT::Ordinal), "[O]");
