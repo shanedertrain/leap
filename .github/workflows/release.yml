@@ -1,0 +1,198 @@
+name: Release Builds
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Git tag or ref to build (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+      upload_to_release:
+        description: 'Attach unsigned archives directly to GitHub Release'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-24.04
+            arch: linux-x86_64
+            archive: tar.gz
+            bin_ext: ''
+          - label: windows-x86_64
+            os: windows-latest
+            arch: windows-x86_64
+            archive: zip
+            bin_ext: '.exe'
+          - label: macos-arm64
+            os: macos-14
+            arch: macos-arm64
+            archive: tar.gz
+            bin_ext: ''
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install Linux GUI system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libx11-dev libxi-dev \
+            libgl1-mesa-dev libxrandr-dev libxcursor-dev pkg-config
+
+      - name: Build release binaries (locked)
+        run: cargo build --release --locked -p leap-cli -p leap-app
+
+      - name: Smoke-test CLI binary
+        shell: bash
+        run: |
+          ./target/release/leap${{ matrix.bin_ext }} --version
+          ./target/release/leap${{ matrix.bin_ext }} --help >/dev/null
+
+      - name: Package release archive (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          STAGE="dist/leap-${VERSION}-${{ matrix.arch }}"
+          ARCHIVE="dist/leap-${VERSION}-${{ matrix.arch }}.tar.gz"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/docs"
+
+          cp target/release/leap "$STAGE/leap"
+          cp target/release/leap-desktop "$STAGE/leap-desktop"
+          cp LICENSE THIRD_PARTY_NOTICES.md README.md "$STAGE/"
+          cp -r docs/. "$STAGE/docs/"
+
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            cp packaging/linux/leap-desktop.desktop "$STAGE/"
+            cp packaging/linux/io.github.leap_stats.Leap.metainfo.xml "$STAGE/"
+            cp packaging/linux/leap.svg "$STAGE/"
+          fi
+
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            APP="$STAGE/LEAP.app/Contents"
+            mkdir -p "$APP/MacOS" "$APP/Resources"
+            cp target/release/leap-desktop "$APP/MacOS/leap-desktop"
+            cp packaging/linux/leap.svg "$APP/Resources/leap.svg"
+            cat > "$APP/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>LEAP</string>
+            <key>CFBundleDisplayName</key><string>LEAP</string>
+            <key>CFBundleIdentifier</key><string>io.github.shanedertrain.leap</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleExecutable</key><string>leap-desktop</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          fi
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            ( cd "$STAGE" && find . -type f ! -name SHA256SUMS.txt | sort | xargs sha256sum ) > "$STAGE/SHA256SUMS.txt"
+          else
+            ( cd "$STAGE" && find . -type f ! -name SHA256SUMS.txt | sort | xargs shasum -a 256 ) > "$STAGE/SHA256SUMS.txt"
+          fi
+
+          tar -C dist -czf "$ARCHIVE" "leap-${VERSION}-${{ matrix.arch }}"
+          ls -lh "$ARCHIVE"
+
+      - name: Package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $versionLine = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1)
+          $version = $versionLine.Matches[0].Groups[1].Value
+          $stageName = "leap-$version-windows-x86_64"
+          $stage = Join-Path "dist" $stageName
+          $archive = Join-Path "dist" "$stageName.zip"
+
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "docs") | Out-Null
+
+          Copy-Item "target\release\leap.exe" (Join-Path $stage "leap.exe")
+          Copy-Item "target\release\leap-desktop.exe" (Join-Path $stage "leap-desktop.exe")
+          Copy-Item "LICENSE" (Join-Path $stage "LICENSE")
+          Copy-Item "THIRD_PARTY_NOTICES.md" (Join-Path $stage "THIRD_PARTY_NOTICES.md")
+          Copy-Item "README.md" (Join-Path $stage "README.md")
+          Copy-Item -Recurse "docs\*" (Join-Path $stage "docs")
+
+          $sums = Get-ChildItem -Path $stage -Recurse -File |
+            Where-Object { $_.Name -ne "SHA256SUMS.txt" } |
+            Sort-Object FullName |
+            ForEach-Object {
+              $h = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
+              $rel = $_.FullName.Substring((Resolve-Path $stage).Path.Length + 1).Replace('\', '/')
+              "$h  ./$rel"
+            }
+          Set-Content -Path (Join-Path $stage "SHA256SUMS.txt") -Value $sums -Encoding ascii
+
+          if (Test-Path $archive) { Remove-Item -Force $archive }
+          Compress-Archive -Path $stage -DestinationPath $archive -CompressionLevel Optimal
+          Get-Item $archive | Select-Object Name, Length
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: leap-${{ matrix.arch }}
+          path: dist/leap-*-${{ matrix.arch }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  publish:
+    name: Attach release archives
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.upload_to_release
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all platform archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+          merge-multiple: true
+
+      - name: Upload archives to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          ls -lh dist-artifacts/
+          gh release upload "$TAG_NAME" dist-artifacts/* --repo "${{ github.repository }}" --clobber
