@@ -5,6 +5,57 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] — Live MCP Control, Fullscreen Focus & Universal SVG/PNG Export (2026-11-26)
+
+Feature release adding direct AI-agent control over a running `leap-desktop`
+session, resizable child windows with fullscreen chart focus, and universal
+vector/raster plot export — while keeping LEAP 100% offline with zero network
+listeners.
+
+### Live-Application Control MCP (Opt-In Local IPC)
+
+- **Opt-In Desktop Control Channel:** `leap-desktop --enable-control-ipc` (and
+  optional `--control-socket <PATH>`) opens a strictly local, owner-only
+  control endpoint (Unix domain socket with `0600` permissions on Linux/macOS;
+  per-user local mailbox on Windows) — off by default, zero TCP/HTTP ports.
+- **Stdio MCP Server (`leap mcp`):** newline-delimited JSON-RPC 2.0 Model
+  Context Protocol server bridging AI agents to a live `leap-desktop` instance
+  with 16 tools: `leap_app_info`, `leap_list_windows`, `leap_open_dataset`,
+  `leap_list_columns`, `leap_get_row_states`, `leap_set_row_states`,
+  `leap_run_analysis`, `leap_configure_graph`, `leap_list_plots`,
+  `leap_export_plot`, `leap_focus_window`, `leap_set_fullscreen`,
+  `leap_set_window_bounds`, `leap_close_window`, `leap_save_workspace`, and
+  `leap_open_workspace`.
+- **Safety Guardrails:** explicit `overwrite: true` required before replacing
+  existing exported images or workspaces, plus live status-bar indicator and
+  documentation (`docs/guide/mcp-control.md`).
+
+### Resizable Child Windows & Fullscreen Chart Focus
+
+- **Resizable Floating Windows:** every floating report, Graph Builder, and
+  tool window supports free edge/corner resizing with clamped bounds and
+  `.leapw` workspace geometry persistence (`x`, `y`, `width`, `height`).
+- **Window & Per-Chart Fullscreen Focus:** dedicated `Focus` / `Maximize`
+  header controls, `F11` (window fullscreen) and `Ctrl+Shift+F` (per-chart
+  fullscreen) shortcuts, and `Esc` restore across all reports, Graph Builder,
+  and engineering panels (including new Bayesian posterior/MCMC trace plots).
+- **Responsive Chart Layouts:** dynamic plot height and aspect adaptation inside
+  resized and fullscreen containers, with zero clipped legends or collapsed axes.
+
+### Universal Deterministic SVG & Pure-Rust PNG Export
+
+- **Plot Export Engine (`leap-plot`):** deterministic SVG export and pure-Rust
+  rasterizer supporting `1x`–`4x` HiDPI PNG output (`png` crate; zero system
+  image/browser dependencies) across all 22 chart families — scatter,
+  histogram, box, violin, heatmap, bar, line, contour, smoothers, grouped &
+  faceted Graph Builder plots, OLS/ANOVA/GLM/PCA diagnostics, DOE, SPC,
+  capability, Gage R&R, reliability/survival, time series/FFT, and Bayesian
+  plots.
+- **Unified Export Dialog & CLI:** one-click `Export...` button in every chart
+  header and fullscreen overlay (format SVG/PNG, width/height presets, 1x–4x
+  scale, transparent background, theme match or publication-white override),
+  plus `leap graph-image` CLI subcommand for headless SVG/PNG rendering.
+
 ## [1.0.0] — Public 1.0.0 Release (2026-11-26)
 
 First public release of **LEAP — Linked Exploratory Analysis & Plotting**: a

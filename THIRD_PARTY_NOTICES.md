@@ -192,7 +192,7 @@ Total crates: 493
 - Repository: https://github.com/marshallpierce/rust-base64
 - Authors: Marshall Pierce <marshall@mpierce.org>
 
-### bench-fixtures 1.0.0  [OK]
+### bench-fixtures 1.1.0  [OK]
 - License: (missing)
 - Repository: (none)
 - Authors: (none)
@@ -959,32 +959,32 @@ Total crates: 493
 - Repository: https://github.com/brendanzab/gl-rs/
 - Authors: Brendan Zabarauskas <bjzaba@yahoo.com.au>, Corey Richardson, Arseny Kapoulkine, Pierre Krieger <pierre.krieger1708@gmail.com>
 
-### leap-app 1.0.0  [OK]
+### leap-app 1.1.0  [OK]
 - License: GPL-3.0-or-later
 - Repository: (none)
 - Authors: (none)
 
-### leap-cli 1.0.0  [OK]
+### leap-cli 1.1.0  [OK]
 - License: GPL-3.0-or-later
 - Repository: (none)
 - Authors: (none)
 
-### leap-core 1.0.0  [OK]
+### leap-core 1.1.0  [OK]
 - License: GPL-3.0-or-later
 - Repository: (none)
 - Authors: (none)
 
-### leap-data 1.0.0  [OK]
+### leap-data 1.1.0  [OK]
 - License: GPL-3.0-or-later
 - Repository: (none)
 - Authors: (none)
 
-### leap-plot 1.0.0  [OK]
+### leap-plot 1.1.0  [OK]
 - License: GPL-3.0-or-later
 - Repository: (none)
 - Authors: (none)
 
-### leap-stats 1.0.0  [OK]
+### leap-stats 1.1.0  [OK]
 - License: GPL-3.0-or-later
 - Repository: (none)
 - Authors: (none)
@@ -1564,25 +1564,25 @@ Total crates: 493
 - Repository: https://github.com/r-efi/r-efi
 - Authors: (none)
 
-### r02-numerics 1.0.0  [OK]
+### r02-numerics 1.1.0  [OK]
 - License: (missing)
 - Repository: (none)
 - Authors: (none)
 - Allowlist: internal workspace prototype; GPL-3.0-or-later (manifest omits license field)
 
-### r04-desktop-ui 1.0.0  [OK]
+### r04-desktop-ui 1.1.0  [OK]
 - License: (missing)
 - Repository: (none)
 - Authors: (none)
 - Allowlist: internal workspace prototype; GPL-3.0-or-later (manifest omits license field)
 
-### r05-data-model 1.0.0  [OK]
+### r05-data-model 1.1.0  [OK]
 - License: (missing)
 - Repository: (none)
 - Authors: (none)
 - Allowlist: internal workspace prototype; GPL-3.0-or-later (manifest omits license field)
 
-### r06-plot-engine 1.0.0  [OK]
+### r06-plot-engine 1.1.0  [OK]
 - License: (missing)
 - Repository: (none)
 - Authors: (none)
