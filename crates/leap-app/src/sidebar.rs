@@ -134,6 +134,12 @@ pub fn paint_modeling_badge(ui: &mut egui::Ui, ty: ModelingType) {
     }
 }
 
+/// A row may only keep its selection while it is not excluded; this folds the
+/// strict `selected`/`excluded` invariant into one expression.
+fn selectable(f: &RowStateFlags) -> bool {
+    f.is_selected() && !f.is_excluded()
+}
+
 /// Cycle order used by the click-to-cycle interaction.
 pub fn next_type(t: ModelingType) -> ModelingType {
     match t {
@@ -211,11 +217,14 @@ impl Sidebar {
     }
 
     /// Hide rows currently selected (invariant preserved).
+    ///
+    /// The selection flag is forwarded as `selected && !excluded` so a row can
+    /// never end up both selected and excluded, whatever the incoming state.
     pub fn hide_selected(&mut self) {
         for i in 0..self.flags.len() {
             let f = self.flags[i].clone();
             if f.is_selected() {
-                self.flags[i] = self.make_flags(&f, f.is_selected(), f.is_excluded(), true, f.is_labeled());
+                self.flags[i] = self.make_flags(&f, selectable(&f), f.is_excluded(), true, f.is_labeled());
             }
         }
         self.emit(SidebarAction::HideSelected);
@@ -232,12 +241,13 @@ impl Sidebar {
         self.emit(SidebarAction::UnhideAll);
     }
 
-    /// Label rows currently selected.
+    /// Label rows currently selected (invariant preserved, see
+    /// [`Sidebar::hide_selected`]).
     pub fn label_selected(&mut self) {
         for i in 0..self.flags.len() {
             let f = self.flags[i].clone();
             if f.is_selected() {
-                self.flags[i] = self.make_flags(&f, f.is_selected(), f.is_excluded(), f.is_hidden(), true);
+                self.flags[i] = self.make_flags(&f, selectable(&f), f.is_excluded(), f.is_hidden(), true);
             }
         }
         self.emit(SidebarAction::LabelSelected);
@@ -856,6 +866,107 @@ mod tests {
                 ctx.set_visuals(visuals.clone());
                 sidebar.render_panes(ctx);
             });
+        }
+    }
+
+    #[test]
+    fn hide_selected_preserves_invariant_with_excluded_rows() {
+        let mut sidebar = sample_sidebar(4);
+        sidebar.flags[0] = RowStateFlags::new(true, false, false, false, None, None).unwrap();
+        sidebar.flags[1] = RowStateFlags::new(false, true, false, false, None, None).unwrap();
+        sidebar.flags[2] = RowStateFlags::new(false, true, false, true, None, None).unwrap();
+        sidebar.hide_selected();
+        sidebar.label_selected();
+        for f in sidebar.flags() {
+            assert!(
+                !(f.is_selected() && f.is_excluded()),
+                "no row may be selected and excluded"
+            );
+        }
+        // Excluded rows stay excluded and unselected while picking up the
+        // hide/label request only where it applies.
+        assert!(sidebar.flags[1].is_excluded() && !sidebar.flags[1].is_selected());
+        assert!(!sidebar.flags[1].is_hidden(), "hide targets selected rows only");
+        assert!(!sidebar.flags[1].is_labeled());
+        assert!(sidebar.flags[2].is_labeled());
+        // The originally selected row keeps its selection, hidden and labeled.
+        assert!(sidebar.flags[0].is_selected());
+        assert!(sidebar.flags[0].is_hidden());
+        assert!(sidebar.flags[0].is_labeled());
+    }
+
+    #[test]
+    fn table_script_serde_roundtrip() {
+        let script = sample_script("r");
+        let json = serde_json::to_string(&script).expect("serialize");
+        let back: TableScript = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, script);
+    }
+
+    fn painted_text_center(output: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str, found: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, needle, found);
+                    }
+                }
+                egui::Shape::Text(text) => {
+                    if text.galley.text() == needle {
+                        let size = text.galley.size();
+                        *found = Some(text.pos + egui::vec2(size.x * 0.5, size.y * 0.5));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in &output.shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn click_painted_label(
+        ctx: &egui::Context,
+        sidebar: &mut Sidebar,
+        label: &str,
+        tick: f64,
+    ) -> egui::FullOutput {
+        let out = headless_frame_with_events(ctx, sidebar, tick, Vec::new());
+        let center = painted_text_center(&out, label)
+            .unwrap_or_else(|| panic!("label {label:?} was not painted by the Rows pane"));
+        headless_frame_with_events(ctx, sidebar, tick + 0.1, pointer_click_events(center, true));
+        headless_frame_with_events(ctx, sidebar, tick + 0.2, pointer_click_events(center, false))
+    }
+
+    #[test]
+    fn rows_pane_label_button_emits_action_via_widget_path() {
+        let ctx = egui::Context::default();
+        let mut sidebar = sample_sidebar(3);
+        sidebar.flags[1] = RowStateFlags::new(true, false, false, false, None, None).unwrap();
+        click_painted_label(&ctx, &mut sidebar, "Label Selected", 0.0);
+        assert!(
+            sidebar.actions().contains(&SidebarAction::LabelSelected),
+            "clicking Label Selected must emit the typed action, got {:?}",
+            sidebar.actions()
+        );
+        assert!(sidebar.flags[1].is_labeled());
+    }
+
+    #[test]
+    fn rows_pane_hide_and_clear_labels_buttons_emit_actions_via_widget_path() {
+        let ctx = egui::Context::default();
+        let mut sidebar = sample_sidebar(3);
+        sidebar.flags[0] = RowStateFlags::new(true, false, false, true, None, None).unwrap();
+        click_painted_label(&ctx, &mut sidebar, "Hide Selected", 0.0);
+        assert!(sidebar.actions().contains(&SidebarAction::HideSelected));
+        assert!(sidebar.flags[0].is_hidden());
+
+        click_painted_label(&ctx, &mut sidebar, "Clear Labels", 1.0);
+        assert!(sidebar.actions().contains(&SidebarAction::ClearLabels));
+        for f in sidebar.flags() {
+            assert!(!f.is_labeled());
         }
     }
 

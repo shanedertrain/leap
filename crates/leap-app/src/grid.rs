@@ -148,7 +148,7 @@ pub struct Grid {
     /// Per-row state badges (excluded/hidden/labeled) used by the gutter.
     pub row_states: Vec<RowStateFlags>,
     /// Pending header-menu actions, drained via [`Grid::take_header_actions`].
-    pending_header_actions: Vec<GridHeaderAction>,
+    pub pending_header_actions: Vec<GridHeaderAction>,
 }
 
 impl Grid {
@@ -509,7 +509,7 @@ impl Grid {
                         egui::FontId::monospace(10.0),
                         index_color,
                     );
-                    let mut badge_x = resp.rect.left() + 38.0;
+                    let mut badge_x = resp.rect.left() + 46.0;
                     if let Some(f) = row_state {
                         if f.is_excluded() {
                             painter.text(
@@ -541,8 +541,18 @@ impl Grid {
                             );
                         }
                     }
-                    // Excluded rows: light horizontal strikethrough + dimming.
+                    // Excluded rows: muted left accent, light horizontal
+                    // strikethrough and dimmed text so they read instantly in
+                    // both Light and Dark themes.
                     if is_excluded {
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(
+                                resp.rect.left_top(),
+                                egui::vec2(3.0, ROW_HEIGHT),
+                            ),
+                            egui::CornerRadius::ZERO,
+                            muted_red.linear_multiply(0.85),
+                        );
                         painter.line_segment(
                             [
                                 egui::pos2(resp.rect.left() + 2.0, resp.rect.center().y),
@@ -1068,6 +1078,152 @@ mod tests {
         assert!(grid.frame_stats.rows_rendered >= 1);
         let texts = painted_text(&output);
         assert_eq!(texts.iter().filter(|(t, _, _)| t == "X").count(), 1);
+    }
+
+    fn painted_text_center(output: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str, found: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, needle, found);
+                    }
+                }
+                egui::Shape::Text(text) => {
+                    if text.galley.text() == needle {
+                        let size = text.galley.size();
+                        *found = Some(text.pos + egui::vec2(size.x * 0.5, size.y * 0.5));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in &output.shapes {
+            walk(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn click_at(ctx: &egui::Context, grid: &mut Grid, pos: egui::Pos2, tick: f64) {
+        let press = vec![egui::Event::PointerMoved(pos), pointer_button(pos, true)];
+        let release = vec![pointer_button(pos, false)];
+        headless_frame_with_events(ctx, grid, screen(), tick, press);
+        headless_frame_with_events(ctx, grid, screen(), tick + 0.1, release);
+    }
+
+    fn pointer_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    #[test]
+    fn clickable_header_menu_emits_grid_header_actions_via_widget_path() {
+        let ctx = egui::Context::default();
+        let mut grid = Grid::new(synthetic_grid(20));
+
+        // First frame paints the header affordances; the compact menu button
+        // for column 0 carries the "v" label.
+        let out = headless_frame(&ctx, &mut grid, screen(), 0.0);
+        let menu_pos = painted_text_center(&out, "v")
+            .expect("each column header must expose a clickable menu button");
+        click_at(&ctx, &mut grid, menu_pos, 0.5);
+
+        // The opened popup paints the header menu entries.
+        let out = headless_frame(&ctx, &mut grid, screen(), 1.0);
+        let item = painted_text_center(&out, "Sort Ascending")
+            .expect("header menu must offer Sort Ascending");
+        click_at(&ctx, &mut grid, item, 1.5);
+
+        let actions = grid.take_header_actions();
+        assert!(
+            actions.contains(&GridHeaderAction::SortAsc(0)),
+            "clicking Sort Ascending must queue SortAsc(0), got {actions:?}"
+        );
+        assert!(grid.take_header_actions().is_empty(), "queue must drain");
+    }
+
+    #[test]
+    fn right_click_header_opens_context_menu_offering_every_header_action() {
+        let ctx = egui::Context::default();
+        let mut grid = Grid::new(synthetic_grid(5));
+        let out = headless_frame(&ctx, &mut grid, screen(), 0.0);
+        // The header text starts just right of the modeling-type indicator dot.
+        let header = painted_text_center(&out, "x  continuous  unit")
+            .expect("column header text must be painted");
+        let events = vec![
+            egui::Event::PointerMoved(header),
+            egui::Event::PointerButton {
+                pos: header,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+            egui::Event::PointerButton {
+                pos: header,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            },
+        ];
+        headless_frame_with_events(&ctx, &mut grid, screen(), 0.1, events);
+        let out = headless_frame(&ctx, &mut grid, screen(), 0.2);
+        for entry in [
+            "Sort Ascending",
+            "Sort Descending",
+            "Clear Sort",
+            "Cycle Modeling Type",
+            "Add Formula Column...",
+        ] {
+            assert!(
+                painted_text_center(&out, entry).is_some(),
+                "context menu must paint {entry:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn header_paints_color_coded_modeling_indicator_per_column() {
+        let ctx = egui::Context::default();
+        let mut grid = Grid::new(synthetic_grid(5));
+        for dark in [false, true] {
+            let output = frame_with_visuals(&ctx, &mut grid, dark);
+            let expected = [
+                if dark { egui::Color32::from_rgb(64, 200, 190) } else { egui::Color32::from_rgb(0, 120, 112) },
+                if dark { egui::Color32::from_rgb(205, 150, 255) } else { egui::Color32::from_rgb(95, 40, 160) },
+            ];
+            let mut circles = Vec::new();
+            collect_circles(&output.shapes, &mut circles);
+            for color in expected {
+                assert!(
+                    circles.iter().any(|(_, c)| *c == color),
+                    "header must paint a modeling-type indicator in {color:?} (dark={dark})"
+                );
+            }
+        }
+    }
+
+    fn collect_circles(
+        clipped: &[egui::epaint::ClippedShape],
+        out: &mut Vec<(egui::Pos2, egui::Color32)>,
+    ) {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Pos2, egui::Color32)>) {
+            match shape {
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, out);
+                    }
+                }
+                egui::Shape::Circle(c) => out.push((c.center, c.fill)),
+                _ => {}
+            }
+        }
+        for clip in clipped {
+            walk(&clip.shape, out);
+        }
     }
 
     #[test]
