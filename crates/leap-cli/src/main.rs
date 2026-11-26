@@ -6,6 +6,7 @@
 //! - `leap export-svg <file> --x <col> --y <col> --out <file.svg> [--selected <ids>]`
 //! - `leap project save <input> --out <proj.leap>`
 //! - `leap project open <proj.leap>`
+//! - `leap workspace inspect <file.leapw>`
 //!
 //! Subcommands (G4):
 //! - `leap ttest <file> --mode one|two|paired --column <col>|--a <col> --b <col> ...`
@@ -160,6 +161,11 @@ enum Command {
     Project {
         #[command(subcommand)]
         cmd: ProjectCommand,
+    },
+    /// Inspect a `.leapw` workspace file.
+    Workspace {
+        #[command(subcommand)]
+        cmd: WorkspaceCommand,
     },
     /// Exact t-test (one-sample, two-sample or paired).
     Ttest {
@@ -818,6 +824,15 @@ enum ProjectCommand {
     },
     /// Print a JSON summary of an existing `.leap` project.
     Open { project: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum WorkspaceCommand {
+    /// Print a JSON summary of a `.leapw` workspace file.
+    Inspect {
+        /// Path to the `.leapw` workspace file.
+        path: PathBuf,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1557,6 +1572,340 @@ fn cmd_project_open(project_dir: &Path) -> Result<String, leap_core::LeapError> 
         "selections": selections,
         "analyses": analyses,
     });
+    Ok(json_output(&summary, false))
+}
+
+const WORKSPACE_FORMAT: &str = "leap-workspace";
+const WORKSPACE_SCHEMA_VERSION: u64 = 1;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WorkspaceRowStateCounts {
+    selected: usize,
+    excluded: usize,
+    hidden: usize,
+    labeled: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ResolvedWorkspaceDataset {
+    kind: String,
+    dataset_path: Option<String>,
+    resolved_path: Option<String>,
+    exists: bool,
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn resolve_workspace_dataset(
+    ws_path: &Path,
+    dataset: &serde_json::Map<String, serde_json::Value>,
+) -> Result<ResolvedWorkspaceDataset, leap_core::LeapError> {
+    let kind = dataset
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            leap_core::LeapError::InvalidInput(
+                "missing or non-string \"dataset.kind\" field (expected \"file\" or \"demo\")"
+                    .into(),
+            )
+        })?;
+
+    match kind {
+        "demo" => Ok(ResolvedWorkspaceDataset {
+            kind: "demo".to_string(),
+            dataset_path: None,
+            resolved_path: None,
+            exists: true,
+        }),
+        "file" => {
+            let stored_path = dataset
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty());
+            let fallback_absolute = dataset
+                .get("fallback_absolute")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty());
+            let base_dir = ws_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+
+            let (resolved_path, exists) = match stored_path {
+                Some(primary_str) => {
+                    let raw_primary = base_dir.join(primary_str);
+                    let norm_primary = normalize_path(&raw_primary);
+                    if raw_primary.exists() {
+                        let display = if norm_primary.exists() {
+                            norm_primary
+                        } else {
+                            raw_primary
+                        };
+                        (Some(display.to_string_lossy().into_owned()), true)
+                    } else if let Some(fb_str) = fallback_absolute {
+                        let raw_fb = PathBuf::from(fb_str);
+                        let norm_fb = normalize_path(&raw_fb);
+                        if raw_fb.exists() {
+                            let display = if norm_fb.exists() { norm_fb } else { raw_fb };
+                            (Some(display.to_string_lossy().into_owned()), true)
+                        } else {
+                            (Some(norm_primary.to_string_lossy().into_owned()), false)
+                        }
+                    } else {
+                        (Some(norm_primary.to_string_lossy().into_owned()), false)
+                    }
+                }
+                None => match fallback_absolute {
+                    Some(fb_str) => {
+                        let raw_fb = PathBuf::from(fb_str);
+                        let norm_fb = normalize_path(&raw_fb);
+                        let exists = raw_fb.exists();
+                        let display = if exists && !norm_fb.exists() {
+                            raw_fb
+                        } else {
+                            norm_fb
+                        };
+                        (Some(display.to_string_lossy().into_owned()), exists)
+                    }
+                    None => (None, false),
+                },
+            };
+
+            Ok(ResolvedWorkspaceDataset {
+                kind: "file".to_string(),
+                dataset_path: stored_path.map(str::to_string),
+                resolved_path,
+                exists,
+            })
+        }
+        other => Err(leap_core::LeapError::InvalidInput(format!(
+            "unsupported dataset kind {other:?} (expected \"file\" or \"demo\")"
+        ))),
+    }
+}
+
+fn count_row_state_array(items: &[serde_json::Value]) -> WorkspaceRowStateCounts {
+    let mut counts = WorkspaceRowStateCounts::default();
+    for item in items {
+        if item.get("selected").and_then(serde_json::Value::as_bool) == Some(true) {
+            counts.selected += 1;
+        }
+        if item.get("excluded").and_then(serde_json::Value::as_bool) == Some(true) {
+            counts.excluded += 1;
+        }
+        if item.get("hidden").and_then(serde_json::Value::as_bool) == Some(true) {
+            counts.hidden += 1;
+        }
+        if item.get("labeled").and_then(serde_json::Value::as_bool) == Some(true) {
+            counts.labeled += 1;
+        }
+    }
+    counts
+}
+
+fn count_row_state_field(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> usize {
+    match map.get(key) {
+        Some(serde_json::Value::Array(items)) => items.len(),
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn summarize_row_states(
+    value: Option<&serde_json::Value>,
+) -> Result<WorkspaceRowStateCounts, leap_core::LeapError> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(WorkspaceRowStateCounts::default()),
+        Some(serde_json::Value::Array(items)) => Ok(count_row_state_array(items)),
+        Some(serde_json::Value::Object(map)) => {
+            if let Some(serde_json::Value::Array(flags)) = map.get("flags") {
+                Ok(count_row_state_array(flags))
+            } else {
+                Ok(WorkspaceRowStateCounts {
+                    selected: count_row_state_field(map, "selected"),
+                    excluded: count_row_state_field(map, "excluded"),
+                    hidden: count_row_state_field(map, "hidden"),
+                    labeled: count_row_state_field(map, "labeled"),
+                })
+            }
+        }
+        Some(_) => Err(leap_core::LeapError::InvalidInput(
+            "\"row_states\" field must be a JSON array or object".into(),
+        )),
+    }
+}
+
+fn cmd_workspace_inspect(path: &Path) -> Result<String, leap_core::LeapError> {
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        leap_core::LeapError::InvalidInput(format!(
+            "cannot read workspace file {}: {e}",
+            path.display()
+        ))
+    })?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+        leap_core::LeapError::Parse(format!("invalid workspace JSON in {}: {e}", path.display()))
+    })?;
+    let Some(root) = parsed.as_object() else {
+        return Err(leap_core::LeapError::InvalidInput(
+            "workspace root must be a JSON object".into(),
+        ));
+    };
+
+    match root.get("format").and_then(serde_json::Value::as_str) {
+        Some(WORKSPACE_FORMAT) => {}
+        Some(other) => {
+            return Err(leap_core::LeapError::InvalidInput(format!(
+                "unsupported workspace format {other:?} (expected {WORKSPACE_FORMAT:?})"
+            )));
+        }
+        None => {
+            return Err(leap_core::LeapError::InvalidInput(format!(
+                "missing or non-string \"format\" field (expected {WORKSPACE_FORMAT:?})"
+            )));
+        }
+    }
+
+    match root.get("schema_version").and_then(serde_json::Value::as_u64) {
+        Some(WORKSPACE_SCHEMA_VERSION) => {}
+        Some(other) => {
+            return Err(leap_core::LeapError::InvalidInput(format!(
+                "unsupported workspace schema_version {other} (expected {WORKSPACE_SCHEMA_VERSION})"
+            )));
+        }
+        None => {
+            return Err(leap_core::LeapError::InvalidInput(format!(
+                "missing or invalid \"schema_version\" field (expected {WORKSPACE_SCHEMA_VERSION})"
+            )));
+        }
+    }
+
+    let Some(dataset) = root.get("dataset").and_then(serde_json::Value::as_object) else {
+        return Err(leap_core::LeapError::InvalidInput(
+            "missing or invalid \"dataset\" object".into(),
+        ));
+    };
+    let dataset_info = resolve_workspace_dataset(path, dataset)?;
+
+    let (report_count, report_platforms) = match root.get("reports") {
+        None | Some(serde_json::Value::Null) => (0usize, Vec::new()),
+        Some(serde_json::Value::Array(items)) => {
+            let platforms = items
+                .iter()
+                .filter_map(|item| {
+                    item.get("platform")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| item.get("kind").and_then(serde_json::Value::as_str))
+                        .or_else(|| item.as_str())
+                        .map(str::to_string)
+                })
+                .collect::<Vec<_>>();
+            (items.len(), platforms)
+        }
+        Some(_) => {
+            return Err(leap_core::LeapError::InvalidInput(
+                "\"reports\" field must be a JSON array".into(),
+            ));
+        }
+    };
+
+    let graph_builder_open = root
+        .get("graph_builder")
+        .and_then(|gb| gb.get("open"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+
+    let formula_count = match root.get("formulas") {
+        None | Some(serde_json::Value::Null) => 0usize,
+        Some(serde_json::Value::Array(items)) => items.len(),
+        Some(_) => {
+            return Err(leap_core::LeapError::InvalidInput(
+                "\"formulas\" field must be a JSON array".into(),
+            ));
+        }
+    };
+
+    let script_count = match root.get("sidebar").and_then(|s| s.get("scripts")) {
+        None | Some(serde_json::Value::Null) => 0usize,
+        Some(serde_json::Value::Array(items)) => items.len(),
+        Some(_) => {
+            return Err(leap_core::LeapError::InvalidInput(
+                "\"sidebar.scripts\" field must be a JSON array".into(),
+            ));
+        }
+    };
+
+    let row_states = summarize_row_states(root.get("row_states"))?;
+
+    let profile = root
+        .get("workspace")
+        .and_then(|w| w.get("profile"))
+        .and_then(serde_json::Value::as_str);
+
+    let mut summary = serde_json::json!({
+        "workspace": path.to_string_lossy().to_string(),
+        "format": WORKSPACE_FORMAT,
+        "schema_version": WORKSPACE_SCHEMA_VERSION,
+        "dataset_kind": dataset_info.kind,
+        "dataset_path": dataset_info.dataset_path,
+        "resolved_dataset_path": dataset_info.resolved_path,
+        "dataset_exists": dataset_info.exists,
+        "report_count": report_count,
+        "report_platforms": report_platforms,
+        "graph_builder_open": graph_builder_open,
+        "formula_count": formula_count,
+        "script_count": script_count,
+        "row_states": {
+            "selected": row_states.selected,
+            "excluded": row_states.excluded,
+            "hidden": row_states.hidden,
+            "labeled": row_states.labeled,
+        },
+        "profile": profile,
+    });
+    if let Some(map) = summary.as_object_mut() {
+        if let Some(expected_rows) = dataset
+            .get("expected_rows")
+            .and_then(serde_json::Value::as_u64)
+        {
+            map.insert("expected_rows".into(), serde_json::json!(expected_rows));
+        }
+        if let Some(expected_columns) = dataset.get("expected_columns") {
+            if expected_columns.is_u64() || expected_columns.is_array() {
+                map.insert("expected_columns".into(), expected_columns.clone());
+            }
+        }
+    }
     Ok(json_output(&summary, false))
 }
 
@@ -5140,6 +5489,9 @@ fn run() -> Result<String, leap_core::LeapError> {
             ProjectCommand::Save { input, out } => cmd_project_save(&input, &out),
             ProjectCommand::Open { project } => cmd_project_open(&project),
         },
+        Command::Workspace { cmd } => match cmd {
+            WorkspaceCommand::Inspect { path } => cmd_workspace_inspect(&path),
+        },
         Command::Ttest { file, mode, column, a, b, mu0, alpha, alternative, equal_var } => {
             cmd_ttest(&file, &mode, column.as_deref(), a.as_deref(), b.as_deref(), mu0, alpha, &alternative, equal_var)
         }
@@ -5310,5 +5662,54 @@ mod tests {
         assert_eq!(num(f64::NAN), serde_json::Value::Null);
         assert_eq!(num(f64::INFINITY), serde_json::Value::Null);
         assert_eq!(num(1.5), serde_json::json!(1.5));
+    }
+
+    #[test]
+    fn normalize_path_collapses_parent_and_current_dirs() {
+        assert_eq!(
+            normalize_path(Path::new("/tmp/work/sub/../data/./sample.csv")),
+            PathBuf::from("/tmp/work/data/sample.csv")
+        );
+        assert_eq!(
+            normalize_path(Path::new("./../data/sample.csv")),
+            PathBuf::from("../data/sample.csv")
+        );
+        assert_eq!(normalize_path(Path::new(".")), PathBuf::from("."));
+    }
+
+    #[test]
+    fn summarize_row_states_handles_array_and_object_shapes() {
+        let dense = serde_json::json!([
+            { "selected": true, "excluded": false, "hidden": false, "labeled": true },
+            { "selected": false, "excluded": true, "hidden": true, "labeled": false },
+            { "selected": true, "excluded": false, "hidden": true, "labeled": true }
+        ]);
+        assert_eq!(
+            summarize_row_states(Some(&dense)).unwrap(),
+            WorkspaceRowStateCounts {
+                selected: 2,
+                excluded: 1,
+                hidden: 2,
+                labeled: 2,
+            }
+        );
+
+        let sparse = serde_json::json!({
+            "selected": [0, 2],
+            "excluded": [1],
+            "hidden": [1, 2],
+            "labeled": [0, 2]
+        });
+        assert_eq!(
+            summarize_row_states(Some(&sparse)).unwrap(),
+            WorkspaceRowStateCounts {
+                selected: 2,
+                excluded: 1,
+                hidden: 2,
+                labeled: 2,
+            }
+        );
+
+        assert!(summarize_row_states(Some(&serde_json::json!("bad"))).is_err());
     }
 }

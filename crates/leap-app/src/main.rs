@@ -31,7 +31,7 @@ fn print_help() {
          Usage: leap-desktop [OPTIONS]\n\n\
          Options:\n  \
            --demo                  Load the built-in engineering demo dataset on startup\n  \
-           --open <PATH>           Open a CSV, Parquet, or .leap project on startup\n  \
+           --open <PATH>           Open a .leapw workspace, CSV, Parquet, or .leap project on startup\n  \
            --script <JSON>         Drive the live UI via a deterministic scenario JSON\n  \
            --record-frames <DIR>   Save lossless PNG frames to DIR for ffmpeg video export\n  \
            --record-every <N>      Capture every Nth frame when recording (default: 1)\n  \
@@ -129,6 +129,8 @@ fn main() -> eframe::Result<()> {
     if let Some(ref path) = args.open_path {
         let res = if path.is_dir() {
             app.reopen_project(path)
+        } else if leap_app::session::is_workspace_file(path) {
+            app.open_workspace(path)
         } else {
             app.import_file(path).map(|_| ())
         };

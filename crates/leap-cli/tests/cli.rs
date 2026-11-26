@@ -463,3 +463,223 @@ fn fit_ols_parquet_parity() {
     let coefs = out["coefficients"].as_array().unwrap();
     assert_close(coefs[1]["estimate"].as_f64().unwrap(), b1, 1e-10, "b_x1 (parquet)");
 }
+
+// ---------------------------------------------------------------------------
+// workspace inspect (.leapw)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn workspace_inspect_valid_relative_dataset() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let ws_dir = dir.path().join("workspaces");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let csv = data_dir.join("sample.csv");
+    write_csv(&csv, &sample_csv_text());
+
+    let ws_path = ws_dir.join("study.leapw");
+    let doc = serde_json::json!({
+        "format": "leap-workspace",
+        "schema_version": 1,
+        "workspace": {
+            "profile": "ClassicWorkbench"
+        },
+        "dataset": {
+            "kind": "file",
+            "path": "../data/sample.csv",
+            "fallback_absolute": csv.to_str().unwrap(),
+            "expected_rows": 12,
+            "expected_columns": 3
+        },
+        "reports": [
+            { "id": 1, "platform": "Distribution", "title": "Distribution of y" },
+            { "id": 2, "platform": "FitYByX", "title": "Fit y by x1" }
+        ],
+        "graph_builder": {
+            "open": true,
+            "x": "x1",
+            "y": "y"
+        },
+        "formulas": [
+            { "name": "z", "expression": "x1 + x2" },
+            { "name": "y_centered", "expression": "y - 2.0" }
+        ],
+        "sidebar": {
+            "scripts": [
+                { "id": "s1", "name": "Distribution y" },
+                { "id": "s2", "name": "OLS y ~ x1 + x2" },
+                { "id": "s3", "name": "Graph Builder" }
+            ]
+        },
+        "row_states": [
+            { "selected": true, "excluded": false, "hidden": false, "labeled": true },
+            { "selected": false, "excluded": true, "hidden": true, "labeled": false },
+            { "selected": true, "excluded": false, "hidden": false, "labeled": false },
+            { "selected": false, "excluded": true, "hidden": false, "labeled": true }
+        ]
+    });
+    std::fs::write(&ws_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+    let out = run_ok(&["workspace", "inspect", ws_path.to_str().unwrap()]);
+    assert_eq!(out["workspace"], ws_path.to_str().unwrap());
+    assert_eq!(out["format"], "leap-workspace");
+    assert_eq!(out["schema_version"], 1);
+    assert_eq!(out["dataset_kind"], "file");
+    assert_eq!(out["dataset_path"], "../data/sample.csv");
+    assert_eq!(out["resolved_dataset_path"], csv.to_str().unwrap());
+    assert_eq!(out["dataset_exists"], true);
+    assert_eq!(out["report_count"], 2);
+    assert_eq!(
+        out["report_platforms"],
+        serde_json::json!(["Distribution", "FitYByX"])
+    );
+    assert_eq!(out["graph_builder_open"], true);
+    assert_eq!(out["formula_count"], 2);
+    assert_eq!(out["script_count"], 3);
+    assert_eq!(out["row_states"]["selected"], 2);
+    assert_eq!(out["row_states"]["excluded"], 2);
+    assert_eq!(out["row_states"]["hidden"], 1);
+    assert_eq!(out["row_states"]["labeled"], 2);
+    assert_eq!(out["profile"], "ClassicWorkbench");
+}
+
+#[test]
+fn workspace_inspect_missing_dataset_reports_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_dir = dir.path().join("workspaces");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let ws_path = ws_dir.join("missing_data.leapw");
+    let doc = serde_json::json!({
+        "format": "leap-workspace",
+        "schema_version": 1,
+        "dataset": {
+            "kind": "file",
+            "path": "../data/does_not_exist.csv",
+            "fallback_absolute": "/nonexistent/fallback/does_not_exist.csv",
+            "expected_rows": 100,
+            "expected_columns": 4
+        },
+        "reports": [],
+        "formulas": [],
+        "sidebar": { "scripts": [] },
+        "row_states": []
+    });
+    std::fs::write(&ws_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+    let out = run_ok(&["workspace", "inspect", ws_path.to_str().unwrap()]);
+    assert_eq!(out["format"], "leap-workspace");
+    assert_eq!(out["schema_version"], 1);
+    assert_eq!(out["dataset_kind"], "file");
+    assert_eq!(out["dataset_path"], "../data/does_not_exist.csv");
+    assert_eq!(
+        out["resolved_dataset_path"],
+        dir.path().join("data/does_not_exist.csv").to_str().unwrap()
+    );
+    assert_eq!(out["dataset_exists"], false);
+    assert_eq!(out["report_count"], 0);
+    assert_eq!(out["graph_builder_open"], false);
+    assert_eq!(out["formula_count"], 0);
+    assert_eq!(out["script_count"], 0);
+    assert_eq!(out["row_states"]["selected"], 0);
+    assert_eq!(out["row_states"]["excluded"], 0);
+    assert_eq!(out["row_states"]["hidden"], 0);
+    assert_eq!(out["row_states"]["labeled"], 0);
+}
+
+#[test]
+fn workspace_inspect_falls_back_to_absolute_and_supports_demo() {
+    let dir = tempfile::tempdir().unwrap();
+    let backup_csv = dir.path().join("backup.csv");
+    write_csv(&backup_csv, &sample_csv_text());
+
+    let ws_fallback = dir.path().join("fallback.leapw");
+    let fallback_doc = serde_json::json!({
+        "format": "leap-workspace",
+        "schema_version": 1,
+        "dataset": {
+            "kind": "file",
+            "path": "../moved/missing.csv",
+            "fallback_absolute": backup_csv.to_str().unwrap()
+        }
+    });
+    std::fs::write(
+        &ws_fallback,
+        serde_json::to_string_pretty(&fallback_doc).unwrap(),
+    )
+    .unwrap();
+
+    let out = run_ok(&["workspace", "inspect", ws_fallback.to_str().unwrap()]);
+    assert_eq!(out["dataset_kind"], "file");
+    assert_eq!(out["dataset_path"], "../moved/missing.csv");
+    assert_eq!(out["resolved_dataset_path"], backup_csv.to_str().unwrap());
+    assert_eq!(out["dataset_exists"], true);
+
+    let ws_demo = dir.path().join("demo.leapw");
+    let demo_doc = serde_json::json!({
+        "format": "leap-workspace",
+        "schema_version": 1,
+        "workspace": { "profile": "ModernDocked" },
+        "dataset": { "kind": "demo" }
+    });
+    std::fs::write(&ws_demo, serde_json::to_string_pretty(&demo_doc).unwrap()).unwrap();
+
+    let demo_out = run_ok(&["workspace", "inspect", ws_demo.to_str().unwrap()]);
+    assert_eq!(demo_out["dataset_kind"], "demo");
+    assert!(demo_out["dataset_path"].is_null());
+    assert!(demo_out["resolved_dataset_path"].is_null());
+    assert_eq!(demo_out["dataset_exists"], true);
+    assert_eq!(demo_out["profile"], "ModernDocked");
+}
+
+#[test]
+fn workspace_inspect_rejects_corrupt_wrong_format_and_unsupported_version() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Corrupt JSON
+    let corrupt = dir.path().join("corrupt.leapw");
+    std::fs::write(&corrupt, "{ not valid json").unwrap();
+    let (code, _stdout, stderr) = run_leap(&["workspace", "inspect", corrupt.to_str().unwrap()]);
+    assert_ne!(code, 0);
+    assert!(stderr.contains("error:"), "stderr={stderr}");
+
+    // Wrong format
+    let wrong_fmt = dir.path().join("wrong_format.leapw");
+    std::fs::write(
+        &wrong_fmt,
+        serde_json::json!({
+            "format": "other-format",
+            "schema_version": 1,
+            "dataset": { "kind": "demo" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (code, _stdout, stderr) = run_leap(&["workspace", "inspect", wrong_fmt.to_str().unwrap()]);
+    assert_ne!(code, 0);
+    assert!(stderr.contains("unsupported workspace format"), "stderr={stderr}");
+
+    // Unsupported schema_version
+    let bad_ver = dir.path().join("bad_version.leapw");
+    std::fs::write(
+        &bad_ver,
+        serde_json::json!({
+            "format": "leap-workspace",
+            "schema_version": 99,
+            "dataset": { "kind": "demo" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (code, _stdout, stderr) = run_leap(&["workspace", "inspect", bad_ver.to_str().unwrap()]);
+    assert_ne!(code, 0);
+    assert!(stderr.contains("unsupported workspace schema_version"), "stderr={stderr}");
+
+    // Missing file
+    let missing = dir.path().join("nope.leapw");
+    let (code, _stdout, stderr) = run_leap(&["workspace", "inspect", missing.to_str().unwrap()]);
+    assert_ne!(code, 0);
+    assert!(stderr.contains("error:"), "stderr={stderr}");
+}

@@ -49,6 +49,8 @@ impl ThemeMode {
 pub enum MenuAction {
     LoadDemoData,
     ImportFile,
+    SaveWorkspace,
+    SaveWorkspaceAs,
     Distribution,
     FitYByX,
     FitModel,
@@ -108,6 +110,8 @@ impl MenuAction {
         match self {
             MenuAction::LoadDemoData => "Ctrl+Shift+D",
             MenuAction::ImportFile => "Ctrl+O",
+            MenuAction::SaveWorkspace => "Ctrl+S",
+            MenuAction::SaveWorkspaceAs => "Ctrl+Alt+W",
             MenuAction::Distribution => "Ctrl+D",
             MenuAction::FitYByX => "Ctrl+F",
             MenuAction::FitModel => "Ctrl+M",
@@ -163,6 +167,8 @@ impl MenuAction {
         let key = match self {
             MenuAction::LoadDemoData => Some((Key::D, Modifiers::CTRL | Modifiers::SHIFT)),
             MenuAction::ImportFile => Some((Key::O, Modifiers::CTRL)),
+            MenuAction::SaveWorkspace => Some((Key::S, Modifiers::CTRL)),
+            MenuAction::SaveWorkspaceAs => Some((Key::W, Modifiers::CTRL | Modifiers::ALT)),
             MenuAction::Distribution => Some((Key::D, Modifiers::CTRL)),
             MenuAction::FitYByX => Some((Key::F, Modifiers::CTRL)),
             MenuAction::FitModel => Some((Key::M, Modifiers::CTRL)),
@@ -220,7 +226,9 @@ impl MenuAction {
     fn label(self) -> &'static str {
         match self {
             MenuAction::LoadDemoData => "Load Demo Dataset",
-            MenuAction::ImportFile => "Import CSV / Parquet...",
+            MenuAction::ImportFile => "Open Workspace / Data...",
+            MenuAction::SaveWorkspace => "Save Workspace",
+            MenuAction::SaveWorkspaceAs => "Save Workspace As...",
             MenuAction::Distribution => "Distribution",
             MenuAction::FitYByX => "Fit Y by X",
             MenuAction::FitModel => "Fit Model",
@@ -469,6 +477,8 @@ impl MenuEntry {
 const FILE_MENU: &[MenuEntry] = &[
     MenuEntry::new(MenuAction::LoadDemoData),
     MenuEntry::new(MenuAction::ImportFile),
+    MenuEntry::new(MenuAction::SaveWorkspace),
+    MenuEntry::new(MenuAction::SaveWorkspaceAs),
     MenuEntry::new(MenuAction::ExportCsv),
     MenuEntry::new(MenuAction::PluginsExtensions),
 ];
@@ -545,7 +555,9 @@ pub const SHORTCUT_REFERENCE_CLASSIC: &[(&str, &str, &str)] = &[
     ("Engineering Workbenches", "Ctrl+Alt+Shift+M / L / X", "Reliability: Kaplan-Meier / Life Test / Cox-ALT"),
     ("Engineering Workbenches", "Ctrl+Alt+Shift+N / S / B", "Advanced: Mixed Models / Time Series-DSP / Bayesian"),
     ("Engineering Workbenches", "Ctrl+Alt+Shift+E", "Plugins & Extensions"),
-    ("File & Tables", "Ctrl+O", "Import CSV / Parquet"),
+    ("File & Tables", "Ctrl+O", "Open Workspace (.leapw) / CSV / Parquet"),
+    ("File & Tables", "Ctrl+S", "Save Workspace (.leapw, relative data ref)"),
+    ("File & Tables", "Ctrl+Alt+W", "Save Workspace As... (.leapw)"),
     ("File & Tables", "Ctrl+Shift+D", "Load Demo Dataset"),
     ("File & Tables", "Ctrl+Shift+S", "Export CSV"),
     ("File & Tables", "Ctrl+Alt+L", "New Formula Column"),
@@ -586,7 +598,9 @@ pub const SHORTCUT_REFERENCE_MODERN: &[(&str, &str, &str)] = &[
     ("Analyses & Drawers", "Ctrl+Alt+Shift+C / K / G", "Quality Drawer: SPC / Capability / Gage R&R"),
     ("Analyses & Drawers", "Ctrl+Alt+Shift+M / L / X", "Reliability Drawer: KM / Life Test / Cox-ALT"),
     ("Analyses & Drawers", "Ctrl+Alt+Shift+N / S / B", "Advanced Drawer: Mixed / Time Series-DSP / Bayes"),
-    ("File & Tables", "Ctrl+O", "Import CSV / Parquet"),
+    ("File & Tables", "Ctrl+O", "Open Workspace (.leapw) / CSV / Parquet"),
+    ("File & Tables", "Ctrl+S", "Save Workspace (.leapw, relative data ref)"),
+    ("File & Tables", "Ctrl+Alt+W", "Save Workspace As... (.leapw)"),
     ("File & Tables", "Ctrl+Shift+D", "Load Demo Dataset"),
     ("File & Tables", "Ctrl+Shift+S", "Export CSV"),
     ("File & Tables", "Ctrl+Alt+L", "New Formula Column"),
@@ -632,6 +646,8 @@ pub const QUICK_SEARCH_ACTIONS: &[MenuAction] = &[
     MenuAction::FormulaColumn,
     MenuAction::SummaryTable,
     MenuAction::ImportFile,
+    MenuAction::SaveWorkspace,
+    MenuAction::SaveWorkspaceAs,
     MenuAction::ExportCsv,
     MenuAction::LoadDemoData,
     MenuAction::RowsSelectAll,
@@ -895,6 +911,8 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
         for &action in &[
             MenuAction::LoadDemoData,
             MenuAction::ImportFile,
+            MenuAction::SaveWorkspace,
+            MenuAction::SaveWorkspaceAs,
             MenuAction::ExportCsv,
             MenuAction::Distribution,
             MenuAction::FitYByX,
@@ -987,6 +1005,7 @@ pub fn render_quick_toolbar(
         ui.separator();
         let quick: &[(&str, MenuAction)] = &[
             ("Open", MenuAction::ImportFile),
+            ("Save", MenuAction::SaveWorkspace),
             ("Demo", MenuAction::LoadDemoData),
         ];
         for &(label, action) in quick {
@@ -1282,7 +1301,9 @@ mod tests {
                 FILE_MENU,
                 &[
                     ("Load Demo Dataset", MenuAction::LoadDemoData),
-                    ("Import CSV / Parquet...", MenuAction::ImportFile),
+                    ("Open Workspace / Data...", MenuAction::ImportFile),
+                    ("Save Workspace", MenuAction::SaveWorkspace),
+                    ("Save Workspace As...", MenuAction::SaveWorkspaceAs),
                     ("Export CSV...", MenuAction::ExportCsv),
                     ("Plugins & Extensions", MenuAction::PluginsExtensions),
                 ],

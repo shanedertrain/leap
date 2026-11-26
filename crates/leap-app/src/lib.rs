@@ -52,6 +52,7 @@ pub mod plugin_panel;
 pub mod quality_panel;
 pub mod reliability_panel;
 pub mod report;
+pub mod session;
 pub mod sidebar;
 pub mod timeseries_panel;
 pub mod workspace;
@@ -283,6 +284,19 @@ pub struct LeapApp {
     /// Keyboard Shortcuts reference modal (`F1` / `Ctrl+/`).
     shortcuts_open: bool,
     shortcuts_filter: String,
+    // ── Single-file `.leapw` workspace persistence ───────────────────────
+    /// True when the active table comes from the built-in `--demo` generator.
+    is_demo_dataset: bool,
+    /// Path of the currently associated `.leapw` workspace file (if saved/opened).
+    workspace_path: Option<PathBuf>,
+    save_workspace_open: bool,
+    save_workspace_input: String,
+    save_workspace_error: Option<String>,
+    missing_dataset_open: bool,
+    missing_dataset_workspace_path: Option<PathBuf>,
+    missing_dataset_doc: Option<session::WorkspaceFile>,
+    missing_dataset_input: String,
+    missing_dataset_error: Option<String>,
 }
 
 /// Stacking mode for open floating report windows.
@@ -420,6 +434,16 @@ impl LeapApp {
             quick_search_query: String::new(),
             shortcuts_open: false,
             shortcuts_filter: String::new(),
+            is_demo_dataset: false,
+            workspace_path: None,
+            save_workspace_open: false,
+            save_workspace_input: String::new(),
+            save_workspace_error: None,
+            missing_dataset_open: false,
+            missing_dataset_workspace_path: None,
+            missing_dataset_doc: None,
+            missing_dataset_input: String::new(),
+            missing_dataset_error: None,
         }
     }
 
@@ -641,6 +665,7 @@ impl LeapApp {
 
         self.dataset_id = format!("dataset-{}", &random_hex()[..8]);
         self.source_path = Some(path);
+        self.is_demo_dataset = false;
         self.rows = rows;
         self.ids = ids;
         self.columns = columns;
@@ -1222,6 +1247,7 @@ impl LeapApp {
         let _ = std::fs::remove_file(&csv_tmp);
         res?;
         self.source_path = Some(PathBuf::from("process_yield_demo.csv"));
+        self.is_demo_dataset = true;
         for col in &mut self.columns {
             match col.name.as_str() {
                 "temperature_c" => col.units = Units::new("C"),
@@ -2456,6 +2482,20 @@ impl LeapApp {
                 self.import_open = true;
                 self.import_error = None;
             }
+            MenuAction::SaveWorkspace => {
+                if let Some(path) = self.workspace_path.clone() {
+                    if let Err(e) = self.save_workspace(&path) {
+                        self.save_workspace_open = true;
+                        self.save_workspace_input = path.display().to_string();
+                        self.save_workspace_error = Some(e.to_string());
+                    }
+                } else {
+                    self.open_save_workspace_dialog();
+                }
+            }
+            MenuAction::SaveWorkspaceAs => {
+                self.open_save_workspace_dialog();
+            }
             MenuAction::Distribution => self.open_launch_dialog(AnalysisPlatform::Distribution),
             MenuAction::FitYByX => self.open_launch_dialog(AnalysisPlatform::FitYByX),
             MenuAction::FitModel => self.open_launch_dialog(AnalysisPlatform::FitModel),
@@ -2711,6 +2751,7 @@ impl LeapApp {
 
         self.dataset_id = project.dataset_id.clone();
         self.source_path = Some(path.to_path_buf());
+        self.is_demo_dataset = false;
         self.rows = rows;
         self.ids = ids;
         self.columns = columns;
@@ -2734,6 +2775,541 @@ impl LeapApp {
         self.sync_grid();
 
         Ok(())
+    }
+
+    // ── single-file `.leapw` workspace persistence (relative data ref) ────
+
+    /// Path of the currently saved/opened `.leapw` workspace file, if any.
+    pub fn workspace_path(&self) -> Option<&Path> {
+        self.workspace_path.as_deref()
+    }
+
+    /// Whether the Save Workspace modal is open.
+    pub fn is_save_workspace_open(&self) -> bool {
+        self.save_workspace_open
+    }
+
+    /// Whether the Locate Missing Dataset recovery modal is open.
+    pub fn is_missing_dataset_open(&self) -> bool {
+        self.missing_dataset_open
+    }
+
+    /// Open a `.leapw` workspace, a `.leap/` project directory, or a CSV/Parquet file.
+    pub fn open_any_path(&mut self, path: &Path) -> Result<(), LeapError> {
+        if path.is_dir() {
+            self.reopen_project(path)
+        } else if session::is_workspace_file(path) {
+            self.open_workspace(path)
+        } else {
+            self.import_file(path).map(|_| ())
+        }
+    }
+
+    fn open_save_workspace_dialog(&mut self) {
+        self.save_workspace_open = true;
+        self.save_workspace_error = None;
+        if let Some(ref existing) = self.workspace_path {
+            self.save_workspace_input = existing.display().to_string();
+        } else if self.is_demo_dataset {
+            self.save_workspace_input = "process_yield_demo.leapw".to_string();
+        } else if let Some(ref src) = self.source_path {
+            self.save_workspace_input = src.with_extension(session::WORKSPACE_EXTENSION).display().to_string();
+        } else {
+            self.save_workspace_input = "workspace.leapw".to_string();
+        }
+    }
+
+    /// Build a versioned `.leapw` workspace document referencing the active
+    /// dataset via a portable relative path from `target_workspace_path`.
+    pub fn build_workspace_file(
+        &self,
+        target_workspace_path: &Path,
+    ) -> Result<session::WorkspaceFile, LeapError> {
+        if self.rows.is_empty() {
+            return Err(LeapError::InvalidInput(
+                "nothing to save — no dataset loaded".to_string(),
+            ));
+        }
+        let mut dataset = if self.is_demo_dataset {
+            session::DatasetRef::demo(
+                self.dataset_label
+                    .clone()
+                    .or_else(|| Some("process_yield_demo.csv".to_string())),
+            )
+        } else if let Some(ref src) = self.source_path {
+            session::DatasetRef::from_paths(target_workspace_path, src)
+        } else {
+            return Err(LeapError::InvalidInput(
+                "active table has no backing file on disk — export to CSV first before saving a relative-reference .leapw workspace".to_string(),
+            ));
+        };
+        dataset.expected_rows = Some(self.rows.len());
+        // Record base column count (excluding derived formula columns re-evaluated on open).
+        let formula_names: std::collections::HashSet<&str> = self
+            .formula_columns
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let base_col_count = self
+            .columns
+            .iter()
+            .filter(|c| !formula_names.contains(c.name.as_str()))
+            .count();
+        dataset.expected_columns = Some(base_col_count);
+
+        let mut doc = session::WorkspaceFile::new(dataset);
+
+        // Column modeling-type & unit overrides.
+        doc.columns = self
+            .columns
+            .iter()
+            .map(|c| session::ColumnOverride {
+                name: c.name.clone(),
+                modeling_type: match c.modeling_type {
+                    ModelingType::Continuous => "continuous".to_string(),
+                    ModelingType::Nominal => "nominal".to_string(),
+                    ModelingType::Ordinal => "ordinal".to_string(),
+                },
+                units: c.units.0.clone(),
+            })
+            .collect();
+
+        // Derived formula column specs.
+        doc.formulas = self
+            .formula_columns
+            .iter()
+            .map(|(name, expression)| session::FormulaSpec {
+                name: name.clone(),
+                expression: expression.clone(),
+            })
+            .collect();
+
+        // Sort & filter views.
+        doc.sort_view = self.sort_view.as_ref().map(|(col, ord)| session::SortViewSpec {
+            column: col.clone(),
+            ascending: *ord == SortOrder::Ascending,
+        });
+        doc.filter_view = self.filter_view.as_ref().map(|(col, op, value)| session::FilterViewSpec {
+            column: col.clone(),
+            op: match op {
+                CmpOp::Gt => "gt",
+                CmpOp::Lt => "lt",
+                CmpOp::Gte => "ge",
+                CmpOp::Lte => "le",
+                CmpOp::Eq => "eq",
+                CmpOp::Ne => "ne",
+            }
+            .to_string(),
+            value: *value,
+        });
+
+        // Sparse row states keyed by stable row ID.
+        let mut rs = session::RowStatesSpec::default();
+        for (idx, flags) in self.row_states.iter().enumerate() {
+            let row_id = self.ids.get(idx).copied().unwrap_or(idx as u64);
+            if flags.is_selected() && !flags.is_excluded() {
+                rs.selected.push(row_id);
+            }
+            if flags.is_excluded() {
+                rs.excluded.push(row_id);
+            }
+            if flags.is_hidden() {
+                rs.hidden.push(row_id);
+            }
+            if flags.is_labeled() {
+                rs.labeled.push(row_id);
+            }
+            if let Some(color) = flags.color() {
+                rs.colors.push((row_id, color));
+            }
+            if let Some(marker) = flags.marker() {
+                rs.markers.push((row_id, marker));
+            }
+        }
+        doc.row_states = rs;
+
+        // Sidebar note and table scripts.
+        doc.sidebar = session::SidebarSpec {
+            note: self.sidebar.note.clone(),
+            scripts: self
+                .sidebar
+                .scripts
+                .iter()
+                .map(session::TableScriptSpec::from)
+                .collect(),
+        };
+
+        // Open floating analysis report windows & layout.
+        let mut focused_idx: Option<usize> = None;
+        for w in self.report_windows.iter().filter(|w| w.open) {
+            let Some(ref req) = w.launch_request else {
+                continue;
+            };
+            let platform_key = match w.platform {
+                AnalysisPlatform::Distribution => "distribution",
+                AnalysisPlatform::FitYByX => "fit_y_by_x",
+                AnalysisPlatform::FitModel => "fit_model",
+                AnalysisPlatform::Multivariate => "multivariate",
+                AnalysisPlatform::Contingency => "contingency",
+                _ => continue,
+            };
+            let out_idx = doc.reports.len();
+            if self.focused_report == Some(w.id) {
+                focused_idx = Some(out_idx);
+            }
+            doc.reports.push(session::ReportWindowSpec {
+                platform: platform_key.to_string(),
+                y: req.y.clone(),
+                x: req.x.clone(),
+                by: req.by.clone(),
+                weight: req.weight.clone(),
+                freq: req.freq.clone(),
+                show_ci_pi: w.show_ci_pi,
+                section_open: w.section_open.clone(),
+            });
+        }
+        doc.report_layout = match self.report_layout {
+            ReportLayout::Cascade => "cascade".to_string(),
+            ReportLayout::Tiled => "tiled".to_string(),
+        };
+        doc.focused_report_index = focused_idx;
+
+        // Interactive Graph Builder state.
+        doc.graph_builder = session::GraphBuilderSpec {
+            open: self.show_graph_builder,
+            x_col: self.graph_builder.x_col.clone(),
+            y_col: self.graph_builder.y_col.clone(),
+            color_col: self.graph_builder.color_col.clone(),
+            wrap_col: self.graph_builder.wrap_col.clone(),
+            layer: match self.graph_builder.layer {
+                report::GraphLayer::Scatter => "scatter",
+                report::GraphLayer::Line => "line",
+                report::GraphLayer::Smooth => "smooth",
+                report::GraphLayer::Box => "box",
+                report::GraphLayer::Bar => "bar",
+                report::GraphLayer::Histogram => "histogram",
+            }
+            .to_string(),
+            show_smoother: self.interactive_gb.show_smoother,
+        };
+
+        // Engineering workbench state.
+        doc.engineering = session::EngineeringSpec {
+            active_tab: self.engineering_tab.map(|t| match t {
+                EngineeringTab::Doe => "doe",
+                EngineeringTab::Quality => "quality",
+                EngineeringTab::Reliability => "reliability",
+                EngineeringTab::Timeseries => "timeseries",
+                EngineeringTab::Bayes => "bayes",
+                EngineeringTab::Plugins => "plugins",
+            }
+            .to_string()),
+            quality_col: self.quality_panel.active_source.clone(),
+            ..Default::default()
+        };
+
+        // Workspace chrome & Modern Docked column selections.
+        doc.workspace = self.workspace.clone();
+        doc.modern_x_col = self.x_col.clone();
+        doc.modern_y_col = self.y_col.clone();
+
+        Ok(doc)
+    }
+
+    /// Save the entire open session (reports, Graph Builder, row states,
+    /// formulas, scripts, engineering tab, profile, and relative dataset ref)
+    /// into a single `.leapw` file.
+    pub fn save_workspace(&mut self, path: &Path) -> Result<(), LeapError> {
+        let doc = self.build_workspace_file(path)?;
+        session::write_workspace_file(path, &doc).map_err(LeapError::Storage)?;
+        self.workspace_path = Some(path.to_path_buf());
+        self.status_message = Some(format!("Saved workspace: {}", path.display()));
+        Ok(())
+    }
+
+    /// Open a `.leapw` workspace file, resolving its relative dataset reference
+    /// and restoring all charts, statistical analyses, row states, formulas,
+    /// scripts, and chrome settings.
+    pub fn open_workspace(&mut self, path: &Path) -> Result<(), LeapError> {
+        let doc = session::read_workspace_file(path).map_err(LeapError::Storage)?;
+        match session::resolve_dataset_path(path, &doc.dataset) {
+            Ok(resolved) => self.apply_workspace_doc(path, doc, resolved.as_deref()),
+            Err(err_msg) => {
+                // Stage GUI recovery so the user can point to a relocated dataset
+                // without losing any charts, formulas, or reports in the workspace.
+                self.missing_dataset_open = true;
+                self.missing_dataset_workspace_path = Some(path.to_path_buf());
+                self.missing_dataset_input = session::primary_dataset_path(path, &doc.dataset)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                self.missing_dataset_doc = Some(doc);
+                self.missing_dataset_error = Some(err_msg.clone());
+                Err(LeapError::Storage(err_msg))
+            }
+        }
+    }
+
+    /// Open a `.leapw` workspace file while overriding its dataset path (used
+    /// when relocating a moved CSV/Parquet via the Locate Dataset modal).
+    pub fn open_workspace_with_dataset(
+        &mut self,
+        workspace_path: &Path,
+        dataset_override: &Path,
+    ) -> Result<(), LeapError> {
+        let doc = session::read_workspace_file(workspace_path).map_err(LeapError::Storage)?;
+        self.apply_workspace_doc(workspace_path, doc, Some(dataset_override))
+    }
+
+    fn apply_workspace_doc(
+        &mut self,
+        workspace_path: &Path,
+        doc: session::WorkspaceFile,
+        resolved_dataset: Option<&Path>,
+    ) -> Result<(), LeapError> {
+        // 1. Load the referenced dataset.
+        match resolved_dataset {
+            None => {
+                self.load_demo_dataset()?;
+            }
+            Some(data_path) => {
+                if data_path.is_dir() {
+                    self.reopen_project(data_path)?;
+                } else {
+                    self.import_file(data_path)?;
+                }
+            }
+        }
+
+        // 2. Check for non-blocking dataset drift against saved dimensions.
+        let drift_notice = session::check_dataset_drift(
+            &doc.dataset,
+            self.rows.len(),
+            self.columns.len(),
+        );
+
+        // 3. Apply column modeling-type & unit overrides.
+        for ov in &doc.columns {
+            if let Some(col) = self.columns.iter_mut().find(|c| c.name == ov.name) {
+                col.modeling_type = match ov.modeling_type.to_lowercase().as_str() {
+                    "nominal" => ModelingType::Nominal,
+                    "ordinal" => ModelingType::Ordinal,
+                    _ => ModelingType::Continuous,
+                };
+                col.units = match ov.units {
+                    Some(ref u) if !u.is_empty() => Units::new(u.clone()),
+                    _ => Units::none(),
+                };
+            }
+        }
+        self.sync_grid();
+
+        // 4. Re-evaluate saved formula columns.
+        for f in &doc.formulas {
+            let _ = self.add_formula_column(&f.name, &f.expression);
+        }
+
+        // 5. Restore sort & filter views.
+        if let Some(ref sv) = doc.sort_view {
+            let order = if sv.ascending {
+                SortOrder::Ascending
+            } else {
+                SortOrder::Descending
+            };
+            self.set_sort_view(&sv.column, order);
+        }
+        if let Some(ref fv) = doc.filter_view {
+            let op = match fv.op.to_lowercase().as_str() {
+                "gt" => Some(CmpOp::Gt),
+                "lt" => Some(CmpOp::Lt),
+                "ge" | "gte" => Some(CmpOp::Gte),
+                "le" | "lte" => Some(CmpOp::Lte),
+                "eq" => Some(CmpOp::Eq),
+                "ne" => Some(CmpOp::Ne),
+                _ => None,
+            };
+            if let Some(cmp) = op {
+                self.set_filter_view(&fv.column, cmp, fv.value);
+            }
+        }
+
+        // 6. Restore excluded/hidden/labeled/color/marker flags BEFORE running
+        //    analyses so exclusions filter reports cleanly; apply explicit
+        //    `selected` highlights AFTER reports launch so having 1-2 rows
+        //    clicked when saving never starves OLS of degrees of freedom.
+        self.ensure_row_states();
+        let sel_set: std::collections::HashSet<u64> = doc.row_states.selected.iter().copied().collect();
+        let excl_set: std::collections::HashSet<u64> = doc.row_states.excluded.iter().copied().collect();
+        let hid_set: std::collections::HashSet<u64> = doc.row_states.hidden.iter().copied().collect();
+        let lab_set: std::collections::HashSet<u64> = doc.row_states.labeled.iter().copied().collect();
+        let color_map: HashMap<u64, [u8; 3]> = doc.row_states.colors.iter().copied().collect();
+        let marker_map: HashMap<u64, u8> = doc.row_states.markers.iter().copied().collect();
+        for i in 0..self.row_states.len() {
+            let rid = self.ids.get(i).copied().unwrap_or(i as u64);
+            let excluded = excl_set.contains(&rid);
+            let hidden = hid_set.contains(&rid);
+            let labeled = lab_set.contains(&rid);
+            let color = color_map.get(&rid).copied();
+            let marker = marker_map.get(&rid).copied();
+            self.row_states[i] = leap_core::RowStateFlags::new(
+                false,
+                excluded,
+                hidden,
+                labeled,
+                color,
+                marker,
+            )
+            .unwrap_or_else(|_| leap_core::RowStateFlags::default());
+        }
+        self.commit_row_states();
+
+        // 7. Restore sidebar note and scripts verbatim.
+        self.sidebar.note = doc.sidebar.note.clone();
+        self.sidebar.set_scripts(
+            doc.sidebar
+                .scripts
+                .iter()
+                .map(sidebar::TableScript::from)
+                .collect(),
+        );
+        self.refresh_sidebar();
+        self.sidebar_synced_key = (self.version().0, self.rows.len(), self.columns.len());
+
+        // 8. Re-launch saved floating analysis reports & restore layout/flags.
+        self.report_windows.clear();
+        self.focused_report = None;
+        let mut launched_ids: Vec<u64> = Vec::new();
+        for rep in &doc.reports {
+            let platform = match rep.platform.to_lowercase().as_str() {
+                "distribution" => Some(AnalysisPlatform::Distribution),
+                "fit_y_by_x" => Some(AnalysisPlatform::FitYByX),
+                "fit_model" => Some(AnalysisPlatform::FitModel),
+                "multivariate" => Some(AnalysisPlatform::Multivariate),
+                "contingency" => Some(AnalysisPlatform::Contingency),
+                _ => None,
+            };
+            let Some(platform) = platform else { continue };
+            let req = LaunchRequest {
+                platform,
+                y: rep.y.clone(),
+                x: rep.x.clone(),
+                by: rep.by.clone(),
+                weight: rep.weight.clone(),
+                freq: rep.freq.clone(),
+            };
+            if self.run_launch(req).is_ok() {
+                if let Some(win) = self.report_windows.last_mut() {
+                    win.show_ci_pi = rep.show_ci_pi;
+                    if !rep.section_open.is_empty() {
+                        win.section_open = rep.section_open.clone();
+                    }
+                    launched_ids.push(win.id);
+                }
+            }
+        }
+        if doc.report_layout.eq_ignore_ascii_case("tiled") {
+            self.tile_open_reports();
+        } else {
+            self.report_layout = ReportLayout::Cascade;
+            self.report_layout_dirty = false;
+        }
+        if let Some(fidx) = doc.focused_report_index {
+            self.focused_report = launched_ids.get(fidx).copied();
+        }
+
+        // 8b. Now restore explicit row selection highlights (excluded rows stay unselected).
+        if !sel_set.is_empty() {
+            for i in 0..self.row_states.len() {
+                let rid = self.ids.get(i).copied().unwrap_or(i as u64);
+                let f = self.row_states[i].clone();
+                if !f.is_excluded() && sel_set.contains(&rid) {
+                    self.row_states[i] = leap_core::RowStateFlags::new(
+                        true,
+                        false,
+                        f.is_hidden(),
+                        f.is_labeled(),
+                        f.color(),
+                        f.marker(),
+                    )
+                    .unwrap_or_else(|_| leap_core::RowStateFlags::default());
+                }
+            }
+            self.commit_row_states();
+        }
+
+        // 9. Restore Interactive Graph Builder state.
+        self.show_graph_builder = doc.graph_builder.open;
+        self.graph_builder.x_col = doc.graph_builder.x_col.clone();
+        self.graph_builder.y_col = doc.graph_builder.y_col.clone();
+        self.graph_builder.color_col = doc.graph_builder.color_col.clone();
+        self.graph_builder.wrap_col = doc.graph_builder.wrap_col.clone();
+        self.graph_builder.layer = match doc.graph_builder.layer.to_lowercase().as_str() {
+            "line" => report::GraphLayer::Line,
+            "smooth" => report::GraphLayer::Smooth,
+            "box" => report::GraphLayer::Box,
+            "bar" => report::GraphLayer::Bar,
+            "histogram" => report::GraphLayer::Histogram,
+            _ => report::GraphLayer::Scatter,
+        };
+        self.interactive_gb.show_smoother = doc.graph_builder.show_smoother;
+
+        // 10. Restore engineering workbench tab & quality binding.
+        if let Some(ref tab) = doc.engineering.active_tab {
+            self.open_engineering_tab(tab);
+        } else {
+            self.engineering_tab = None;
+        }
+        if let Some(ref qcol) = doc.engineering.quality_col {
+            if let Some(vals) = self.numeric_column_values(qcol) {
+                let _ = self.quality_panel.load_table_column(qcol, &vals);
+            }
+        }
+
+        // 11. Restore workspace chrome & Modern Docked axes.
+        self.workspace = doc.workspace;
+        if let Some(ref mx) = doc.modern_x_col {
+            if self.column_index(mx).is_some() {
+                self.x_col = Some(mx.clone());
+            }
+        }
+        if let Some(ref my) = doc.modern_y_col {
+            if self.column_index(my).is_some() {
+                self.y_col = Some(my.clone());
+            }
+        }
+        if let (Some(x), Some(y)) = (self.x_col.clone(), self.y_col.clone()) {
+            let _ = self.fit_ols(&x, &y);
+        }
+
+        // 12. Record active workspace path & clear recovery modal.
+        self.workspace_path = Some(workspace_path.to_path_buf());
+        self.missing_dataset_open = false;
+        self.missing_dataset_workspace_path = None;
+        self.missing_dataset_doc = None;
+        self.missing_dataset_error = None;
+        self.import_open = false;
+        self.import_error = None;
+        self.status_message = Some(match drift_notice {
+            Some(notice) => format!(
+                "Opened workspace: {} ({notice})",
+                workspace_path.display()
+            ),
+            None => format!("Opened workspace: {}", workspace_path.display()),
+        });
+        Ok(())
+    }
+
+    fn numeric_column_values(&self, name: &str) -> Option<Vec<f64>> {
+        let col_idx = self.column_index(name)?;
+        let vals: Vec<f64> = self
+            .rows
+            .iter()
+            .filter_map(|row| match row.get(col_idx) {
+                Some(CellValue::Float(v)) if v.is_finite() => Some(*v),
+                Some(CellValue::Int(v)) => Some(*v as f64),
+                _ => None,
+            })
+            .collect();
+        if vals.is_empty() { None } else { Some(vals) }
     }
 
     // ── exports ───────────────────────────────────────────────────────────
@@ -2874,12 +3450,12 @@ impl LeapApp {
                     }
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        ui.label("Import CSV / Parquet path:");
+                        ui.label("Open workspace (.leapw) or dataset (.csv / .parquet):");
                         ui.text_edit_singleline(&mut self.import_path_input);
                         if ui.button("Open").clicked() {
                             let p = PathBuf::from(self.import_path_input.trim());
-                            match self.import_file(&p) {
-                                Ok(_) => self.import_error = None,
+                            match self.open_any_path(&p) {
+                                Ok(()) => self.import_error = None,
                                 Err(e) => self.import_error = Some(e.to_string()),
                             }
                         }
@@ -2890,6 +3466,7 @@ impl LeapApp {
                 });
             });
             self.render_import_dialog(ctx);
+            self.render_missing_dataset_dialog(ctx);
             return;
         }
 
@@ -2899,6 +3476,8 @@ impl LeapApp {
         }
 
         self.render_import_dialog(ctx);
+        self.render_save_workspace_dialog(ctx);
+        self.render_missing_dataset_dialog(ctx);
         self.render_quick_search_modal(ctx);
         self.render_shortcuts_modal(ctx);
 
@@ -2914,6 +3493,10 @@ impl LeapApp {
                 self.quick_search_open = false;
             } else if self.shortcuts_open {
                 self.shortcuts_open = false;
+            } else if self.save_workspace_open {
+                self.save_workspace_open = false;
+            } else if self.missing_dataset_open {
+                self.missing_dataset_open = false;
             } else if self.launch_open {
                 self.launch_open = false;
             } else if self.import_open {
@@ -3070,31 +3653,143 @@ impl LeapApp {
         if !self.import_open {
             return;
         }
-        egui::Window::new("Import CSV / Parquet")
+        egui::Window::new("Open Workspace / Data")
             .collapsible(false)
+            .default_width(480.0)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.label("File path (.csv or .parquet)");
-                ui.text_edit_singleline(&mut self.import_path_input);
+                ui.label("File path (.leapw workspace, .csv, .parquet, or .leap project directory)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.import_path_input)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("/path/to/analysis.leapw or dataset.csv"),
+                );
                 if let Some(ref err) = self.import_error {
                     ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("Import").clicked() {
+                    if ui.button("Open").clicked() {
                         let p = PathBuf::from(self.import_path_input.trim());
-                        match self.import_file(&p) {
-                            Ok(_) => {
+                        match self.open_any_path(&p) {
+                            Ok(()) => {
                                 self.import_error = None;
                                 self.import_open = false;
                             }
-                            Err(e) => self.import_error = Some(e.to_string()),
+                            Err(e) => {
+                                if self.missing_dataset_open {
+                                    // Hand off cleanly to the Locate Dataset modal.
+                                    self.import_open = false;
+                                    self.import_error = None;
+                                } else {
+                                    self.import_error = Some(e.to_string());
+                                }
+                            }
                         }
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button("Cancel (Esc)").clicked() {
                         self.import_open = false;
                     }
                 });
             });
+    }
+
+    fn render_save_workspace_dialog(&mut self, ctx: &Context) {
+        if !self.save_workspace_open {
+            return;
+        }
+        egui::Window::new("Save Workspace (.leapw)")
+            .id(egui::Id::new("leap_save_workspace_modal"))
+            .collapsible(false)
+            .default_width(500.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label("Workspace path (.leapw):");
+                ui.weak("Saves open reports, Graph Builder, row states, formulas, scripts, and a relative reference to your dataset (dataset is not duplicated).");
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.save_workspace_input)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("/path/to/analysis.leapw"),
+                );
+                if let Some(ref err) = self.save_workspace_error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Save Workspace").clicked() {
+                        let raw = self.save_workspace_input.trim();
+                        if raw.is_empty() {
+                            self.save_workspace_error =
+                                Some("please enter a destination .leapw path".to_string());
+                        } else {
+                            let mut p = PathBuf::from(raw);
+                            if p.extension().is_none() {
+                                p.set_extension(session::WORKSPACE_EXTENSION);
+                            }
+                            match self.save_workspace(&p) {
+                                Ok(()) => {
+                                    self.save_workspace_error = None;
+                                    self.save_workspace_open = false;
+                                }
+                                Err(e) => self.save_workspace_error = Some(e.to_string()),
+                            }
+                        }
+                    }
+                    if ui.button("Cancel (Esc)").clicked() {
+                        self.save_workspace_open = false;
+                    }
+                });
+            });
+    }
+
+    fn render_missing_dataset_dialog(&mut self, ctx: &Context) {
+        if !self.missing_dataset_open {
+            return;
+        }
+        let mut apply_override = false;
+        let mut close_now = false;
+        egui::Window::new("Locate Referenced Dataset")
+            .id(egui::Id::new("leap_missing_dataset_modal"))
+            .collapsible(false)
+            .default_width(520.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label("The dataset referenced by this workspace file could not be found:");
+                if let Some(ref err) = self.missing_dataset_error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+                }
+                ui.add_space(4.0);
+                ui.label("Provide the dataset path (.csv or .parquet) to restore all reports & charts:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.missing_dataset_input)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("/path/to/dataset.csv"),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Open with Dataset").clicked() {
+                        apply_override = true;
+                    }
+                    if ui.button("Cancel (Esc)").clicked() {
+                        close_now = true;
+                    }
+                });
+            });
+        if apply_override {
+            let ds = PathBuf::from(self.missing_dataset_input.trim());
+            if let (Some(ws_path), Some(doc)) = (
+                self.missing_dataset_workspace_path.clone(),
+                self.missing_dataset_doc.clone(),
+            ) {
+                match self.apply_workspace_doc(&ws_path, doc, Some(&ds)) {
+                    Ok(()) => {}
+                    Err(e) => self.missing_dataset_error = Some(e.to_string()),
+                }
+            }
+        } else if close_now {
+            self.missing_dataset_open = false;
+            self.missing_dataset_workspace_path = None;
+            self.missing_dataset_doc = None;
+            self.missing_dataset_error = None;
+        }
     }
 
     fn apply_sidebar_actions(&mut self) {
@@ -3614,6 +4309,10 @@ impl LeapApp {
             self.quick_search_open = false;
         } else if self.shortcuts_open {
             self.shortcuts_open = false;
+        } else if self.save_workspace_open {
+            self.save_workspace_open = false;
+        } else if self.missing_dataset_open {
+            self.missing_dataset_open = false;
         } else if self.launch_open {
             self.launch_open = false;
         } else if self.import_open {
@@ -3840,6 +4539,8 @@ impl LeapApp {
         self.formula_open = false;
         self.quick_search_open = false;
         self.shortcuts_open = false;
+        self.save_workspace_open = false;
+        self.missing_dataset_open = false;
     }
 
     /// Export the interactive Graph Builder canvas to a real SVG file.
@@ -3884,6 +4585,8 @@ impl LeapApp {
         self.sort_view = None;
         self.filter_view = None;
         self.dataset_id = format!("dataset-{}", &random_hex()[..8]);
+        self.source_path = None;
+        self.is_demo_dataset = false;
         self.dataset_label = Some(name.clone());
         self.formula_columns.clear();
         self.report_windows.clear();

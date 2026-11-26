@@ -73,6 +73,12 @@ pub enum HarnessStep {
     OpenFile {
         path: String,
     },
+    SaveWorkspace {
+        path: String,
+    },
+    OpenWorkspace {
+        path: String,
+    },
     WaitFrames {
         count: u32,
     },
@@ -340,8 +346,26 @@ impl HarnessApp {
                 }
             }
             HarnessStep::OpenFile { path } => {
-                if let Err(e) = self.app.import_file(Path::new(&path)) {
+                let p = Path::new(&path);
+                let res = if p.is_dir() {
+                    self.app.reopen_project(p)
+                } else if crate::session::is_workspace_file(p) {
+                    self.app.open_workspace(p)
+                } else {
+                    self.app.import_file(p).map(|_| ())
+                };
+                if let Err(e) = res {
                     self.fail(ctx, format!("open_file {path:?} failed: {e}"));
+                }
+            }
+            HarnessStep::SaveWorkspace { path } => {
+                if let Err(e) = self.app.save_workspace(Path::new(&path)) {
+                    self.fail(ctx, format!("save_workspace {path:?} failed: {e}"));
+                }
+            }
+            HarnessStep::OpenWorkspace { path } => {
+                if let Err(e) = self.app.open_workspace(Path::new(&path)) {
+                    self.fail(ctx, format!("open_workspace {path:?} failed: {e}"));
                 }
             }
             HarnessStep::WaitFrames { count } => {
