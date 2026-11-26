@@ -10,9 +10,10 @@
 //! GPL-3.0-or-later. Clean-room implementation; no third-party product names.
 
 
-use egui::{Color32, RichText, Ui};
+use egui::{Color32, FontId, RichText, Ui};
 use leap_core::{AnalysisPlatform, AnalysisRole, ColumnMeta, ModelingType};
 use serde::{Deserialize, Serialize};
+
 
 // ── typed launch request ─────────────────────────────────────────────────
 
@@ -48,6 +49,17 @@ impl LaunchRequest {
         }
         parts.join(" · ")
     }
+}
+
+/// Events emitted by [`AnalysisLaunchDialog::render_modal`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchDialogEvent {
+    /// Nothing happened this frame.
+    None,
+    /// Run was clicked and the dialog is valid.
+    Run(LaunchRequest),
+    /// Cancel was clicked.
+    Cancel,
 }
 
 // ── platform role layout ─────────────────────────────────────────────────
@@ -146,6 +158,22 @@ fn badge_color(ty: ModelingType) -> Color32 {
     }
 }
 
+/// Draw a vector-painted modeling-type badge (rounded chip + label text).
+/// Clean-room teal / amber / violet palette; no third-party assets.
+fn paint_badge(ui: &mut Ui, ty: ModelingType) {
+    let label = modeling_type_label(ty);
+    let size = egui::vec2(72.0, 16.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect_filled(rect, 4.0, badge_color(ty));
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(9.0),
+        Color32::WHITE,
+    );
+}
+
 pub const LAUNCH_PLATFORMS: &[AnalysisPlatform] = &[
     AnalysisPlatform::Distribution,
     AnalysisPlatform::FitYByX,
@@ -207,11 +235,24 @@ pub struct AnalysisLaunchDialog {
     pub active_role: Option<AnalysisRole>,
     /// Role → assigned columns. A column occupies at most one zone.
     pub assignments: RoleAssignments,
+    /// Last successful Run assignments per platform (at most one entry per
+    /// platform). Stored as an ordered `(platform, assignments)` list because
+    /// the shared [`AnalysisPlatform`] enum in `leap-core` derives neither
+    /// `Hash` nor `Ord`, and the orphan rule prevents this crate from adding
+    /// those impls. Use [`AnalysisLaunchDialog::last_assignments_for`] for
+    /// typed lookup by platform.
+    pub last_assignments: Vec<(AnalysisPlatform, RoleAssignments)>,
 }
 
 impl AnalysisLaunchDialog {
     pub fn new(platform: AnalysisPlatform) -> Self {
-        let mut d = Self { platform, search: String::new(), active_role: None, assignments: RoleAssignments::default() };
+        let mut d = Self {
+            platform,
+            search: String::new(),
+            active_role: None,
+            assignments: RoleAssignments::default(),
+            last_assignments: Vec::new(),
+        };
         // Default the active role to the first zone of the platform.
         d.active_role = role_layout(platform).first().map(|s| s.role);
         d
@@ -231,6 +272,49 @@ impl AnalysisLaunchDialog {
         if !self.active_role.map(|r| allowed.contains(&r)).unwrap_or(false) {
             self.active_role = allowed.first().copied();
         }
+    }
+
+    /// Restore the last successful Run assignments for the active platform.
+    /// Returns true when a stored assignment existed and was restored.
+    pub fn recall_last(&mut self) -> bool {
+        let allowed: Vec<AnalysisRole> = role_layout(self.platform).iter().map(|s| s.role).collect();
+        let Some(saved) = self
+            .last_assignments
+            .iter()
+            .find(|(platform, _)| *platform == self.platform)
+            .map(|(_, assignments)| assignments.clone())
+        else {
+            return false;
+        };
+        let mut fresh = RoleAssignments::default();
+        if allowed.contains(&AnalysisRole::YResponse) { fresh.y = saved.y.clone(); }
+        if allowed.contains(&AnalysisRole::XFactor) { fresh.x = saved.x.clone(); }
+        if allowed.contains(&AnalysisRole::By) { fresh.by = saved.by.clone(); }
+        if allowed.contains(&AnalysisRole::Weight) { fresh.weight = saved.weight.clone(); }
+        if allowed.contains(&AnalysisRole::Freq) { fresh.freq = saved.freq.clone(); }
+        self.assignments = fresh;
+        if !self.active_role.map(|r| allowed.contains(&r)).unwrap_or(false) {
+            self.active_role = allowed.first().copied();
+        }
+        true
+    }
+
+    /// Record the current assignments as the last run for the active platform.
+    /// Replaces any previous entry for that platform.
+    pub fn record_last(&mut self) {
+        self.last_assignments
+            .retain(|(platform, _)| *platform != self.platform);
+        self.last_assignments
+            .push((self.platform, self.assignments.clone()));
+    }
+
+    /// Read the last-run assignments for `platform`. Returns `None` when that
+    /// platform has never run.
+    pub fn last_assignments_for(&self, platform: AnalysisPlatform) -> Option<&RoleAssignments> {
+        self.last_assignments
+            .iter()
+            .find(|(stored, _)| *stored == platform)
+            .map(|(_, assignments)| assignments)
     }
 
     pub fn set_search(&mut self, search: impl Into<String>) {
@@ -397,105 +481,11 @@ impl AnalysisLaunchDialog {
         let mut request = None;
         ui.columns(2, |cols| {
             // ── left: column picker ──
-            cols[0].heading("Columns");
-            let mut search = self.search.clone();
-            egui::TextEdit::singleline(&mut search)
-                .hint_text("Search columns…")
-                .desired_width(f32::INFINITY)
-                .show(&mut cols[0]);
-            if search != self.search {
-                self.set_search(search);
-            }
-            cols[0].add_space(4.0);
-            let picker: Vec<(String, ModelingType)> = self
-                .picker_columns(columns)
-                .iter()
-                .map(|c| (c.name.clone(), c.modeling_type))
-                .collect();
-            egui::ScrollArea::vertical().max_height(220.0).show(&mut cols[0], |ui| {
-                if picker.is_empty() {
-                    ui.weak("No columns match the filter.");
-                }
-                for (name, ty) in picker {
-                    let assigned = self.assignments.all_columns().iter().any(|c| c == &name);
-                    ui.horizontal(|ui| {
-                        let badge = modeling_type_label(ty);
-                        ui.label(
-                            RichText::new(badge)
-                                .small()
-                                .color(Color32::WHITE)
-                                .background_color(badge_color(ty))
-                                .monospace(),
-                        );
-                        let text = if assigned {
-                            format!("{name}  ✓")
-                        } else {
-                            name.clone()
-                        };
-                        let rich = RichText::new(text).color(if assigned {
-                            ui.visuals().selection.stroke.color
-                        } else {
-                            ui.visuals().text_color()
-                        });
-                        if ui.selectable_label(false, rich).clicked() {
-                            if let Some(role) = self.active_role {
-                                self.assign_column(role, &name);
-                            }
-                        }
-                    });
-                }
-            });
+            self.draw_picker(&mut cols[0], columns, false);
 
             // ── right: role drop-zones ──
             let ui = &mut cols[1];
-            ui.heading("Roles");
-            let specs = role_layout(self.platform);
-            for spec in specs {
-                let active = self.active_role == Some(spec.role);
-                let assigned = self.assignments_for(spec.role);
-                let header = format!("{}{}", spec.label, if spec.required { " *" } else { "" });
-                let frame = egui::Frame::new()
-                    .fill(if active {
-                        ui.visuals().selection.bg_fill.gamma_multiply(0.35)
-                    } else {
-                        Color32::TRANSPARENT
-                    })
-                    .stroke(egui::Stroke::new(
-                        1.0_f32,
-                        if active {
-                            ui.visuals().selection.stroke.color
-                        } else {
-                            ui.visuals().widgets.inactive.bg_stroke.color
-                        },
-                    ))
-                    .corner_radius(6.0)
-                    .inner_margin(6.0);
-                frame.show(ui, |ui| {
-                    let clicked = ui
-                        .selectable_label(active, RichText::new(header).strong())
-                        .clicked();
-                    if clicked {
-                        self.set_active_role(spec.role);
-                    }
-                    if assigned.is_empty() {
-                        ui.weak(if spec.required {
-                            "— assign via the picker —"
-                        } else {
-                            "— optional —"
-                        });
-                    } else {
-                        for name in assigned {
-                            ui.horizontal(|ui| {
-                                ui.label(format!("• {name}"));
-                                if ui.small_button("×").clicked() {
-                                    self.remove_column(spec.role, &name);
-                                }
-                            });
-                        }
-                    }
-                });
-                ui.add_space(2.0);
-            }
+            self.draw_roles(ui);
 
             // Validation + Run.
             let missing = self.missing_required();
@@ -514,6 +504,183 @@ impl AnalysisLaunchDialog {
         request
     }
 
+    /// Render the modal variant of the dialog into `ui`.
+    ///
+    /// Uses vector-painted modeling-type badges and emits a typed
+    /// [`LaunchDialogEvent`] instead of an `Option<LaunchRequest>`.
+    pub fn render_modal(&mut self, ui: &mut Ui, columns: &[ColumnMeta]) -> LaunchDialogEvent {
+        let plat_label = platform_label(self.platform);
+        ui.heading(format!("{plat_label} — Launch"));
+
+        // Platform selector.
+        ui.horizontal(|ui| {
+            ui.weak("Platform:");
+            egui::ComboBox::from_id_salt("launch_platform_modal")
+                .selected_text(plat_label)
+                .show_ui(ui, |ui| {
+                    for &p in LAUNCH_PLATFORMS {
+                        let label = platform_label(p);
+                        if ui.selectable_label(self.platform == p, label).clicked() {
+                            self.set_platform(p);
+                        }
+                    }
+                });
+        });
+        ui.separator();
+
+        let mut event = LaunchDialogEvent::None;
+        ui.columns(2, |cols| {
+            // ── left: column picker (vector-painted badges) ──
+            self.draw_picker(&mut cols[0], columns, true);
+
+            // ── right: role drop-zones ──
+            let ui = &mut cols[1];
+            self.draw_roles(ui);
+
+            // Validation + recall/clear/cancel/run footer.
+            let missing = self.missing_required();
+            if !missing.is_empty() {
+                ui.colored_label(Color32::from_rgb(220, 90, 80), self.validation_message());
+            } else {
+                ui.weak("Ready to run.");
+            }
+            ui.add_space(6.0);
+            ui.horizontal_centered(|ui| {
+                if ui.button("Recall").clicked() {
+                    self.recall_last();
+                }
+                if ui.button("Clear").clicked() {
+                    self.assignments = RoleAssignments::default();
+                }
+                if ui.button("Cancel").clicked() {
+                    event = LaunchDialogEvent::Cancel;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let run_ready = self.is_valid();
+                    let accent = ui.visuals().selection.bg_fill;
+                    let run_btn = egui::Button::new("Run")
+                        .min_size(egui::vec2(150.0, 36.0))
+                        .fill(accent)
+                        .corner_radius(8.0);
+                    if ui.add_enabled(run_ready, run_btn).clicked() {
+                        self.record_last();
+                        if let Some(req) = self.request() {
+                            event = LaunchDialogEvent::Run(req);
+                        }
+                    }
+                });
+            });
+        });
+        event
+    }
+
+    /// Left column: search + scrollable column picker.
+    fn draw_picker(&mut self, ui: &mut Ui, columns: &[ColumnMeta], painted_badges: bool) {
+        ui.heading("Columns");
+        let mut search = self.search.clone();
+        egui::TextEdit::singleline(&mut search)
+            .hint_text("Search columns…")
+            .desired_width(f32::INFINITY)
+            .show(ui);
+        if search != self.search {
+            self.set_search(search);
+        }
+        ui.add_space(4.0);
+        let picker: Vec<(String, ModelingType)> = self
+            .picker_columns(columns)
+            .iter()
+            .map(|c| (c.name.clone(), c.modeling_type))
+            .collect();
+        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+            if picker.is_empty() {
+                ui.weak("No columns match the filter.");
+            }
+            for (name, ty) in picker {
+                let assigned = self.assignments.all_columns().iter().any(|c| c == &name);
+                ui.horizontal(|ui| {
+                    if painted_badges {
+                        paint_badge(ui, ty);
+                    } else {
+                        let badge = modeling_type_label(ty);
+                        ui.label(
+                            RichText::new(badge)
+                                .small()
+                                .color(Color32::WHITE)
+                                .background_color(badge_color(ty))
+                                .monospace(),
+                        );
+                    }
+                    let text = if assigned {
+                        format!("{name}  ✓")
+                    } else {
+                        name.clone()
+                    };
+                    let rich = RichText::new(text).color(if assigned {
+                        ui.visuals().selection.stroke.color
+                    } else {
+                        ui.visuals().text_color()
+                    });
+                    if ui.selectable_label(false, rich).clicked() {
+                        if let Some(role) = self.active_role {
+                            self.assign_column(role, &name);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// Right column: role drop-zones.
+    fn draw_roles(&mut self, ui: &mut Ui) {
+        ui.heading("Roles");
+        let specs = role_layout(self.platform);
+        for spec in specs {
+            let active = self.active_role == Some(spec.role);
+            let assigned = self.assignments_for(spec.role);
+            let header = format!("{}{}", spec.label, if spec.required { " *" } else { "" });
+            let frame = egui::Frame::new()
+                .fill(if active {
+                    ui.visuals().selection.bg_fill.gamma_multiply(0.35)
+                } else {
+                    Color32::TRANSPARENT
+                })
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    if active {
+                        ui.visuals().selection.stroke.color
+                    } else {
+                        ui.visuals().widgets.inactive.bg_stroke.color
+                    },
+                ))
+                .corner_radius(6.0)
+                .inner_margin(6.0);
+            frame.show(ui, |ui| {
+                let clicked = ui
+                    .selectable_label(active, RichText::new(header).strong())
+                    .clicked();
+                if clicked {
+                    self.set_active_role(spec.role);
+                }
+                if assigned.is_empty() {
+                    ui.weak(if spec.required {
+                        "— assign via the picker —"
+                    } else {
+                        "— optional —"
+                    });
+                } else {
+                    for name in assigned {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("• {name}"));
+                            if ui.small_button("×").clicked() {
+                                self.remove_column(spec.role, &name);
+                            }
+                        });
+                    }
+                }
+            });
+            ui.add_space(2.0);
+        }
+    }
 }
 
 impl Default for AnalysisLaunchDialog {
@@ -698,6 +865,283 @@ mod tests {
         let texts = texts(&output);
         assert!(texts.iter().any(|t| t.contains("temperature")), "{texts:?}");
         assert!(texts.iter().all(|t| !t.contains("group") || t.contains("Roles")), "{texts:?}");
+    }
+
+    fn text_position(output: &egui::FullOutput, needle: &str) -> Option<Pos2> {
+        for clipped in &output.shapes {
+            if let Shape::Text(t) = &clipped.shape {
+                if t.galley.job.text.contains(needle) {
+                    return Some(t.pos);
+                }
+            }
+        }
+        None
+    }
+
+    fn rect_containing(output: &egui::FullOutput, pos: Pos2) -> Option<Rect> {
+        let mut best: Option<Rect> = None;
+        for clipped in &output.shapes {
+            if let Shape::Rect(r) = &clipped.shape {
+                if r.rect.contains(pos) {
+                    let area = r.rect.width() * r.rect.height();
+                    let better = best.map(|b| area < (b.width() * b.height())).unwrap_or(true);
+                    if better {
+                        best = Some(r.rect);
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn two_frame_click(
+        d: &mut AnalysisLaunchDialog,
+        columns: &[ColumnMeta],
+        needle: &str,
+    ) -> LaunchDialogEvent {
+        let ctx = Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 800.0));
+
+        // Pass 1: locate the button rect.
+        let mut raw = RawInput::default();
+        raw.screen_rect = Some(screen);
+        let output = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = d.render_modal(ui, columns);
+            });
+        });
+        let pos = text_position(&output, needle).unwrap_or_else(|| panic!("needle {needle:?} rendered"));
+        let rect = rect_containing(&output, pos).unwrap_or_else(|| panic!("button rect for {needle:?}"));
+        let center = rect.center();
+
+        // Frame 1: press (click not committed yet).
+        let mut raw_press = RawInput::default();
+        raw_press.screen_rect = Some(screen);
+        raw_press.events = vec![
+            egui::Event::PointerMoved(center),
+            egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = ctx.run(raw_press, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = d.render_modal(ui, columns);
+            });
+        });
+
+        // Frame 2: release -> click commits and the event is returned.
+        let mut raw_release = RawInput::default();
+        raw_release.screen_rect = Some(screen);
+        raw_release.events = vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let mut event = LaunchDialogEvent::None;
+        let _ = ctx.run(raw_release, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                event = d.render_modal(ui, columns);
+            });
+        });
+        event
+    }
+
+    #[test]
+    fn recall_last_and_record_last_round_trip() {
+        let mut d = AnalysisLaunchDialog::new(AnalysisPlatform::FitYByX);
+        assert!(!d.recall_last(), "no stored assignments -> false");
+
+        d.assign_column(AnalysisRole::YResponse, "temperature");
+        d.assign_column(AnalysisRole::XFactor, "group");
+        d.record_last();
+
+        // Wipe and recall.
+        d.assignments = RoleAssignments::default();
+        assert!(d.recall_last());
+        assert_eq!(d.assignments_for(AnalysisRole::YResponse), vec!["temperature".to_string()]);
+        assert_eq!(d.assignments_for(AnalysisRole::XFactor), vec!["group".to_string()]);
+
+        // record_last overwrites the previous entry (one entry per platform).
+        d.remove_column(AnalysisRole::YResponse, "temperature");
+        d.record_last();
+        d.assignments = RoleAssignments::default();
+        assert!(d.recall_last());
+        assert!(d.assignments_for(AnalysisRole::YResponse).is_empty());
+        assert_eq!(d.last_assignments.len(), 1);
+        assert!(d.last_assignments.iter().any(|(p, _)| *p == AnalysisPlatform::FitYByX));
+        let saved = d.last_assignments_for(AnalysisPlatform::FitYByX).unwrap();
+        assert_eq!(saved.x, vec!["group".to_string()]);
+    }
+
+    #[test]
+    fn last_assignments_are_readable_by_platform() {
+        let mut d = AnalysisLaunchDialog::new(AnalysisPlatform::Distribution);
+        d.assign_column(AnalysisRole::YResponse, "temperature");
+        d.record_last();
+
+        let saved = d
+            .last_assignments_for(AnalysisPlatform::Distribution)
+            .expect("stored assignments for the active platform");
+        assert_eq!(saved.y, vec!["temperature".to_string()]);
+        assert!(
+            d.last_assignments_for(AnalysisPlatform::FitModel).is_none(),
+            "platforms without a run must not see another platform's entry"
+        );
+    }
+
+    #[test]
+    fn last_assignments_are_isolated_per_platform() {
+        let mut d = AnalysisLaunchDialog::new(AnalysisPlatform::FitYByX);
+        d.assign_column(AnalysisRole::YResponse, "temperature");
+        d.assign_column(AnalysisRole::XFactor, "group");
+        d.record_last();
+
+        d.set_platform(AnalysisPlatform::Distribution);
+        d.assignments = RoleAssignments::default();
+        d.assign_column(AnalysisRole::YResponse, "rank");
+        d.record_last();
+
+        assert_eq!(d.last_assignments.len(), 2);
+        assert!(d.recall_last(), "Distribution recall uses its own entry");
+        assert_eq!(d.assignments_for(AnalysisRole::YResponse), vec!["rank".to_string()]);
+        assert_eq!(
+            d.last_assignments_for(AnalysisPlatform::FitYByX).unwrap().x,
+            vec!["group".to_string()]
+        );
+        assert_eq!(
+            d.last_assignments_for(AnalysisPlatform::Distribution).unwrap().y,
+            vec!["rank".to_string()]
+        );
+        // Exactly one stored entry per platform: re-running never duplicates.
+        let fit_y_by_x_entries = d
+            .last_assignments
+            .iter()
+            .filter(|(p, _)| *p == AnalysisPlatform::FitYByX)
+            .count();
+        assert_eq!(fit_y_by_x_entries, 1);
+    }
+
+    #[test]
+    fn modal_render_shows_recall_clear_cancel_and_run() {
+        let cols = sample_columns();
+        let mut d = AnalysisLaunchDialog::new(AnalysisPlatform::Distribution);
+        let ctx = Context::default();
+        let mut raw = RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 800.0)));
+        let output = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let event = d.render_modal(ui, &cols);
+                assert_eq!(event, LaunchDialogEvent::None);
+            });
+        });
+        let texts = texts(&output);
+        for needle in ["Columns", "Roles", "Recall", "Clear", "Cancel", "Run"] {
+            assert!(texts.iter().any(|t| t.contains(needle)), "missing {needle:?} in {texts:?}");
+        }
+        // Clean-room: no third-party trademarks anywhere in the modal.
+        for banned in ["jmp", "minitab", "origin", "jamovi", "jasp", "rstudio", "excel", "orange", "jsL", "sas", "spss"] {
+            assert!(
+                !texts.iter().any(|t| t.to_lowercase().contains(banned)),
+                "trademark/third-party text {banned:?} found in launch dialog modal"
+            );
+        }
+    }
+
+    #[test]
+    fn modal_cancel_click_returns_cancel_event() {
+        let cols = sample_columns();
+        let mut d = AnalysisLaunchDialog::new(AnalysisPlatform::FitYByX);
+        let event = two_frame_click(&mut d, &cols, "Cancel");
+        assert_eq!(event, LaunchDialogEvent::Cancel);
+    }
+
+    #[test]
+    fn modal_run_click_returns_run_event_and_records_last() {
+        let cols = sample_columns();
+        let mut d = AnalysisLaunchDialog::new(AnalysisPlatform::Distribution);
+        d.assign_column(AnalysisRole::YResponse, "temperature");
+        assert!(d.is_valid());
+
+        let event = two_frame_click(&mut d, &cols, "Run");
+        let LaunchDialogEvent::Run(req) = event else {
+            panic!("expected Run event, got {event:?}");
+        };
+        assert_eq!(req.platform, AnalysisPlatform::Distribution);
+        assert_eq!(req.y, vec!["temperature".to_string()]);
+        // Run must record last assignments for the active platform.
+        assert_eq!(d.last_assignments.len(), 1);
+        let saved = d
+            .last_assignments_for(AnalysisPlatform::Distribution)
+            .expect("recorded entry for the active platform");
+        assert_eq!(saved.y, vec!["temperature".to_string()]);
+        assert_eq!(d.last_assignments[0].0, AnalysisPlatform::Distribution);
+    }
+
+    #[test]
+    fn modal_recall_click_restores_last_assignments() {
+        let cols = sample_columns();
+        let mut d = AnalysisLaunchDialog::new(AnalysisPlatform::FitYByX);
+        d.assign_column(AnalysisRole::YResponse, "temperature");
+        d.assign_column(AnalysisRole::XFactor, "group");
+        d.record_last();
+        d.assignments = RoleAssignments::default();
+        assert!(!d.is_valid());
+
+        let event = two_frame_click(&mut d, &cols, "Recall");
+        assert_eq!(event, LaunchDialogEvent::None);
+        assert_eq!(d.assignments_for(AnalysisRole::YResponse), vec!["temperature".to_string()]);
+        assert_eq!(d.assignments_for(AnalysisRole::XFactor), vec!["group".to_string()]);
+        assert!(d.is_valid());
+    }
+
+    #[test]
+    fn modal_clear_click_clears_assignments() {
+        let cols = sample_columns();
+        let mut d = AnalysisLaunchDialog::new(AnalysisPlatform::Distribution);
+        d.assign_column(AnalysisRole::YResponse, "temperature");
+        assert!(d.is_valid());
+
+        let event = two_frame_click(&mut d, &cols, "Clear");
+        assert_eq!(event, LaunchDialogEvent::None);
+        assert!(d.assignments.all_columns().is_empty());
+        assert!(!d.is_valid());
+    }
+
+    #[test]
+    fn picker_badges_are_vector_painted_in_clean_palette() {
+        let cols = sample_columns();
+        let mut d = AnalysisLaunchDialog::new(AnalysisPlatform::FitYByX);
+        let ctx = Context::default();
+        let mut raw = RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 800.0)));
+        let output = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = d.render_modal(ui, &cols);
+            });
+        });
+        let fills: Vec<Color32> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Rect(r) => Some(r.fill),
+                _ => None,
+            })
+            .collect();
+        for ty in [ModelingType::Continuous, ModelingType::Ordinal, ModelingType::Nominal] {
+            assert!(
+                fills.contains(&badge_color(ty)),
+                "missing vector badge fill for {ty:?}: {fills:?}"
+            );
+        }
+        // Badges are painted shapes, not text-only decorations.
+        assert!(
+            output.shapes.iter().filter(|s| matches!(&s.shape, Shape::Rect(_))).count() >= 3,
+            "expected painted badge rects"
+        );
     }
 
     #[test]
