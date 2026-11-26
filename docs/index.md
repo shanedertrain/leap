@@ -1,3 +1,5 @@
+![LEAP — Linked Exploratory Analysis & Plotting](assets/leap-banner.png){.screenshot}
+
 # LEAP — Linked Exploratory Analysis & Plotting
 
 LEAP is a free, open-source, **100% offline** native statistical engineering workbench built in Rust. It pairs a desktop application (`leap-desktop`) and a scriptable CLI (`leap`) with the same validated analysis engine, so every number comes from the same code path — no mockups, no network calls, no accounts.

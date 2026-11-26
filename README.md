@@ -1,6 +1,11 @@
+<p align="center">
+  <img src="docs/assets/leap-banner.png" alt="LEAP — Linked Exploratory Analysis & Plotting" width="100%" />
+</p>
+
 # LEAP — Linked Exploratory Analysis & Plotting
 
 **Status:** 1.0.0 (stable) · **License:** [GPL-3.0-or-later](LICENSE) ·
+**Docs:** [shanedertrain.github.io/leap](https://shanedertrain.github.io/leap/) ·
 **Target platforms:** Linux x86-64, Windows x86-64, macOS arm64 (see
 `PACKAGING.md`)
 
