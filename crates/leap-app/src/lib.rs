@@ -282,6 +282,7 @@ pub struct LeapApp {
     quick_search_query: String,
     /// Keyboard Shortcuts reference modal (`F1` / `Ctrl+/`).
     shortcuts_open: bool,
+    shortcuts_filter: String,
 }
 
 /// Stacking mode for open floating report windows.
@@ -418,6 +419,7 @@ impl LeapApp {
             quick_search_open: false,
             quick_search_query: String::new(),
             shortcuts_open: false,
+            shortcuts_filter: String::new(),
         }
     }
 
@@ -2503,6 +2505,9 @@ impl LeapApp {
             }
             MenuAction::KeyboardShortcuts => {
                 self.shortcuts_open = !self.shortcuts_open;
+                if self.shortcuts_open {
+                    self.shortcuts_filter.clear();
+                }
             }
             MenuAction::Undo => { let _ = self.undo(); }
             MenuAction::Redo => { let _ = self.redo(); }
@@ -3745,24 +3750,52 @@ impl LeapApp {
         if !self.shortcuts_open {
             return;
         }
+        let profile = self.workspace.profile;
+        let profile_name = match profile {
+            WorkspaceProfile::ClassicWorkbench => "Classic Workbench",
+            WorkspaceProfile::ModernDocked => "Modern Docked",
+        };
+        let entries = workspace::shortcut_reference_for_profile(profile);
         let mut open = self.shortcuts_open;
-        egui::Window::new("Keyboard Shortcuts")
+        let mut switch_profile = false;
+        egui::Window::new(format!("Keyboard Shortcuts — {profile_name}"))
             .id(egui::Id::new("leap_shortcuts_modal"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(540.0)
-            .default_height(480.0)
+            .default_width(580.0)
+            .default_height(500.0)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.weak("Quick Reference Card — press F1 or Ctrl+/ to toggle, Esc to close.");
+                ui.horizontal(|ui| {
+                    ui.strong(format!("Active profile: {profile_name}"));
+                    ui.separator();
+                    if ui.small_button("Switch Profile (Ctrl+Shift+P)").clicked() {
+                        switch_profile = true;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.shortcuts_filter)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Filter shortcuts by key or action... (F1 / Ctrl+/ to toggle, Esc to close)"),
+                );
                 ui.separator();
+                let needle = self.shortcuts_filter.trim().to_lowercase();
                 egui::ScrollArea::vertical()
-                    .id_salt("shortcuts_ref_scroll")
+                    .id_salt(("shortcuts_ref_scroll", profile_name))
                     .max_height(400.0)
                     .show(ui, |ui| {
                         let mut current_cat = "";
-                        for &(cat, chord, desc) in workspace::SHORTCUT_REFERENCE {
+                        let mut shown = 0usize;
+                        for &(cat, chord, desc) in entries {
+                            if !needle.is_empty()
+                                && !cat.to_lowercase().contains(&needle)
+                                && !chord.to_lowercase().contains(&needle)
+                                && !desc.to_lowercase().contains(&needle)
+                            {
+                                continue;
+                            }
                             if cat != current_cat {
                                 if !current_cat.is_empty() {
                                     ui.add_space(8.0);
@@ -3770,9 +3803,10 @@ impl LeapApp {
                                 ui.strong(cat);
                                 current_cat = cat;
                             }
+                            shown += 1;
                             ui.horizontal(|ui| {
                                 ui.add_sized(
-                                    egui::vec2(195.0, 18.0),
+                                    egui::vec2(210.0, 18.0),
                                     egui::Label::new(
                                         egui::RichText::new(chord).monospace().strong(),
                                     ),
@@ -3780,9 +3814,15 @@ impl LeapApp {
                                 ui.label(desc);
                             });
                         }
+                        if shown == 0 {
+                            ui.weak("No shortcuts match that filter in the active profile.");
+                        }
                     });
             });
         self.shortcuts_open = open;
+        if switch_profile {
+            self.workspace.cycle_profile();
+        }
     }
 
     /// Focus Data Table (`Ctrl+1`): dismiss floating modals and graph builder.

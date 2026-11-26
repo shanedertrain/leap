@@ -505,19 +505,21 @@ const HELP_MENU: &[MenuEntry] = &[
     MenuEntry::new(MenuAction::KeyboardShortcuts),
 ];
 
-/// Complete clean-room keyboard shortcut reference shown in the Help modal.
+/// Clean-room keyboard shortcut reference for `ClassicWorkbench` (table-first
+/// 3-pane sidebar + floating linked report windows + floating Graph Builder).
 /// Each entry is `(category, chord, description)`.
-pub const SHORTCUT_REFERENCE: &[(&str, &str, &str)] = &[
-    ("Navigation & Search", "Ctrl+,", "Quick Search / Command Palette"),
-    ("Navigation & Search", "F1 / Ctrl+/", "Keyboard Shortcuts reference"),
-    ("Navigation & Search", "Ctrl+1", "Focus Data Table (close modals)"),
-    ("Navigation & Search", "Ctrl+2", "Tile Open Report Windows"),
-    ("Navigation & Search", "Ctrl+W", "Close Active Report or Dialog"),
-    ("Navigation & Search", "Ctrl+Shift+W", "Close All Report Windows"),
-    ("Navigation & Search", "Ctrl+B", "Toggle Left Sidebar"),
-    ("Navigation & Search", "Ctrl+Shift+P", "Switch Profile (Classic / Modern)"),
-    ("Navigation & Search", "Ctrl+Shift+T", "Cycle Theme (System / Light / Dark / HC)"),
-    ("Navigation & Search", "Ctrl+Shift+H", "Toggle High Contrast"),
+pub const SHORTCUT_REFERENCE_CLASSIC: &[(&str, &str, &str)] = &[
+    ("Classic Workbench & Windows", "Ctrl+,", "Quick Search / Command Palette (platforms & scripts)"),
+    ("Classic Workbench & Windows", "F1 / Ctrl+/", "Keyboard Shortcuts reference (this menu)"),
+    ("Classic Workbench & Windows", "Ctrl+1", "Focus Data Table (dismiss modals & Graph Builder)"),
+    ("Classic Workbench & Windows", "Ctrl+2", "Tile Open Floating Report Windows Side-by-Side"),
+    ("Classic Workbench & Windows", "Ctrl+W", "Close Active Report, Graph Builder, or Dialog"),
+    ("Classic Workbench & Windows", "Ctrl+Shift+W", "Close All Floating Report Windows"),
+    ("Classic Workbench & Windows", "Ctrl+B", "Toggle 3-Pane Data Table Sidebar"),
+    ("Classic Workbench & Windows", "Ctrl+G", "Open / Toggle Floating Graph Builder"),
+    ("Classic Workbench & Windows", "Ctrl+Shift+P", "Switch Profile (Classic Workbench <-> Modern Docked)"),
+    ("Classic Workbench & Windows", "Ctrl+Shift+T", "Cycle Theme (System / Light / Dark / High Contrast)"),
+    ("Classic Workbench & Windows", "Ctrl+Shift+H", "Toggle High Contrast"),
     ("Row States & Selection", "Ctrl+A", "Select All Eligible Rows"),
     ("Row States & Selection", "Ctrl+Shift+A", "Clear Row Selection"),
     ("Row States & Selection", "Ctrl+Shift+I", "Invert Row Selection"),
@@ -531,14 +533,18 @@ pub const SHORTCUT_REFERENCE: &[(&str, &str, &str)] = &[
     ("Data Table Navigation", "Ctrl+Up / Ctrl+Down", "Jump to top / bottom row in column"),
     ("Data Table Navigation", "Ctrl+Home / Ctrl+End", "Jump to top-left / bottom-right table corner"),
     ("Data Table Navigation", "PageUp / PageDown", "Jump 20 rows up / down"),
-    ("Data Table Navigation", "Shift+Up / Shift+Down", "Extend row selection range"),
-    ("Data Table Navigation", "Space / Enter / Esc", "Toggle row / Edit cell / Cancel or clear"),
-    ("Analyses & Graphs", "Ctrl+D", "Distribution"),
-    ("Analyses & Graphs", "Ctrl+F", "Fit Y by X"),
-    ("Analyses & Graphs", "Ctrl+M", "Fit Model"),
-    ("Analyses & Graphs", "Ctrl+Alt+M", "Multivariate"),
-    ("Analyses & Graphs", "Ctrl+Alt+C", "Contingency"),
-    ("Analyses & Graphs", "Ctrl+G", "Graph Builder"),
+    ("Data Table Navigation", "Shift+Up / Shift+Down", "Extend contiguous row selection"),
+    ("Data Table Navigation", "Space / Enter / Esc", "Toggle row / Edit cell / Cancel edit or clear"),
+    ("Analyses & Graphs", "Ctrl+D", "Distribution (floating report)"),
+    ("Analyses & Graphs", "Ctrl+F", "Fit Y by X (floating report)"),
+    ("Analyses & Graphs", "Ctrl+M", "Fit Model (floating report)"),
+    ("Analyses & Graphs", "Ctrl+Alt+M", "Multivariate (floating report)"),
+    ("Analyses & Graphs", "Ctrl+Alt+C", "Contingency (floating report)"),
+    ("Engineering Workbenches", "Ctrl+Alt+Shift+F / R / O", "DOE: Factorial / Response Surface / D-Optimal"),
+    ("Engineering Workbenches", "Ctrl+Alt+Shift+C / K / G", "Quality: SPC / Capability / Gage R&R"),
+    ("Engineering Workbenches", "Ctrl+Alt+Shift+M / L / X", "Reliability: Kaplan-Meier / Life Test / Cox-ALT"),
+    ("Engineering Workbenches", "Ctrl+Alt+Shift+N / S / B", "Advanced: Mixed Models / Time Series-DSP / Bayesian"),
+    ("Engineering Workbenches", "Ctrl+Alt+Shift+E", "Plugins & Extensions"),
     ("File & Tables", "Ctrl+O", "Import CSV / Parquet"),
     ("File & Tables", "Ctrl+Shift+D", "Load Demo Dataset"),
     ("File & Tables", "Ctrl+Shift+S", "Export CSV"),
@@ -546,6 +552,60 @@ pub const SHORTCUT_REFERENCE: &[(&str, &str, &str)] = &[
     ("File & Tables", "Ctrl+Alt+S", "Summary Table"),
     ("File & Tables", "Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z", "Undo / Redo"),
 ];
+
+/// Clean-room keyboard shortcut reference for `ModernDocked` (single-window
+/// tiled layout: Linked Plots left + Data Grid center + Analysis & Profiler right).
+pub const SHORTCUT_REFERENCE_MODERN: &[(&str, &str, &str)] = &[
+    ("Modern Docked Layout", "Ctrl+,", "Quick Search / Command Palette"),
+    ("Modern Docked Layout", "F1 / Ctrl+/", "Keyboard Shortcuts reference (this menu)"),
+    ("Modern Docked Layout", "Drag Left Scatter", "Brush-select rows across Linked Plots & Data Grid"),
+    ("Modern Docked Layout", "Click Left Scatter", "Clear brushed row selection"),
+    ("Modern Docked Layout", "Ctrl+1", "Focus Docked Data Grid (close dialogs)"),
+    ("Modern Docked Layout", "Ctrl+W", "Close Active Modal or Engineering Drawer"),
+    ("Modern Docked Layout", "Ctrl+Shift+P", "Switch Profile (Modern Docked <-> Classic Workbench)"),
+    ("Modern Docked Layout", "Ctrl+Shift+T", "Cycle Theme (System / Light / Dark / High Contrast)"),
+    ("Modern Docked Layout", "Ctrl+Shift+H", "Toggle High Contrast"),
+    ("Row States & Selection", "Ctrl+A", "Select All Eligible Rows"),
+    ("Row States & Selection", "Ctrl+Shift+A", "Clear Row Selection"),
+    ("Row States & Selection", "Ctrl+Shift+I", "Invert Row Selection"),
+    ("Row States & Selection", "Ctrl+E", "Exclude Selected Rows"),
+    ("Row States & Selection", "Ctrl+Shift+E", "Hide & Exclude Selected Rows"),
+    ("Row States & Selection", "Ctrl+H", "Hide Selected Rows"),
+    ("Row States & Selection", "Ctrl+L", "Label Selected Rows"),
+    ("Row States & Selection", "Ctrl+Shift+U", "Clear All Row States (Exclusions / Hide / Labels)"),
+    ("Data Table Navigation", "Arrows / Tab / Shift+Tab", "Move active cell cursor"),
+    ("Data Table Navigation", "Ctrl+Left / Ctrl+Right", "Jump to first / last column in row"),
+    ("Data Table Navigation", "Ctrl+Up / Ctrl+Down", "Jump to top / bottom row in column"),
+    ("Data Table Navigation", "Ctrl+Home / Ctrl+End", "Jump to top-left / bottom-right table corner"),
+    ("Data Table Navigation", "PageUp / PageDown", "Jump 20 rows up / down"),
+    ("Data Table Navigation", "Shift+Up / Shift+Down", "Extend contiguous row selection"),
+    ("Data Table Navigation", "Space / Enter / Esc", "Toggle row / Edit cell / Cancel edit or clear"),
+    ("Analyses & Drawers", "Ctrl+D / Ctrl+F / Ctrl+M", "Distribution / Fit Y by X / Fit Model dialog"),
+    ("Analyses & Drawers", "Ctrl+Alt+M / Ctrl+Alt+C", "Multivariate / Contingency dialog"),
+    ("Analyses & Drawers", "Ctrl+Alt+Shift+F / R / O", "DOE Drawer: Factorial / RSM / D-Optimal"),
+    ("Analyses & Drawers", "Ctrl+Alt+Shift+C / K / G", "Quality Drawer: SPC / Capability / Gage R&R"),
+    ("Analyses & Drawers", "Ctrl+Alt+Shift+M / L / X", "Reliability Drawer: KM / Life Test / Cox-ALT"),
+    ("Analyses & Drawers", "Ctrl+Alt+Shift+N / S / B", "Advanced Drawer: Mixed / Time Series-DSP / Bayes"),
+    ("File & Tables", "Ctrl+O", "Import CSV / Parquet"),
+    ("File & Tables", "Ctrl+Shift+D", "Load Demo Dataset"),
+    ("File & Tables", "Ctrl+Shift+S", "Export CSV"),
+    ("File & Tables", "Ctrl+Alt+L", "New Formula Column"),
+    ("File & Tables", "Ctrl+Alt+S", "Summary Table"),
+    ("File & Tables", "Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z", "Undo / Redo"),
+];
+
+/// Default keyboard shortcut reference (Classic Workbench).
+pub const SHORTCUT_REFERENCE: &[(&str, &str, &str)] = SHORTCUT_REFERENCE_CLASSIC;
+
+/// Return the profile-specific keyboard shortcut reference table.
+pub fn shortcut_reference_for_profile(
+    profile: WorkspaceProfile,
+) -> &'static [(&'static str, &'static str, &'static str)] {
+    match profile {
+        WorkspaceProfile::ClassicWorkbench => SHORTCUT_REFERENCE_CLASSIC,
+        WorkspaceProfile::ModernDocked => SHORTCUT_REFERENCE_MODERN,
+    }
+}
 
 /// Every action exposed in the Quick Search command palette (clean-room).
 pub const QUICK_SEARCH_ACTIONS: &[MenuAction] = &[
@@ -749,6 +809,12 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
 
         ui.menu_button("Help", |ui| {
             render_menu_entries(ui, HELP_MENU, config, &mut events);
+            ui.separator();
+            let active_name = match config.profile {
+                WorkspaceProfile::ClassicWorkbench => "Classic Workbench",
+                WorkspaceProfile::ModernDocked => "Modern Docked",
+            };
+            ui.weak(format!("Active profile: {active_name}"));
         });
 
         ui.separator();
@@ -767,6 +833,9 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
         {
             config.cycle_theme();
             events.push(MenuAction::CycleTheme);
+        }
+        if ui.small_button("Hotkeys (F1)").clicked() {
+            events.push(MenuAction::KeyboardShortcuts);
         }
     });
 

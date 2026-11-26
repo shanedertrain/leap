@@ -536,10 +536,37 @@ fn quick_search_shortcuts_modal_and_window_hotkeys() {
     let _ = frame_with_key(&mut app, &c, 1.2, egui::Key::Escape, egui::Modifiers::NONE);
     assert!(!app.is_quick_search_open());
 
-    // F1 opens Keyboard Shortcuts modal; Ctrl+W closes it.
-    let out = frame_with_key(&mut app, &c, 1.4, egui::Key::F1, egui::Modifiers::NONE);
+    // F1 opens Keyboard Shortcuts modal; switching profile adapts its entries live.
+    let out_classic = frame_with_key(&mut app, &c, 1.4, egui::Key::F1, egui::Modifiers::NONE);
     assert!(app.is_shortcuts_open());
-    assert_clean_no_third_party_names(&out);
+    assert_clean_no_third_party_names(&out_classic);
+    let classic_entries = leap_app::workspace::shortcut_reference_for_profile(
+        WorkspaceProfile::ClassicWorkbench,
+    );
+    let modern_entries = leap_app::workspace::shortcut_reference_for_profile(
+        WorkspaceProfile::ModernDocked,
+    );
+    assert!(
+        classic_entries.iter().any(|(_, k, _)| *k == "Ctrl+2"),
+        "Classic profile shortcuts must include floating report tiling (Ctrl+2)"
+    );
+    assert!(
+        !modern_entries.iter().any(|(_, k, _)| *k == "Ctrl+2"),
+        "Modern Docked shortcuts must omit Classic-only floating report tiling (Ctrl+2)"
+    );
+    assert!(
+        modern_entries.iter().any(|(cat, _, _)| *cat == "Modern Docked Layout"),
+        "Modern Docked shortcuts must surface Modern Docked Layout section"
+    );
+
+    // Switch profile while shortcuts modal is open and render cleanly.
+    app.set_profile(WorkspaceProfile::ModernDocked);
+    let out_modern = frame(&mut app, &c, 1.5);
+    assert!(app.is_shortcuts_open());
+    assert_clean_no_third_party_names(&out_modern);
+    app.set_profile(WorkspaceProfile::ClassicWorkbench);
+
+    // Ctrl+W closes the shortcuts modal.
     let _ = frame_with_key(&mut app, &c, 1.6, egui::Key::W, egui::Modifiers::CTRL);
     assert!(!app.is_shortcuts_open());
 
