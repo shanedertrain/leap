@@ -31,6 +31,11 @@ pub enum SidebarAction {
     InvertSelection,
     ExcludeSelected,
     ClearExclusions,
+    RunScript(String),
+    HideSelected,
+    UnhideAll,
+    LabelSelected,
+    ClearLabels,
 }
 
 /// Live row-state counts.
@@ -52,6 +57,83 @@ pub fn glyph_for(t: ModelingType) -> &'static str {
     }
 }
 
+/// Paint a crisp 12x12 vector modeling-type badge via `ui.painter()`.
+/// Continuous = teal ramp/triangle; Ordinal = amber 3-step bars;
+/// Nominal = violet 3 distinct categorical bars/dots.
+pub fn paint_modeling_badge(ui: &mut egui::Ui, ty: ModelingType) {
+    let (rect, _resp) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+    let painter = ui.painter();
+    let dark = ui.visuals().dark_mode;
+    let fill = match ty {
+        ModelingType::Continuous => {
+            if dark { egui::Color32::from_rgb(64, 200, 190) } else { egui::Color32::from_rgb(0, 120, 112) }
+        }
+        ModelingType::Ordinal => {
+            if dark { egui::Color32::from_rgb(255, 190, 80) } else { egui::Color32::from_rgb(150, 95, 10) }
+        }
+        ModelingType::Nominal => {
+            if dark { egui::Color32::from_rgb(205, 150, 255) } else { egui::Color32::from_rgb(95, 40, 160) }
+        }
+    };
+    let r = rect;
+    match ty {
+        ModelingType::Continuous => {
+            // Teal ramp: three ascending steps plus a triangle silhouette.
+            let steps = [0.45f32, 0.7, 1.0];
+            for (i, h) in steps.iter().enumerate() {
+                let w = r.width() / 3.0;
+                let x = r.left() + i as f32 * w;
+                let bar_h = r.height() * h;
+                painter.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x, r.bottom() - bar_h), egui::vec2(w - 1.0, bar_h)),
+                    1.0,
+                    fill,
+                );
+            }
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(r.left(), r.bottom()),
+                    egui::pos2(r.right(), r.bottom()),
+                    egui::pos2(r.right(), r.top()),
+                ],
+                fill.linear_multiply(0.4),
+                egui::Stroke::NONE,
+            ));
+        }
+        ModelingType::Ordinal => {
+            // Amber 3-step bars, increasing height.
+            let steps = [0.35f32, 0.65, 1.0];
+            for (i, h) in steps.iter().enumerate() {
+                let w = r.width() / 3.0;
+                let x = r.left() + i as f32 * w + 0.5;
+                let bar_h = r.height() * h;
+                painter.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x, r.bottom() - bar_h), egui::vec2(w - 1.5, bar_h)),
+                    1.0,
+                    fill,
+                );
+            }
+        }
+        ModelingType::Nominal => {
+            // Violet 3 distinct categorical marks (dot, ring, small square).
+            let cy = r.center().y;
+            let spacing = r.width() / 3.0;
+            for i in 0..3 {
+                let cx = r.left() + spacing * (i as f32 + 0.5);
+                match i {
+                    0 => painter.circle_filled(egui::pos2(cx, cy), 2.6, fill),
+                    1 => painter.circle_stroke(egui::pos2(cx, cy), 2.6, egui::Stroke::new(1.6f32, fill)),
+                    _ => painter.rect_filled(
+                        egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(4.6, 4.6)),
+                        1.0,
+                        fill,
+                    ),
+                };
+            }
+        }
+    }
+}
+
 /// Cycle order used by the click-to-cycle interaction.
 pub fn next_type(t: ModelingType) -> ModelingType {
     match t {
@@ -59,6 +141,15 @@ pub fn next_type(t: ModelingType) -> ModelingType {
         ModelingType::Ordinal => ModelingType::Nominal,
         ModelingType::Nominal => ModelingType::Continuous,
     }
+}
+
+/// A table script entry (clean-room; payload stays as opaque JSON).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TableScript {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub payload_json: String,
 }
 
 /// Clean-room 3-pane sidebar state + renderer.
@@ -70,6 +161,7 @@ pub struct Sidebar {
     pub note: String,
     flags: Vec<RowStateFlags>,
     pending_actions: Vec<SidebarAction>,
+    pub scripts: Vec<TableScript>,
 }
 
 impl Sidebar {
@@ -81,6 +173,7 @@ impl Sidebar {
             note: String::new(),
             flags: vec![RowStateFlags::default(); row_count],
             pending_actions: Vec::new(),
+            scripts: Vec::new(),
         }
     }
 
@@ -99,6 +192,62 @@ impl Sidebar {
 
     pub fn take_actions(&mut self) -> Vec<SidebarAction> {
         std::mem::take(&mut self.pending_actions)
+    }
+
+    pub fn set_scripts(&mut self, scripts: Vec<TableScript>) {
+        self.scripts = scripts;
+    }
+
+    pub fn add_script(&mut self, script: TableScript) {
+        self.scripts.push(script);
+    }
+
+    pub fn set_flags(&mut self, flags: Vec<RowStateFlags>) {
+        self.flags = flags;
+    }
+
+    /// Hide rows currently selected (invariant preserved).
+    pub fn hide_selected(&mut self) {
+        for i in 0..self.flags.len() {
+            let f = self.flags[i].clone();
+            if f.is_selected() {
+                self.flags[i] = self.make_flags(&f, f.is_selected(), f.is_excluded(), true, f.is_labeled());
+            }
+        }
+        self.emit(SidebarAction::HideSelected);
+    }
+
+    /// Clear the hidden flag on every row.
+    pub fn unhide_all(&mut self) {
+        for i in 0..self.flags.len() {
+            let f = self.flags[i].clone();
+            if f.is_hidden() {
+                self.flags[i] = self.make_flags(&f, f.is_selected(), f.is_excluded(), false, f.is_labeled());
+            }
+        }
+        self.emit(SidebarAction::UnhideAll);
+    }
+
+    /// Label rows currently selected.
+    pub fn label_selected(&mut self) {
+        for i in 0..self.flags.len() {
+            let f = self.flags[i].clone();
+            if f.is_selected() {
+                self.flags[i] = self.make_flags(&f, f.is_selected(), f.is_excluded(), f.is_hidden(), true);
+            }
+        }
+        self.emit(SidebarAction::LabelSelected);
+    }
+
+    /// Clear the labeled flag on every row.
+    pub fn clear_labels(&mut self) {
+        for i in 0..self.flags.len() {
+            let f = self.flags[i].clone();
+            if f.is_labeled() {
+                self.flags[i] = self.make_flags(&f, f.is_selected(), f.is_excluded(), f.is_hidden(), false);
+            }
+        }
+        self.emit(SidebarAction::ClearLabels);
     }
 
     fn emit(&mut self, action: SidebarAction) {
@@ -257,6 +406,24 @@ impl Sidebar {
                     if resp.changed() {
                         self.set_note(note);
                     }
+                    if !self.scripts.is_empty() {
+                        ui.separator();
+                        ui.heading("Scripts");
+                        for idx in 0..self.scripts.len() {
+                            let script = self.scripts[idx].clone();
+                            let mut ran = false;
+                            ui.horizontal(|ui| {
+                                ui.weak(format!("[{}]", script.kind));
+                                ui.label(&script.label);
+                                if ui.small_button("Run").clicked() {
+                                    ran = true;
+                                }
+                            });
+                            if ran {
+                                self.emit(SidebarAction::RunScript(script.id.clone()));
+                            }
+                        }
+                    }
                     ui.separator();
 
                     // ── Columns pane ─────────────────────────────────────────
@@ -268,10 +435,17 @@ impl Sidebar {
                         let units = col.units.as_deref().unwrap_or("—");
                         let type_label = format!("{:?}", col.modeling_type);
                         let btn_label = format!("{glyph}  {}  ·  {type_label}  ·  {units}", col.name);
-                        let resp = ui.add(
-                            egui::Button::new(btn_label).frame(false).min_size(egui::vec2(0.0, 20.0)),
-                        );
-                        if resp.clicked() {
+                        let modeling_type = col.modeling_type;
+                        let mut clicked = false;
+                        ui.horizontal(|ui| {
+                            paint_modeling_badge(ui, modeling_type);
+                            if ui.add(
+                                egui::Button::new(btn_label).frame(false).min_size(egui::vec2(0.0, 20.0)),
+                            ).clicked() {
+                                clicked = true;
+                            }
+                        });
+                        if clicked {
                             self.cycle_column(idx);
                         }
                     }
@@ -296,6 +470,27 @@ impl Sidebar {
                     }
                     if ui.button("Clear Exclusions").clicked() {
                         self.clear_exclusions();
+                    }
+                    let buttons: [(&str, &str); 4] = [
+                        ("Hide Selected", "hide"),
+                        ("Unhide All", "unhide"),
+                        ("Label Selected", "label"),
+                        ("Clear Labels", "clear_labels"),
+                    ];
+                    let mut clicked: Option<&str> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, key) in buttons {
+                            if ui.button(label).clicked() {
+                                clicked = Some(key);
+                            }
+                        }
+                    });
+                    match clicked {
+                        Some("hide") => self.hide_selected(),
+                        Some("unhide") => self.unhide_all(),
+                        Some("label") => self.label_selected(),
+                        Some("clear_labels") => self.clear_labels(),
+                        _ => {}
                     }
                 });
                 });
@@ -435,5 +630,136 @@ mod tests {
         assert_eq!(sidebar.take_actions(), vec![SidebarAction::NoteChanged("hello".into())]);
         sidebar.set_note("hello"); // unchanged: no action
         assert!(sidebar.take_actions().is_empty());
+    }
+
+    fn sample_script(id: &str) -> TableScript {
+        TableScript {
+            id: id.into(),
+            label: format!("script-{id}"),
+            kind: "transform".into(),
+            payload_json: "{}".into(),
+        }
+    }
+
+    #[test]
+    fn set_and_add_scripts_and_run_emits_run_script() {
+        let mut sidebar = sample_sidebar(1);
+        assert!(sidebar.scripts.is_empty());
+        sidebar.set_scripts(vec![sample_script("a"), sample_script("b")]);
+        assert_eq!(sidebar.scripts.len(), 2);
+        sidebar.add_script(sample_script("c"));
+        assert_eq!(sidebar.scripts.len(), 3);
+        assert_eq!(sidebar.scripts[0].kind, "transform");
+        // Simulate the Run button handler path.
+        let id = sidebar.scripts[1].id.clone();
+        sidebar.emit(SidebarAction::RunScript(id));
+        assert_eq!(sidebar.take_actions(), vec![SidebarAction::RunScript("b".into())]);
+    }
+
+    #[test]
+    fn scripts_render_in_table_pane_without_panic() {
+        let ctx = egui::Context::default();
+        let mut sidebar = sample_sidebar(2);
+        sidebar.add_script(sample_script("g"));
+        headless_frame(&ctx, &mut sidebar);
+        assert!(!sidebar.scripts.is_empty());
+    }
+
+    #[test]
+    fn set_flags_replaces_flags() {
+        let mut sidebar = sample_sidebar(3);
+        let flags = vec![
+            RowStateFlags::new(true, false, false, false, None, None).unwrap(),
+            RowStateFlags::new(false, false, true, true, None, None).unwrap(),
+            RowStateFlags::new(false, true, false, false, None, None).unwrap(),
+        ];
+        sidebar.set_flags(flags);
+        assert_eq!(sidebar.counts().selected, 1);
+        assert_eq!(sidebar.counts().hidden, 1);
+        assert_eq!(sidebar.counts().labeled, 1);
+        assert_eq!(sidebar.counts().excluded, 1);
+    }
+
+    #[test]
+    fn hide_selected_hides_only_selected_rows() {
+        let mut sidebar = sample_sidebar(3);
+        sidebar.flags[0] = RowStateFlags::new(true, false, false, false, None, None).unwrap();
+        sidebar.flags[1] = RowStateFlags::new(false, false, false, false, None, None).unwrap();
+        sidebar.flags[2] = RowStateFlags::new(true, false, false, true, None, None).unwrap();
+        sidebar.hide_selected();
+        assert!(sidebar.flags[0].is_hidden() && sidebar.flags[0].is_selected());
+        assert!(!sidebar.flags[1].is_hidden());
+        assert!(sidebar.flags[2].is_hidden() && sidebar.flags[2].is_labeled());
+        assert_eq!(sidebar.take_actions(), vec![SidebarAction::HideSelected]);
+        for f in sidebar.flags() {
+            assert!(!(f.is_selected() && f.is_excluded()));
+        }
+    }
+
+    #[test]
+    fn unhide_all_clears_hidden_flag() {
+        let mut sidebar = sample_sidebar(3);
+        sidebar.flags[0] = RowStateFlags::new(false, false, true, false, None, None).unwrap();
+        sidebar.flags[1] = RowStateFlags::new(true, false, true, false, None, None).unwrap();
+        sidebar.unhide_all();
+        for f in sidebar.flags() {
+            assert!(!f.is_hidden());
+        }
+        assert!(sidebar.flags[1].is_selected());
+        assert_eq!(sidebar.take_actions(), vec![SidebarAction::UnhideAll]);
+    }
+
+    #[test]
+    fn label_selected_labels_only_selected_rows() {
+        let mut sidebar = sample_sidebar(3);
+        sidebar.flags[0] = RowStateFlags::new(true, false, false, false, None, None).unwrap();
+        sidebar.flags[2] = RowStateFlags::new(false, false, false, false, None, None).unwrap();
+        sidebar.label_selected();
+        assert!(sidebar.flags[0].is_labeled());
+        assert!(!sidebar.flags[2].is_labeled());
+        assert_eq!(sidebar.counts().labeled, 1);
+        assert_eq!(sidebar.take_actions(), vec![SidebarAction::LabelSelected]);
+    }
+
+    #[test]
+    fn clear_labels_clears_labeled_flag() {
+        let mut sidebar = sample_sidebar(2);
+        sidebar.flags[0] = RowStateFlags::new(false, false, false, true, None, None).unwrap();
+        sidebar.flags[1] = RowStateFlags::new(true, false, false, true, None, None).unwrap();
+        sidebar.clear_labels();
+        for f in sidebar.flags() {
+            assert!(!f.is_labeled());
+        }
+        assert!(sidebar.flags[1].is_selected());
+        assert_eq!(sidebar.take_actions(), vec![SidebarAction::ClearLabels]);
+    }
+
+    #[test]
+    fn badge_paint_does_not_panic_in_both_themes() {
+        let ctx = egui::Context::default();
+        for dark in [false, true] {
+            let mut sidebar = sample_sidebar(1);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0))),
+                time: Some(0.0),
+                ..Default::default()
+            };
+            let visuals = if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                ctx.set_visuals(visuals.clone());
+                sidebar.render_panes(ctx);
+            });
+        }
+    }
+
+    #[test]
+    fn glyph_unchanged_for_backward_compat() {
+        assert_eq!(glyph_for(MT::Continuous), "[C]");
+        assert_eq!(glyph_for(MT::Ordinal), "[O]");
+        assert_eq!(glyph_for(MT::Nominal), "[N]");
     }
 }

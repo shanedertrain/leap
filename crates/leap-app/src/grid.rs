@@ -9,7 +9,7 @@
 //! an empty selection means "no rows selected", never "everything else
 //! excluded".
 
-use leap_core::{CellValue, ColumnMeta, ModelingType, RowId, SelectionSet};
+use leap_core::{CellValue, ColumnMeta, ModelingType, RowId, RowStateFlags, SelectionSet};
 
 /// Visible row height in pixels.
 pub const ROW_HEIGHT: f32 = 22.0;
@@ -110,6 +110,16 @@ impl GridData {
     }
 }
 
+/// Header interactions emitted by the grid's clickable column-header menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GridHeaderAction {
+    SortAsc(usize),
+    SortDesc(usize),
+    ClearSort,
+    CycleModelingType(usize),
+    NewFormulaColumn,
+}
+
 /// Per-frame rendering counters (used by tests and diagnostics).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GridFrameStats {
@@ -135,6 +145,10 @@ pub struct Grid {
     pub editing: Option<EditState>,
     pub error: Option<String>,
     pub frame_stats: GridFrameStats,
+    /// Per-row state badges (excluded/hidden/labeled) used by the gutter.
+    pub row_states: Vec<RowStateFlags>,
+    /// Pending header-menu actions, drained via [`Grid::take_header_actions`].
+    pending_header_actions: Vec<GridHeaderAction>,
 }
 
 impl Grid {
@@ -147,7 +161,17 @@ impl Grid {
             editing: None,
             error: None,
             frame_stats: GridFrameStats::default(),
+            row_states: Vec::new(),
+            pending_header_actions: Vec::new(),
         }
+    }
+
+    pub fn set_row_states(&mut self, states: Vec<RowStateFlags>) {
+        self.row_states = states;
+    }
+
+    pub fn take_header_actions(&mut self) -> Vec<GridHeaderAction> {
+        std::mem::take(&mut self.pending_header_actions)
     }
 
     // ---- selection (explicit row-ID set; no implicit exclusion) ----
@@ -329,37 +353,71 @@ impl Grid {
         } else {
             available / cols as f32
         };
+        let dark_mode = ui.visuals().dark_mode;
+        let mut pending: Vec<GridHeaderAction> = Vec::new();
         ui.horizontal(|ui| {
             // Row-number gutter header.
-            ui.allocate_ui(egui::vec2(col_w * 0.35, 24.0), |ui| {
+            ui.allocate_ui(egui::vec2(gutter_header_w(), 24.0), |ui| {
                 ui.label("row").widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Row number column")
                 });
             });
-            for meta in self.data.columns.iter() {
-                ui.allocate_ui(egui::vec2(col_w, 24.0), |ui| {
-                    let units = meta.units.as_deref().unwrap_or("-");
-                    let ty = modeling_type_label(meta.modeling_type);
-                    let header_text = format!("{}  {}  {}", meta.name, ty, units);
-                    ui.label(header_text).widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::WidgetType::Label,
-                            true,
-                            format!(
-                                "Column {}, modeling type {}, units {}",
-                                meta.name, ty, units
-                            ),
-                        )
-                    });
+            for (col_idx, meta) in self.data.columns.iter().enumerate() {
+                let units = meta.units.as_deref().unwrap_or("-");
+                let ty = modeling_type_label(meta.modeling_type);
+                let header_text = format!("{}  {}  {}", meta.name, ty, units);
+                let a11y = format!("Column {}, modeling type {}, units {}", meta.name, ty, units);
+                let dot_color = match meta.modeling_type {
+                    ModelingType::Continuous => {
+                        if dark_mode { egui::Color32::from_rgb(64, 200, 190) } else { egui::Color32::from_rgb(0, 120, 112) }
+                    }
+                    ModelingType::Ordinal => {
+                        if dark_mode { egui::Color32::from_rgb(255, 190, 80) } else { egui::Color32::from_rgb(150, 95, 10) }
+                    }
+                    ModelingType::Nominal => {
+                        if dark_mode { egui::Color32::from_rgb(205, 150, 255) } else { egui::Color32::from_rgb(95, 40, 160) }
+                    }
+                };
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(col_w, 24.0), egui::Sense::click());
+                let painter = ui.painter();
+                painter.circle_filled(rect.left_center() + egui::vec2(8.0, 0.0), 4.0, dot_color);
+                painter.text(
+                    egui::pos2(rect.left() + 18.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    header_text,
+                    egui::FontId::proportional(12.0),
+                    ui.visuals().text_color(),
+                );
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, a11y.clone())
+                });
+                resp.context_menu(|ui| {
+                    if ui.button("Sort Ascending").clicked() {
+                        pending.push(GridHeaderAction::SortAsc(col_idx));
+                    }
+                    if ui.button("Sort Descending").clicked() {
+                        pending.push(GridHeaderAction::SortDesc(col_idx));
+                    }
+                    if ui.button("Clear Sort").clicked() {
+                        pending.push(GridHeaderAction::ClearSort);
+                    }
+                    if ui.button("Cycle Modeling Type").clicked() {
+                        pending.push(GridHeaderAction::CycleModelingType(col_idx));
+                    }
+                    if ui.button("Add Formula Column...").clicked() {
+                        pending.push(GridHeaderAction::NewFormulaColumn);
+                    }
                 });
             }
         });
+        self.pending_header_actions.extend(pending);
         ui.separator();
 
         let mut capture = self.editing.clone();
         let selection = self.selection.clone();
         let cursor = self.cursor;
         let data = &self.data;
+        let row_states = &self.row_states;
         let mut rendered_rows = 0usize;
         let mut rendered_cells = 0usize;
         let mut click: Option<(usize, bool, bool)> = None; // (row, shift, command)
@@ -408,8 +466,10 @@ impl Grid {
                     rendered_rows += 1;
                     let is_selected = selection.contains(RowId(row as u64));
                     let is_cursor = cursor.row == row;
+                    let row_state = row_states.get(row);
+                    let is_excluded = row_state.map(|f| f.is_excluded()).unwrap_or(false);
 
-                    let mut bg = if is_selected {
+                    let mut bg = if is_selected && !is_excluded {
                         selected_bg
                     } else if row % 2 == 0 {
                         row_bg_even
@@ -418,6 +478,9 @@ impl Grid {
                     };
                     if is_cursor {
                         bg = bg.lerp_to_gamma(cursor_tint, 0.35);
+                    }
+                    if is_excluded {
+                        bg = bg.linear_multiply(0.82);
                     }
 
                     let (resp, painter) = ui.allocate_painter(
@@ -434,15 +497,65 @@ impl Grid {
                         );
                     }
 
-                    // Row-number gutter.
-                    let gutter_w = 56.0_f32;
+                    // Row-number gutter: row index plus compact state badges.
+                    let gutter_w = 78.0_f32;
+                    let muted_red = if dark { egui::Color32::from_rgb(230, 110, 100) } else { egui::Color32::from_rgb(170, 50, 45) };
+                    let muted_slate = if dark { egui::Color32::from_rgb(150, 165, 185) } else { egui::Color32::from_rgb(90, 105, 125) };
+                    let teal = if dark { egui::Color32::from_rgb(90, 210, 200) } else { egui::Color32::from_rgb(0, 110, 110) };
+                    let index_color = if is_excluded {
+                        gutter_color.linear_multiply(0.55)
+                    } else {
+                        gutter_color
+                    };
                     painter.text(
                         egui::pos2(resp.rect.left() + 4.0, resp.rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         format!("{row}"),
                         egui::FontId::monospace(10.0),
-                        gutter_color,
+                        index_color,
                     );
+                    let mut badge_x = resp.rect.left() + 38.0;
+                    if let Some(f) = row_state {
+                        if f.is_excluded() {
+                            painter.text(
+                                egui::pos2(badge_x, resp.rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                "X",
+                                egui::FontId::monospace(9.0),
+                                muted_red,
+                            );
+                            badge_x += 10.0;
+                        }
+                        if f.is_hidden() {
+                            painter.text(
+                                egui::pos2(badge_x, resp.rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                "H",
+                                egui::FontId::monospace(9.0),
+                                muted_slate,
+                            );
+                            badge_x += 10.0;
+                        }
+                        if f.is_labeled() {
+                            painter.text(
+                                egui::pos2(badge_x, resp.rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                "L",
+                                egui::FontId::monospace(9.0),
+                                teal,
+                            );
+                        }
+                    }
+                    // Excluded rows: light horizontal strikethrough + dimming.
+                    if is_excluded {
+                        painter.line_segment(
+                            [
+                                egui::pos2(resp.rect.left() + 2.0, resp.rect.center().y),
+                                egui::pos2(resp.rect.right() - 2.0, resp.rect.center().y),
+                            ],
+                            egui::Stroke::new(1.0_f32, muted_red.linear_multiply(0.5)),
+                        );
+                    }
                     let body_left = resp.rect.left() + gutter_w;
                     let body_width = resp.rect.width() - gutter_w;
                     let col_width = if cols == 0 {
@@ -477,12 +590,26 @@ impl Grid {
                             }
                         } else {
                             let txt = data.cell_display(row, col);
+                            let is_numeric = matches!(
+                                data.cell(row, col),
+                                Some(CellValue::Float(_)) | Some(CellValue::Int(_))
+                            );
+                            let (pos, align) = if is_numeric {
+                                (egui::pos2(cell_rect.right(), cell_rect.center().y), egui::Align2::RIGHT_CENTER)
+                            } else {
+                                (egui::pos2(cell_rect.left(), cell_rect.center().y), egui::Align2::LEFT_CENTER)
+                            };
+                            let cell_txt_color = if is_excluded {
+                                cell_text_color.linear_multiply(0.6)
+                            } else {
+                                cell_text_color
+                            };
                             ui.painter().text(
-                                egui::pos2(cell_rect.left(), cell_rect.center().y),
-                                egui::Align2::LEFT_CENTER,
+                                pos,
+                                align,
                                 txt,
                                 egui::FontId::monospace(11.0),
-                                cell_text_color,
+                                cell_txt_color,
                             );
                         }
                     }
@@ -532,6 +659,11 @@ impl Grid {
         }
         self.editing = capture;
     }
+}
+
+/// Fixed gutter width used for the row-index column (index + state badges).
+fn gutter_header_w() -> f32 {
+    78.0
 }
 
 fn modeling_type_label(ty: ModelingType) -> &'static str {
@@ -726,5 +858,73 @@ mod tests {
         assert_eq!(x.name, "x");
         assert_eq!(x.modeling_type, ModelingType::Continuous);
         assert_eq!(x.units.as_deref(), Some("unit"));
+    }
+
+    #[test]
+    fn take_header_actions_drains_pending_queue() {
+        let mut grid = Grid::new(synthetic_grid(10));
+        assert!(grid.take_header_actions().is_empty());
+        grid.pending_header_actions = vec![
+            GridHeaderAction::SortAsc(0),
+            GridHeaderAction::SortDesc(1),
+            GridHeaderAction::ClearSort,
+            GridHeaderAction::CycleModelingType(0),
+            GridHeaderAction::NewFormulaColumn,
+        ];
+        let drained = grid.take_header_actions();
+        assert_eq!(drained.len(), 5);
+        assert_eq!(drained[0], GridHeaderAction::SortAsc(0));
+        assert_eq!(drained[1], GridHeaderAction::SortDesc(1));
+        assert_eq!(drained[2], GridHeaderAction::ClearSort);
+        assert_eq!(drained[3], GridHeaderAction::CycleModelingType(0));
+        assert_eq!(drained[4], GridHeaderAction::NewFormulaColumn);
+        assert!(grid.take_header_actions().is_empty());
+    }
+
+    #[test]
+    fn set_row_states_replaces_states() {
+        let mut grid = Grid::new(synthetic_grid(5));
+        grid.set_row_states(vec![
+            RowStateFlags::new(false, true, false, true, None, None).unwrap(),
+        ]);
+        assert_eq!(grid.row_states.len(), 1);
+        assert!(grid.row_states[0].is_excluded());
+        assert!(grid.row_states[0].is_labeled());
+    }
+
+    #[test]
+    fn row_states_gutter_renders_in_light_and_dark() {
+        for dark in [false, true] {
+            let ctx = egui::Context::default();
+            let mut grid = Grid::new(synthetic_grid(8));
+            grid.set_row_states(vec![
+                RowStateFlags::new(false, true, false, false, None, None).unwrap(),
+                RowStateFlags::new(false, false, true, false, None, None).unwrap(),
+                RowStateFlags::new(false, false, false, true, None, None).unwrap(),
+            ]);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), screen())),
+                time: Some(0.0),
+                ..Default::default()
+            };
+            let visuals = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+            let _ = ctx.run(raw, |ctx| {
+                ctx.set_visuals(visuals.clone());
+                grid.ui(ctx);
+            });
+            assert!(grid.frame_stats.rows_rendered >= 1);
+        }
+    }
+
+    #[test]
+    fn excluded_row_text_is_dimmed_via_strikethrough_draw() {
+        let ctx = egui::Context::default();
+        let mut grid = Grid::new(synthetic_grid(5));
+        grid.set_row_states(vec![
+            RowStateFlags::new(false, true, false, false, None, None).unwrap(),
+        ]);
+        // Should render without panic; excluded row remains legible.
+        headless_frame(&ctx, &mut grid, screen(), 0.0);
+        assert!(grid.frame_stats.rows_rendered >= 1);
     }
 }
