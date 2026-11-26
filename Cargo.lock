@@ -405,7 +405,7 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "bench-fixtures"
-version = "1.1.0"
+version = "1.0.0"
 dependencies = [
  "arrow",
  "csv",
@@ -1983,7 +1983,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "leap-app"
-version = "1.1.0"
+version = "1.0.0"
 dependencies = [
  "eframe",
  "egui",
@@ -2000,7 +2000,7 @@ dependencies = [
 
 [[package]]
 name = "leap-cli"
-version = "1.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "leap-core",
@@ -2014,7 +2014,7 @@ dependencies = [
 
 [[package]]
 name = "leap-core"
-version = "1.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2023,7 +2023,7 @@ dependencies = [
 
 [[package]]
 name = "leap-data"
-version = "1.1.0"
+version = "1.0.0"
 dependencies = [
  "arrow",
  "csv",
@@ -2039,7 +2039,7 @@ dependencies = [
 
 [[package]]
 name = "leap-plot"
-version = "1.1.0"
+version = "1.0.0"
 dependencies = [
  "leap-core",
  "plotters",
@@ -2050,7 +2050,7 @@ dependencies = [
 
 [[package]]
 name = "leap-stats"
-version = "1.1.0"
+version = "1.0.0"
 dependencies = [
  "faer",
  "leap-core",
@@ -3222,7 +3222,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "r02-numerics"
-version = "1.1.0"
+version = "1.0.0"
 dependencies = [
  "faer",
  "serde",
@@ -3232,7 +3232,7 @@ dependencies = [
 
 [[package]]
 name = "r04-desktop-ui"
-version = "1.1.0"
+version = "1.0.0"
 dependencies = [
  "egui",
  "egui_plot",
@@ -3242,7 +3242,7 @@ dependencies = [
 
 [[package]]
 name = "r05-data-model"
-version = "1.1.0"
+version = "1.0.0"
 dependencies = [
  "arrow",
  "parquet",
@@ -3255,7 +3255,7 @@ dependencies = [
 
 [[package]]
 name = "r06-plot-engine"
-version = "1.1.0"
+version = "1.0.0"
 dependencies = [
  "plotters",
  "serde",

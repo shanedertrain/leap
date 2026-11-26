@@ -5,13 +5,36 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.1.0] — Gate 7 Expansion Release (2026-11-25)
+## [1.0.0] — Public 1.0.0 Release (2026-11-26)
 
-Feature expansion release adding mixed-effects modeling, time-series and signal
-processing (DSP), Bayesian inference, and sandboxed subprocess plugins
-(ADR-0005), with GPG-signed release bundles and tags.
+First public release of **LEAP — Linked Exploratory Analysis & Plotting**: a
+free, open-source, Rust-first, 100% offline native statistical engineering
+workbench (`leap-desktop` + `leap` CLI), licensed **GPL-3.0-or-later**, with
+GPG-signed release bundles, corresponding source archive, and comprehensive
+documentation.
 
-### G7 — Expansion: Mixed Models, Time Series / DSP, Bayesian & Plugins
+### Classic Workbench UI, Workspaces & Documentation
+
+- **Classic Workbench & Modern Docked Profiles:** table-first 3-pane sidebar
+  (Table/Scripts, Columns with vector modeling-type badges, Rows live state
+  counts), virtualized Data Grid with 78px row-state gutter (`X`/`H`/`L` +
+  excluded strikethrough), right-aligned numeric cells, clickable column header
+  menus, multi-window floating reports (cascade & side-by-side tiling), and a
+  dedicated floating Interactive Graph Builder (6 layers + Smoother, Color
+  grouping, Wrap faceting, Hidden/Labeled row support).
+- **Single-File `.leapw` Workspaces:** lightweight, Git-friendly JSON workspace
+  files storing relative dataset references (zero data duplication) while
+  restoring open reports, Graph Builder config, row states, formulas, scripts,
+  engineering tab bindings, and themes — plus moved-folder portability, drift
+  notices, Locate Missing Dataset recovery, and `leap workspace inspect`.
+- **Keyboard-First Productivity:** Quick Search command palette (`Ctrl+,`),
+  profile-aware Keyboard Shortcuts reference (`F1` / `Ctrl+/`), full row-state
+  & table navigation hotkeys, and `Help → Documentation...`.
+- **Comprehensive Documentation Site:** 29-page MkDocs Material site with
+  GitHub Pages deployment and a deterministic 25-screenshot regeneration corpus
+  (`scripts/docs/generate_screenshots.sh`).
+
+### Advanced Modeling, Time Series / DSP, Bayesian & Plugins
 
 - **Mixed Models & Repeated Measures:** linear mixed-effects models (REML/ML,
   ICC, BLUP, Satterthwaite df), repeated-measures ANOVA with Mauchly /
@@ -29,19 +52,13 @@ processing (DSP), Bayesian inference, and sandboxed subprocess plugins
 - **Sandboxed Plugins (ADR-0005):** default-deny plugin trust store with SHA-256
   digest pinning and isolated NDJSON subprocess host (`env_clear()`, timeout
   enforcement, output-byte cap).
-- **CLI & Desktop:** 7 new CLI subcommands (`mixed`, `timeseries`, `arima`,
-  `fft`, `filter`, `bayes`, `plugin` — 27 total) and 3 new interactive desktop
-  panels (Time Series & DSP, Bayesian & Mixed Models, Plugins & Extensions).
+- **CLI & Desktop:** 28 CLI subcommands (`inspect`, `fit-ols`, `export-svg`,
+  `project`, `workspace`, `ttest`, `nonparametric`, `contingency`, `glm`, `pca`,
+  `distribution`, `formula`, `graph-svg`, `doe`, `spc`, `capability`,
+  `gage-rr`, `survival`, `lifetest`, `cox`, `alt`, `mixed`, `timeseries`,
+  `arima`, `fft`, `filter`, `bayes`, `plugin`) with full desktop parity.
 
-## [1.0.0] — Stable 1.0 Release (2026-11-25)
-
-First stable release: a free, open-source, Rust-first, 100% offline native
-statistical workbench for interactive exploration, regression, design of
-experiments, quality engineering and reliability. Licensed
-**GPL-3.0-or-later**; build and release instructions are in
-[docs/REPRODUCIBLE_BUILD.md](docs/REPRODUCIBLE_BUILD.md).
-
-### G6 — Stable 1.0 Release hardening
+### Release Hardening & Engineering Foundations (G1–G6)
 
 - Verbatim GNU GPL-3.0-or-later license text, third-party notice audit, and the
   reproducible offline build/source-delivery recipe.

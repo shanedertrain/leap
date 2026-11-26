@@ -107,10 +107,8 @@ bash scripts/package_source.sh
 gpg --armor --detach-sign --yes --local-user 8B08FF00398163AE dist/SHA256SUMS.txt
 
 # Recipient verification:
-(cd dist/leap-1.1.0-x86_64 && gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+(cd dist/leap-1.0.0-x86_64 && gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
 (cd dist && gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
 ```
 
-*(Historical note: the initial `v1.0.0` tag was cut under an explicit unsigned
-owner-waiver prior to key generation; `v1.1.0` and subsequent releases are
-GPG-signed with key `8B08FF00398163AE`.)*
+All official releases starting with `v1.0.0` are GPG-signed with key `8B08FF00398163AE`.

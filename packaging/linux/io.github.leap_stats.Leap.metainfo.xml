@@ -21,14 +21,9 @@
     <mime-type>application/vnd.apache.parquet</mime-type>
   </mime_types>
   <releases>
-    <release version="1.1.0" date="2026-11-25">
+    <release version="1.0.0" date="2026-11-26">
       <description>
-        <p>Gate 7 expansion release: mixed-effects models, repeated-measures ANOVA, time-series and ARIMA forecasting, FFT/filter DSP, Bayesian conjugate/MCMC/A-B inference, and sandboxed ADR-0005 plugins.</p>
-      </description>
-    </release>
-    <release version="1.0.0" date="2026-11-25">
-      <description>
-        <p>Initial 1.0.0 release.</p>
+        <p>Initial public 1.0.0 release: Classic Workbench and Modern Docked profiles, linked exploration, OLS/GLM/PCA/contingency, Interactive Graph Builder, single-file .leapw workspaces, DOE/Quality/Reliability, mixed-effects models, time-series and DSP, Bayesian inference, and sandboxed offline plugins.</p>
       </description>
     </release>
   </releases>
