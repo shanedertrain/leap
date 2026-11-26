@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  SPDX-License-Identifier: CC0-1.0
+-->
+<component type="desktop-application">
+  <id>io.github.leap_stats.Leap</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>LEAP</name>
+  <summary>Linked Exploratory Analysis &amp; Plotting</summary>
+  <description>
+    <p>LEAP is a free, open-source, offline statistical workbench for interactive data exploration, regression, DOE, quality and reliability analysis. All core functionality works 100% offline.</p>
+  </description>
+  <launchable type="desktop-id">leap-desktop.desktop</launchable>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <mime_types>
+    <mime-type>text/csv</mime-type>
+    <mime-type>application/vnd.apache.parquet</mime-type>
+  </mime_types>
+  <releases>
+    <release version="1.0.0" date="2026-11-25">
+      <description>
+        <p>Initial 1.0.0 release.</p>
+      </description>
+    </release>
+  </releases>
+</component>
