@@ -217,25 +217,55 @@ fn bayes_conjugate_matches_leap_stats_bayes_ab() {
 
 #[test]
 fn bayes_lmm_matches_leap_stats_mixed() {
+    // Reproduce the panel's exact demo inputs through its public fixture
+    // helper, then run an independent `leap_stats::mixed::fit_mixed` here.
+    // Comparing only against `panel.lmm_fit()` would be tautological, since
+    // that method is the very delegated call the summary is built from.
+    let panel_defaults = BayesPanel::new();
+    let (y, x, groups) = leap_app::bayes_panel::demo_lmm_data(panel_defaults.n_groups);
+    let spec = leap_stats::mixed::MixedSpec {
+        y: &y,
+        x: &x,
+        groups: &groups,
+        slopes: None,
+        mode: leap_stats::mixed::EstimationMode::Reml,
+    };
+    let token = leap_core::CancelToken::new();
+    let ref_fit = leap_stats::mixed::fit_mixed(&spec, &token).unwrap();
+
     let mut panel = BayesPanel::new();
     let s = panel.lmm_summary().unwrap();
-    // Reproduce the exact inputs the panel uses and fit via leap-stats.
-    let n_groups = panel.n_groups;
-    // Build identical demo data (same deterministic generator, same seed).
-    // The panel does not expose the demo series; recompute through the same
-    // module constants by re-calling lmm_fit (which is the delegated call).
-    let fit = panel.lmm_fit().unwrap();
-    approx(s.sigma2_hat, fit.sigma_e_sq, 1e-12, "LMM sigma2_hat");
-    approx(s.tau2_hat, fit.sigma_u0_sq, 1e-12, "LMM tau2_hat");
-    approx(s.icc, fit.icc, 1e-12, "LMM ICC");
-    assert_eq!(s.fixed_effects.len(), fit.beta_rows.len());
-    for (row, fit_row) in s.fixed_effects.iter().zip(fit.beta_rows.iter()) {
-        approx(row.estimate, fit_row.estimate, 1e-12, "LMM fixed-effect estimate");
-        approx(row.std_error, fit_row.std_error, 1e-12, "LMM fixed-effect SE");
-        approx(row.t_stat, fit_row.t_stat, 1e-12, "LMM fixed-effect t");
-        approx(row.p_value, fit_row.p_value, 1e-10, "LMM fixed-effect p");
+
+    approx(s.sigma2_hat, ref_fit.sigma_e_sq, 1e-12, "residual variance sigma_e^2");
+    approx(s.tau2_hat, ref_fit.sigma_u0_sq, 1e-12, "group variance sigma_u0^2");
+    approx(s.icc, ref_fit.icc, 1e-12, "ICC");
+
+    assert_eq!(
+        s.fixed_effects.len(),
+        ref_fit.beta_rows.len(),
+        "fixed-effect row count"
+    );
+    for (i, (row, ref_row)) in s.fixed_effects.iter().zip(ref_fit.beta_rows.iter()).enumerate() {
+        approx(row.estimate, ref_row.estimate, 1e-12, &format!("beta[{i}] estimate"));
+        approx(row.std_error, ref_row.std_error, 1e-12, &format!("beta[{i}] SE"));
+        approx(row.t_stat, ref_row.t_stat, 1e-12, &format!("beta[{i}] t"));
+        approx(row.p_value, ref_row.p_value, 1e-10, &format!("beta[{i}] p"));
     }
-    assert_eq!(s.blup_intervals.len(), n_groups);
+
+    assert_eq!(
+        s.blup_intervals.len(),
+        ref_fit.blup_intercept.len(),
+        "BLUP count"
+    );
+    for (i, (name, est)) in s.blup_intervals.iter().enumerate() {
+        assert_eq!(name, &format!("Group {:02}", i + 1), "BLUP label {i}");
+        approx(*est, ref_fit.blup_intercept[i], 1e-12, &format!("BLUP[{i}]"));
+    }
+
+    // A degenerate reference fit would make parity meaningless.
+    assert!(ref_fit.sigma_e_sq > 0.0 && ref_fit.sigma_u0_sq > 0.0);
+    assert!(ref_fit.icc > 0.0 && ref_fit.icc < 1.0);
+    assert!(ref_fit.n_groups == panel_defaults.n_groups);
 }
 
 #[test]
