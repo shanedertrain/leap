@@ -755,7 +755,7 @@ impl Grid {
 
                     if resp.clicked() {
                         let shift = ui.ctx().input(|i| i.modifiers.shift);
-                        let command = ui.ctx().input(|i| i.modifiers.command);
+                        let command = ui.ctx().input(|i| i.modifiers.command || i.modifiers.ctrl);
                         click = Some((row, shift, command));
                     }
                 }

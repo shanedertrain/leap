@@ -3680,7 +3680,9 @@ impl LeapApp {
                 egui::ScrollArea::vertical()
                     .id_salt("quick_search_results")
                     .max_height(320.0)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         for script in &scripts {
                             if !needle.is_empty()
                                 && !script.label.to_lowercase().contains(&needle)
@@ -3712,7 +3714,7 @@ impl LeapApp {
                             let row_label = if chord.is_empty() {
                                 name.to_string()
                             } else {
-                                format!("{name}   [{chord}]")
+                                format!("{name} ({chord})")
                             };
                             if ui.button(row_label).clicked() {
                                 chosen_action = Some(action);
@@ -3763,7 +3765,9 @@ impl LeapApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(580.0)
+            .min_width(520.0)
+            .min_height(260.0)
+            .default_width(620.0)
             .default_height(500.0)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
@@ -3778,14 +3782,17 @@ impl LeapApp {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.shortcuts_filter)
                         .desired_width(f32::INFINITY)
-                        .hint_text("Filter shortcuts by key or action... (F1 / Ctrl+/ to toggle, Esc to close)"),
+                        .hint_text("Filter shortcuts by key or action... (F1 / Ctrl+/) to toggle, (Esc) to close"),
                 );
                 ui.separator();
                 let needle = self.shortcuts_filter.trim().to_lowercase();
+                // Pin a solid scrollbar to the absolute right edge of the popup.
+                ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
                 egui::ScrollArea::vertical()
                     .id_salt(("shortcuts_ref_scroll", profile_name))
-                    .max_height(400.0)
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         let mut current_cat = "";
                         let mut shown = 0usize;
                         for &(cat, chord, desc) in entries {
@@ -3806,9 +3813,9 @@ impl LeapApp {
                             shown += 1;
                             ui.horizontal(|ui| {
                                 ui.add_sized(
-                                    egui::vec2(210.0, 18.0),
+                                    egui::vec2(226.0, 18.0),
                                     egui::Label::new(
-                                        egui::RichText::new(chord).monospace().strong(),
+                                        egui::RichText::new(format!("({chord})")).monospace().strong(),
                                     ),
                                 );
                                 ui.label(desc);
@@ -3958,9 +3965,59 @@ impl LeapApp {
             }
             self.grid.show_in_ui(ui);
         });
+        self.sync_after_grid(ctx);
 
         self.render_report_windows(ctx);
         self.render_graph_builder_window(ctx);
+    }
+
+    /// Propagate Data Grid row-selection changes and column-header menu actions
+    /// back into the app's canonical selection, row states, and 3-pane sidebar.
+    fn sync_after_grid(&mut self, ctx: &Context) {
+        if self.grid.selection != self.selection {
+            let next_sel = self.grid.selection.clone();
+            self.set_selection(next_sel);
+            // Enforce the strict !(selected && excluded) invariant across all views.
+            self.commit_row_states();
+            ctx.request_repaint();
+        }
+        let header_actions = self.grid.take_header_actions();
+        if !header_actions.is_empty() {
+            for action in header_actions {
+                match action {
+                    grid::GridHeaderAction::SortAsc(col) => {
+                        if let Some(c) = self.columns.get(col) {
+                            let name = c.name.clone();
+                            self.set_sort_view(&name, SortOrder::Ascending);
+                        }
+                    }
+                    grid::GridHeaderAction::SortDesc(col) => {
+                        if let Some(c) = self.columns.get(col) {
+                            let name = c.name.clone();
+                            self.set_sort_view(&name, SortOrder::Descending);
+                        }
+                    }
+                    grid::GridHeaderAction::ClearSort => {
+                        self.clear_sort();
+                    }
+                    grid::GridHeaderAction::CycleModelingType(col) => {
+                        if let Some(c) = self.columns.get_mut(col) {
+                            c.modeling_type = match c.modeling_type {
+                                ModelingType::Continuous => ModelingType::Nominal,
+                                ModelingType::Nominal => ModelingType::Ordinal,
+                                ModelingType::Ordinal => ModelingType::Continuous,
+                            };
+                            self.sync_grid();
+                            self.refresh_sidebar();
+                        }
+                    }
+                    grid::GridHeaderAction::NewFormulaColumn => {
+                        self.formula_open = true;
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
     }
 
     /// Floating Multi-Window Reports, cascaded by default or tiled in a row.
@@ -4014,15 +4071,18 @@ impl LeapApp {
                     focus_after = Some(*id);
                 }
             });
-            self.selection = sel.clone();
-            self.linked.selection = sel.clone();
-            self.grid.selection = sel.clone();
-            // Re-sync selected bits from the brushed selection before
-            // committing — otherwise commit_row_states() re-derives the
-            // selection from stale flags and wipes the brush. This is what
-            // makes the brush propagate to sibling reports.
-            self.sync_flags_from_selection();
-            self.commit_row_states();
+            if sel != self.selection {
+                self.selection = sel.clone();
+                self.linked.selection = sel.clone();
+                self.grid.selection = sel.clone();
+                // Re-sync selected bits from the brushed selection before
+                // committing — otherwise commit_row_states() re-derives the
+                // selection from stale flags and wipes the brush. This is what
+                // makes the brush propagate to sibling reports.
+                self.sync_flags_from_selection();
+                self.commit_row_states();
+                ctx.request_repaint();
+            }
             if let Some(fid) = focus_after {
                 self.focused_report = Some(fid);
             }
@@ -4073,14 +4133,17 @@ impl LeapApp {
                 );
             });
         self.show_graph_builder = close;
-        self.selection = selection.clone();
-        self.linked.selection = selection.clone();
-        self.grid.selection = selection;
-        // Re-sync selected bits from the brushed selection before committing —
-        // otherwise commit_row_states() re-derives the selection from stale
-        // flags and wipes the brush (so the grid and reports stay in sync).
-        self.sync_flags_from_selection();
-        self.commit_row_states();
+        if selection != self.selection {
+            self.selection = selection.clone();
+            self.linked.selection = selection.clone();
+            self.grid.selection = selection;
+            // Re-sync selected bits from the brushed selection before committing —
+            // otherwise commit_row_states() re-derives the selection from stale
+            // flags and wipes the brush (so the grid and reports stay in sync).
+            self.sync_flags_from_selection();
+            self.commit_row_states();
+            ctx.request_repaint();
+        }
         let actions = self.interactive_gb.take_actions();
         for action in actions {
             match action {
@@ -4167,6 +4230,7 @@ impl LeapApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             self.grid.show_in_ui(ui);
         });
+        self.sync_after_grid(ctx);
     }
 
 }

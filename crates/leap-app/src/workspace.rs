@@ -718,7 +718,12 @@ fn render_menu_entries(
     events: &mut Vec<MenuAction>,
 ) {
     for entry in entries {
-        let label = format!("{}  {}", entry.label(), entry.shortcut());
+        let shortcut = entry.shortcut();
+        let label = if shortcut.is_empty() {
+            entry.label().to_string()
+        } else {
+            format!("{} ({shortcut})", entry.label())
+        };
         if ui.button(label).clicked() {
             apply_event(config, entry.action);
             events.push(entry.action);
@@ -823,12 +828,17 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
             WorkspaceProfile::ModernDocked => ("Modern Docked", true),
         };
         ui.weak(profile_label);
-        if ui.small_button("Toggle Profile").clicked() {
+        if ui
+            .small_button("Toggle Profile")
+            .on_hover_text("Switch Profile (Ctrl+Shift+P)")
+            .clicked()
+        {
             config.cycle_profile();
             events.push(MenuAction::SwitchProfile);
         }
         if ui
             .small_button(format!("Theme: {}", config.theme.label()))
+            .on_hover_text("Cycle Theme (Ctrl+Shift+T)")
             .clicked()
         {
             config.cycle_theme();
@@ -980,7 +990,12 @@ pub fn render_quick_toolbar(
             ("Demo", MenuAction::LoadDemoData),
         ];
         for &(label, action) in quick {
-            if ui.small_button(label).clicked() {
+            let mut resp = ui.small_button(label);
+            let sc = action.shortcut_label();
+            if !sc.is_empty() {
+                resp = resp.on_hover_text(format!("{} ({sc})", action.display_label()));
+            }
+            if resp.clicked() {
                 events.push(action);
             }
         }
@@ -992,7 +1007,12 @@ pub fn render_quick_toolbar(
             ("Graph Builder", MenuAction::GraphBuilder),
         ];
         for &(label, action) in analyses {
-            if ui.small_button(label).clicked() {
+            let mut resp = ui.small_button(label);
+            let sc = action.shortcut_label();
+            if !sc.is_empty() {
+                resp = resp.on_hover_text(format!("{} ({sc})", action.display_label()));
+            }
+            if resp.clicked() {
                 events.push(action);
             }
         }
@@ -1002,15 +1022,24 @@ pub fn render_quick_toolbar(
             ("SPC", MenuAction::QualitySpcControlChart),
         ];
         for &(label, action) in engineering {
-            if ui.small_button(label).clicked() {
+            let mut resp = ui.small_button(label);
+            let sc = action.shortcut_label();
+            if !sc.is_empty() {
+                resp = resp.on_hover_text(format!("{} ({sc})", action.display_label()));
+            }
+            if resp.clicked() {
                 events.push(action);
             }
         }
         ui.separator();
-        if ui.small_button("Undo").clicked() {
+        if ui.small_button("Undo").on_hover_text("Undo (Ctrl+Z)").clicked() {
             events.push(MenuAction::Undo);
         }
-        if ui.small_button("Redo").clicked() {
+        if ui
+            .small_button("Redo")
+            .on_hover_text("Redo (Ctrl+Shift+Z)")
+            .clicked()
+        {
             events.push(MenuAction::Redo);
         }
 
@@ -1379,9 +1408,9 @@ mod tests {
     #[test]
     fn workbench_menu_clicks_emit_real_actions() {
         for (entries, needle, expected) in [
-            (FILE_MENU, "Export CSV...", MenuAction::ExportCsv),
-            (ROWS_MENU, "Invert Selection", MenuAction::RowsInvertSelection),
-            (WINDOW_MENU, "Focus Data Table", MenuAction::WindowFocusTable),
+            (FILE_MENU, "Export CSV... (Ctrl+Shift+S)", MenuAction::ExportCsv),
+            (ROWS_MENU, "Invert Selection (Ctrl+Shift+I)", MenuAction::RowsInvertSelection),
+            (WINDOW_MENU, "Focus Data Table (Ctrl+1)", MenuAction::WindowFocusTable),
         ] {
             let events = menu_entry_click(entries, needle);
             assert_eq!(events, vec![expected], "clicking {needle:?}");

@@ -604,3 +604,85 @@ fn data_grid_table_navigation_hotkeys() {
     assert!(grid.handle_key(egui::Key::ArrowDown, true, egui::Modifiers::SHIFT));
     assert!(grid.selection.len() >= 2);
 }
+
+fn collect_shape_text(shape: &egui::Shape, out: &mut String) {
+    match shape {
+        egui::Shape::Text(t) => {
+            out.push_str(&t.galley.job.text);
+            out.push('\n');
+        }
+        egui::Shape::Vec(children) => {
+            for child in children {
+                collect_shape_text(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn painted_texts(out: &egui::FullOutput) -> String {
+    let mut s = String::new();
+    for clipped in &out.shapes {
+        collect_shape_text(&clipped.shape, &mut s);
+    }
+    s
+}
+
+#[test]
+fn grid_row_selection_updates_sidebar_selected_count() {
+    let mut app = demo_app();
+    let c = ctx();
+    let _ = frame(&mut app, &c, 0.0);
+    assert_eq!(app.selection().len(), 0);
+    assert_eq!(app.row_states().iter().filter(|f| f.is_selected()).count(), 0);
+
+    // Selecting rows via Shift+Down inside the data grid must propagate back
+    // into LeapApp's selection, row_states, and sidebar Rows -> Selected counter.
+    let _ = frame_with_key(&mut app, &c, 0.2, egui::Key::ArrowDown, egui::Modifiers::SHIFT);
+    let out = frame(&mut app, &c, 0.4);
+    let n = app.selection().len();
+    assert!(
+        n >= 2,
+        "grid keyboard selection must sync into LeapApp.selection (got {n})"
+    );
+    assert_eq!(
+        app.row_states().iter().filter(|f| f.is_selected()).count(),
+        n,
+        "row_states selected bits must mirror grid selection"
+    );
+    let painted = painted_texts(&out);
+    let expected_label = format!("Selected {n}");
+    assert!(
+        painted.contains(&expected_label),
+        "sidebar Rows pane must display {expected_label:?}; got: {painted}"
+    );
+}
+
+#[test]
+fn hotkeys_displayed_in_parentheses_across_modals_and_menus() {
+    let mut app = demo_app();
+    let c = ctx();
+
+    // Quick Search renders hotkeys in parentheses, e.g. 'Distribution (Ctrl+D)' / 'Focus Data Table (Ctrl+1)'.
+    let _ = frame_with_key(&mut app, &c, 0.2, egui::Key::Comma, egui::Modifiers::CTRL);
+    let out_qs = frame(&mut app, &c, 0.3);
+    let qs_text = painted_texts(&out_qs);
+    assert!(
+        qs_text.contains("Distribution (Ctrl+D)"),
+        "Quick Search must format hotkeys in parentheses; got: {qs_text}"
+    );
+    assert!(
+        !qs_text.contains("[Ctrl+"),
+        "Quick Search must not use square brackets for hotkeys"
+    );
+    let _ = frame_with_key(&mut app, &c, 0.4, egui::Key::Escape, egui::Modifiers::NONE);
+
+    // Keyboard Shortcuts modal wraps each chord in parentheses too.
+    let _ = frame_with_key(&mut app, &c, 0.6, egui::Key::F1, egui::Modifiers::NONE);
+    let out_sc = frame(&mut app, &c, 0.7);
+    let sc_text = painted_texts(&out_sc);
+    assert!(
+        sc_text.contains("(Ctrl+1)"),
+        "Keyboard Shortcuts modal must show chords in parentheses; got: {sc_text}"
+    );
+}
