@@ -1895,11 +1895,6 @@ impl LeapApp {
             MenuAction::PluginsExtensions => {
                 self.open_engineering_tab("plugins");
             }
-            // Workbench polish pass: app-level actions that need no per-frame
-            // dispatch (config/window actions are handled inside the workspace
-            // UI and `apply_event`; row/column/window/undo actions are not
-            // wired up here yet).
-            _ => {}
         }
     }
 
