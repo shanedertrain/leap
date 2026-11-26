@@ -558,6 +558,39 @@ mod bayes_validation {
         let mean_expected = 9.0 / 25.0;
         assert_close("posterior mean", summary.mean.unwrap(), mean_expected, 1e-10);
 
+        // 95% equal-tailed interval vs statrs inverse_cdf (independent).
+        use statrs::distribution::{Beta as StatsBeta, ContinuousCDF};
+        let post_ref = StatsBeta::new(9.0, 16.0).unwrap();
+        let eq_low = post_ref.inverse_cdf(0.025);
+        let eq_high = post_ref.inverse_cdf(0.975);
+        let (et_low, et_high) = summary.equal_tailed;
+        assert_close("equal-tailed low", et_low, eq_low, 1e-3);
+        assert_close("equal-tailed high", et_high, eq_high, 1e-3);
+
+        // 95% HDI: shortest interval with 95% mass for the unimodal Beta
+        // posterior. Independent check via statrs: (a) HDI contains the mode,
+        // (b) HDI must cover ~95% of the posterior mass, (c) HDI is no wider
+        // than the equal-tailed interval, (d) HDI is bounded within the
+        // equal-tailed interval.
+        let (hdi_low, hdi_high) = summary.hdi;
+        let mode = (9.0f64 - 1.0) / (9.0 + 16.0 - 2.0);
+        assert!(
+            hdi_low <= mode && mode <= hdi_high,
+            "mode {mode} not in HDI ({hdi_low}, {hdi_high})"
+        );
+        let hdi_mass = post_ref.cdf(hdi_high) - post_ref.cdf(hdi_low);
+        assert!(
+            (hdi_mass - 0.95).abs() < 0.02,
+            "HDI mass = {hdi_mass} (expected ~0.95)"
+        );
+        assert!(
+            hdi_high - hdi_low <= (et_high - et_low) + 0.02,
+            "HDI width {} exceeds equal-tailed width {}",
+            hdi_high - hdi_low,
+            et_high - et_low
+        );
+        assert!(hdi_low >= eq_low - 0.05 && hdi_high <= eq_high + 0.05);
+
         // BF10 (Savage-Dickey) = posterior.pdf(theta0) / prior.pdf(theta0),
         // evaluated with statrs independently of the crate.
         // Compute BF independently with statrs Beta.
