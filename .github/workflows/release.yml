@@ -37,7 +37,7 @@ jobs:
             archive: zip
             bin_ext: '.exe'
           - label: macos-arm64
-            os: macos-14
+            os: macos-latest
             arch: macos-arm64
             archive: tar.gz
             bin_ext: ''
