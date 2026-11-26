@@ -1,0 +1,26 @@
+{
+  "name": "02_row_states_brushing",
+  "steps": [
+    { "action": "load_demo" },
+    { "action": "set_theme", "theme": "light" },
+    { "action": "select_rows", "rows": [0, 1, 2, 3] },
+    { "action": "exclude_selected" },
+    { "action": "select_rows", "rows": [4, 5, 6, 7] },
+    { "action": "hide_selected" },
+    { "action": "select_rows", "rows": [8, 9, 10, 11] },
+    { "action": "label_selected" },
+    { "action": "select_rows", "rows": [12, 13, 14, 15, 16, 17] },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/05_row_states_gutter.png" },
+    { "action": "clear_selection" },
+    { "action": "run_launch", "platform": "distribution", "y": ["yield_pct"] },
+    { "action": "run_launch", "platform": "fit_y_by_x", "y": ["yield_pct"], "x": ["temperature_c"] },
+    { "action": "tile_windows" },
+    { "action": "select_rows", "rows": [12, 13, 14, 15, 16, 17, 18, 19] },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/06_tiled_reports_brushing.png" },
+    { "action": "quit" }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "name": "04_graph_builder",
+  "steps": [
+    { "action": "load_demo" },
+    { "action": "set_theme", "theme": "dark" },
+    { "action": "set_graph_builder", "open": true, "x": "temperature_c", "y": "yield_pct", "color": "catalyst", "layer": "scatter", "show_smoother": true },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/12_graph_builder_scatter_smooth.png" },
+    { "action": "set_theme", "theme": "light" },
+    { "action": "set_graph_builder", "open": true, "x": "catalyst", "y": "yield_pct", "wrap": "batch", "layer": "box" },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/13_graph_builder_box_wrap.png" },
+    { "action": "set_graph_builder", "open": true, "x": "yield_pct", "y": "yield_pct", "layer": "histogram" },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/14_graph_builder_histogram.png" },
+    { "action": "quit" }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "name": "06_reliability_and_advanced",
+  "steps": [
+    { "action": "load_demo" },
+    { "action": "set_theme", "theme": "light" },
+    { "action": "open_engineering_tab", "tab": "reliability" },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/18_reliability_km.png" },
+    { "action": "open_engineering_tab", "tab": "timeseries" },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/19_timeseries_dsp.png" },
+    { "action": "open_engineering_tab", "tab": "bayes" },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/20_bayes_mixed.png" },
+    { "action": "open_engineering_tab", "tab": "plugins" },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/21_plugins_extensions.png" },
+    { "action": "quit" }
+  ]
+}

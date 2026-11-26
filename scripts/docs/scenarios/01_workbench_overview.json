@@ -1,0 +1,27 @@
+{
+  "name": "01_workbench_overview",
+  "steps": [
+    { "action": "load_demo" },
+    { "action": "set_theme", "theme": "light" },
+    { "action": "switch_profile", "profile": "classic" },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/01_classic_light.png" },
+    { "action": "set_theme", "theme": "dark" },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/02_classic_dark.png" },
+    { "action": "fit_ols", "x": "temperature_c", "y": "yield_pct" },
+    { "action": "set_theme", "theme": "light" },
+    { "action": "switch_profile", "profile": "modern" },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/03_modern_docked.png" },
+    { "action": "switch_profile", "profile": "classic" },
+    { "action": "set_theme", "theme": "high_contrast" },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/04_high_contrast.png" },
+    { "action": "quit" }
+  ]
+}

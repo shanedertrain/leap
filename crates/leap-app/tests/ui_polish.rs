@@ -686,3 +686,96 @@ fn hotkeys_displayed_in_parentheses_across_modals_and_menus() {
         "Keyboard Shortcuts modal must show chords in parentheses; got: {sc_text}"
     );
 }
+
+// ── Help -> Documentation ────────────────────────────────────────────────
+
+#[test]
+fn open_documentation_resolves_docs_url_and_sets_status() {
+    // Safety: integration tests run in their own process; setting a single
+    // test-only env var before any documentation target is resolved.
+    unsafe {
+        std::env::set_var("LEAP_NO_BROWSER_OPEN", "1");
+    }
+    let mut app = demo_app();
+    let target = leap_app::documentation_target();
+    assert_eq!(
+        target,
+        leap_app::workspace::DOCS_URL,
+        "offline build without a local docs bundle must resolve the canonical HTTPS docs URL"
+    );
+    app.dispatch_menu_action(leap_app::workspace::MenuAction::OpenDocumentation);
+    let msg = app.status_message().unwrap_or("");
+    assert!(
+        msg.contains(leap_app::workspace::DOCS_URL),
+        "status message must show the docs URL, got: {msg}"
+    );
+    let c = ctx();
+    let out = frame(&mut app, &c, 0.2);
+    assert_clean_no_third_party_names(&out);
+}
+
+#[test]
+fn docs_scenario_corpus_covers_all_25_screenshots() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/docs/scenarios");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 7, "expected exactly 7 docs scenario files");
+    let mut seen: Vec<String> = Vec::new();
+    for file in &files {
+        let scn = leap_app::harness::HarnessApp::load_scenario(file)
+            .unwrap_or_else(|e| panic!("scenario {} must parse: {e}", file.display()));
+        for step in &scn.steps {
+            if let leap_app::harness::HarnessStep::Screenshot { path } = step {
+                seen.push(path.clone());
+            }
+        }
+    }
+    let mut expected: Vec<String> = seen;
+    expected.sort();
+    expected.dedup();
+    let mut required: Vec<String> = (1..=25)
+        .map(|i| {
+            format!(
+                "docs/assets/screenshots/{:02}_{}.png",
+                i,
+                match i {
+                    1 => "classic_light",
+                    2 => "classic_dark",
+                    3 => "modern_docked",
+                    4 => "high_contrast",
+                    5 => "row_states_gutter",
+                    6 => "tiled_reports_brushing",
+                    7 => "report_distribution",
+                    8 => "report_fit_y_by_x",
+                    9 => "report_fit_model",
+                    10 => "report_multivariate",
+                    11 => "report_contingency",
+                    12 => "graph_builder_scatter_smooth",
+                    13 => "graph_builder_box_wrap",
+                    14 => "graph_builder_histogram",
+                    15 => "doe_workbench",
+                    16 => "doe_make_table",
+                    17 => "quality_spc",
+                    18 => "reliability_km",
+                    19 => "timeseries_dsp",
+                    20 => "bayes_mixed",
+                    21 => "plugins_extensions",
+                    22 => "launch_dialog",
+                    23 => "quick_search",
+                    24 => "keyboard_shortcuts",
+                    25 => "save_workspace",
+                    _ => unreachable!(),
+                }
+            )
+        })
+        .collect();
+    required.sort();
+    assert_eq!(
+        expected, required,
+        "corpus must cover exactly the 25 expected screenshots"
+    );
+}

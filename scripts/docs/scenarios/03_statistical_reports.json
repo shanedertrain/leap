@@ -1,0 +1,32 @@
+{
+  "name": "03_statistical_reports",
+  "steps": [
+    { "action": "load_demo" },
+    { "action": "set_theme", "theme": "light" },
+    { "action": "run_launch", "platform": "distribution", "y": ["yield_pct"] },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/07_report_distribution.png" },
+    { "action": "close_reports" },
+    { "action": "run_launch", "platform": "fit_y_by_x", "y": ["yield_pct"], "x": ["temperature_c"] },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/08_report_fit_y_by_x.png" },
+    { "action": "close_reports" },
+    { "action": "run_launch", "platform": "fit_model", "y": ["yield_pct"], "x": ["temperature_c", "pressure_bar"] },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/09_report_fit_model.png" },
+    { "action": "close_reports" },
+    { "action": "run_launch", "platform": "multivariate", "y": ["temperature_c", "pressure_bar", "yield_pct", "defect_count"] },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/10_report_multivariate.png" },
+    { "action": "close_reports" },
+    { "action": "run_launch", "platform": "contingency", "y": ["defect_flag"], "x": ["catalyst"] },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/11_report_contingency.png" },
+    { "action": "quit" }
+  ]
+}

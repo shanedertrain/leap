@@ -1,0 +1,27 @@
+{
+  "name": "07_modals_and_workspaces",
+  "steps": [
+    { "action": "load_demo" },
+    { "action": "set_theme", "theme": "light" },
+    { "action": "open_launch_dialog", "platform": "fit_y_by_x" },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/22_launch_dialog.png" },
+    { "action": "close_dialogs" },
+    { "action": "open_quick_search" },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/23_quick_search.png" },
+    { "action": "close_dialogs" },
+    { "action": "open_shortcuts" },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/24_keyboard_shortcuts.png" },
+    { "action": "close_dialogs" },
+    { "action": "open_save_workspace" },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/25_save_workspace.png" },
+    { "action": "quit" }
+  ]
+}

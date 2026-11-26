@@ -1,0 +1,22 @@
+{
+  "name": "05_doe_and_quality",
+  "steps": [
+    { "action": "load_demo" },
+    { "action": "set_theme", "theme": "light" },
+    { "action": "open_engineering_tab", "tab": "doe" },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/15_doe_workbench.png" },
+    { "action": "doe_make_table" },
+    { "action": "open_engineering_tab", "tab": "none" },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/16_doe_make_table.png" },
+    { "action": "load_demo" },
+    { "action": "open_engineering_tab", "tab": "quality" },
+    { "action": "wait_frames", "count": 3 },
+    { "action": "assert_stable", "frames": 15 },
+    { "action": "screenshot", "path": "docs/assets/screenshots/17_quality_spc.png" },
+    { "action": "quit" }
+  ]
+}

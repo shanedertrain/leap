@@ -5,6 +5,9 @@
 
 use egui::{Context, Key, Modifiers, Stroke};
 
+/// Canonical documentation landing page (clean-room ADR-0006).
+pub const DOCS_URL: &str = "https://shanedertrain.github.io/leap/";
+
 /// Identifies the active workspace layout preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum WorkspaceProfile {
@@ -84,6 +87,7 @@ pub enum MenuAction {
     WindowFocusTable,
     QuickSearch,
     KeyboardShortcuts,
+    OpenDocumentation,
     Undo,
     Redo,
     // ── G5 Engineering Beta ────────────────────────────────────────────
@@ -144,6 +148,7 @@ impl MenuAction {
             MenuAction::WindowFocusTable => "Ctrl+1",
             MenuAction::QuickSearch => "Ctrl+,",
             MenuAction::KeyboardShortcuts => "F1",
+            MenuAction::OpenDocumentation => "",
             MenuAction::Undo => "Ctrl+Z",
             MenuAction::Redo => "Ctrl+Shift+Z",
             MenuAction::DoeClassicalFactorial => "",
@@ -204,7 +209,8 @@ impl MenuAction {
             // Undo/Redo are wired explicitly below so Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y
             // stay distinct and respect text-editor focus.
             | MenuAction::Undo
-            | MenuAction::Redo => None,
+            | MenuAction::Redo
+            | MenuAction::OpenDocumentation => None,
             MenuAction::DoeClassicalFactorial => Some((Key::F, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)),
             MenuAction::DoeResponseSurface => Some((Key::R, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)),
             MenuAction::DoeOptimalDesign => Some((Key::O, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)),
@@ -261,6 +267,7 @@ impl MenuAction {
             MenuAction::WindowFocusTable => "Focus Data Table",
             MenuAction::QuickSearch => "Quick Search...",
             MenuAction::KeyboardShortcuts => "Keyboard Shortcuts...",
+            MenuAction::OpenDocumentation => "Documentation...",
             MenuAction::Undo => "Undo",
             MenuAction::Redo => "Redo",
             MenuAction::DoeClassicalFactorial => "Classical Factorial",
@@ -513,6 +520,7 @@ const WINDOW_MENU: &[MenuEntry] = &[
 const HELP_MENU: &[MenuEntry] = &[
     MenuEntry::new(MenuAction::QuickSearch),
     MenuEntry::new(MenuAction::KeyboardShortcuts),
+    MenuEntry::new(MenuAction::OpenDocumentation),
 ];
 
 /// Clean-room keyboard shortcut reference for `ClassicWorkbench` (table-first
@@ -667,6 +675,7 @@ pub const QUICK_SEARCH_ACTIONS: &[MenuAction] = &[
     MenuAction::SwitchProfile,
     MenuAction::CycleTheme,
     MenuAction::KeyboardShortcuts,
+    MenuAction::OpenDocumentation,
 ];
 
 impl MenuAction {
@@ -1355,6 +1364,7 @@ mod tests {
                 &[
                     ("Quick Search...", MenuAction::QuickSearch),
                     ("Keyboard Shortcuts...", MenuAction::KeyboardShortcuts),
+                    ("Documentation...", MenuAction::OpenDocumentation),
                 ],
             ),
         ];

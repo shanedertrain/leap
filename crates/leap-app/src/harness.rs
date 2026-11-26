@@ -145,7 +145,14 @@ pub enum HarnessStep {
         color: Option<String>,
         #[serde(default)]
         layer: Option<String>,
+        #[serde(default)]
+        wrap: Option<String>,
+        #[serde(default)]
+        show_smoother: Option<bool>,
     },
+    OpenQuickSearch,
+    OpenShortcuts,
+    OpenSaveWorkspace,
     AddFormula {
         name: String,
         formula: String,
@@ -492,6 +499,8 @@ impl HarnessApp {
                 y,
                 color,
                 layer,
+                wrap,
+                show_smoother,
             } => {
                 self.app.set_show_graph_builder(open);
                 let gb = self.app.graph_builder_mut();
@@ -501,9 +510,7 @@ impl HarnessApp {
                 if y.is_some() {
                     gb.y_col = y;
                 }
-                if color.is_some() {
-                    gb.color_col = color;
-                }
+                gb.color_col = color;
                 if let Some(l) = layer {
                     gb.layer = match l.to_lowercase().as_str() {
                         "line" => GraphLayer::Line,
@@ -514,6 +521,17 @@ impl HarnessApp {
                         _ => GraphLayer::Scatter,
                     };
                 }
+                gb.wrap_col = wrap;
+                self.app.set_graph_builder_smoother(show_smoother.unwrap_or(false));
+            }
+            HarnessStep::OpenQuickSearch => {
+                self.app.set_quick_search_open(true);
+            }
+            HarnessStep::OpenShortcuts => {
+                self.app.set_shortcuts_open(true);
+            }
+            HarnessStep::OpenSaveWorkspace => {
+                self.app.set_save_workspace_open(true);
             }
             HarnessStep::AddFormula { name, formula } => {
                 if let Err(e) = self.app.add_formula_column(&name, &formula) {

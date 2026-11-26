@@ -71,10 +71,56 @@ pub use workspace::{MenuAction, WorkspaceConfig, WorkspaceProfile};
 
 /// Stable identity column appended by the save path (never a grid column).
 pub const STABLE_ID_COLUMN: &str = "id";
+
+/// Resolve the documentation landing target.
+///
+/// When a local offline docs bundle ships next to the executable
+/// (`<exe_dir>/docs/index.html` or `<exe_dir>/../share/leap/docs/index.html`)
+/// it is used and returned as a `file://` URL (100% offline-safe). Otherwise
+/// the canonical HTTPS docs URL is returned.
+pub fn documentation_target() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            for candidate in [
+                exe_dir.join("docs").join("index.html"),
+                exe_dir.join("..").join("share").join("leap").join("docs").join("index.html"),
+            ] {
+                if candidate.is_file() {
+                    let abs = std::path::absolute(&candidate).unwrap_or(candidate);
+                    let abs_str = abs.to_string_lossy().replace('\\', "/");
+                    return format!("file://{abs_str}");
+                }
+            }
+        }
+    }
+    workspace::DOCS_URL.to_string()
+}
 /// Maximum undo-history depth retained per mutation chain.
 pub const MAX_UNDO_DEPTH: usize = 100;
 /// Number of bins used for the OLS profiler summary grid.
 pub const PROFILER_BINS: usize = 4;
+
+/// Spawn the OS opener for a URL/file path in a fire-and-forget manner.
+///
+/// Pure `std::process::Command` (never a network crate); errors are ignored
+/// by the caller — the status message already shows the URL.
+#[allow(unused_variables)]
+fn spawn_browser_opener(target: &str) {
+    #[cfg(target_os = "linux")]
+    let mut cmd = std::process::Command::new("xdg-open");
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.arg("/C").arg("start").arg("");
+        c
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    return;
+    cmd.arg(target);
+    let _ = cmd.spawn();
+}
 
 /// Full application state snapshot used by undo/redo.
 #[derive(Debug, Clone)]
@@ -1211,6 +1257,9 @@ impl LeapApp {
         self.formula_open = false;
         self.summary_open = false;
         self.import_open = false;
+        self.quick_search_open = false;
+        self.shortcuts_open = false;
+        self.save_workspace_open = false;
     }
 
     /// Load a built-in deterministic 48-row engineering demo dataset
@@ -2549,6 +2598,7 @@ impl LeapApp {
                     self.shortcuts_filter.clear();
                 }
             }
+            MenuAction::OpenDocumentation => self.open_documentation(),
             MenuAction::Undo => { let _ = self.undo(); }
             MenuAction::Redo => { let _ = self.redo(); }
             MenuAction::FormulaColumn => {
@@ -4347,6 +4397,54 @@ impl LeapApp {
     pub fn is_shortcuts_open(&self) -> bool {
         self.shortcuts_open
     }
+
+    /// Last status message emitted by the application, if any.
+    pub fn status_message(&self) -> Option<&str> {
+        self.status_message.as_deref()
+    }
+
+    /// Open or close the Quick Search command palette.
+    pub fn set_quick_search_open(&mut self, open: bool) {
+        self.quick_search_open = open;
+        if open {
+            self.quick_search_query.clear();
+        }
+    }
+
+    /// Open or close the Keyboard Shortcuts reference modal.
+    pub fn set_shortcuts_open(&mut self, open: bool) {
+        self.shortcuts_open = open;
+        if open {
+            self.shortcuts_filter.clear();
+        }
+    }
+
+    /// Open or close the Save Workspace modal.
+    pub fn set_save_workspace_open(&mut self, open: bool) {
+        if open {
+            self.open_save_workspace_dialog();
+        } else {
+            self.save_workspace_open = false;
+        }
+    }
+
+    /// Show or hide the Graph Builder smoother layer.
+    pub fn set_graph_builder_smoother(&mut self, show: bool) {
+        self.interactive_gb.show_smoother = show;
+    }
+
+    /// Resolve the documentation landing target and (in non-test builds) open
+    /// the OS browser. Never blocks; browser-spawn errors are ignored while
+    /// the status message always shows the resolved URL.
+    fn open_documentation(&mut self) {
+        let target = documentation_target();
+        self.status_message = Some(format!("Documentation: {target}"));
+        if cfg!(not(test)) && std::env::var_os("LEAP_NO_BROWSER_OPEN").is_none() {
+            spawn_browser_opener(&target);
+        }
+    }
+
+
 
     fn render_quick_search_modal(&mut self, ctx: &Context) {
         if !self.quick_search_open {
