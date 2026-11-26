@@ -3,7 +3,7 @@
 //! computations, and ADR-0005 untrusted-plugin refusal (headless).
 
 use leap_app::bayes_panel::{BayesPanel, BayesTab, ConjugateMethod};
-use leap_app::plugin_panel::{demo_registry_root, PluginPanel};
+use leap_app::plugin_panel::{demo_registry_root_with_tag, PluginPanel};
 use leap_app::timeseries_panel::{
     acf, adf_test, butterworth_lowpass, compute_forecast, demo_signal, ljung_box, welch_psd,
     ForecastModel, WindowKind,
@@ -69,6 +69,7 @@ fn open_engineering_tab_parses_new_tab_names() {
     app.open_engineering_tab("plugins");
     assert_eq!(app.engineering_tab(), Some(EngineeringTab::Plugins));
     // Plugins tab auto-mounts the untrusted demo registry so the panel is renderable.
+    assert!(app.last_engineering_mount_error().is_none(), "mount error: {:?}", app.last_engineering_mount_error());
     assert!(!app.plugin_panel().plugins.is_empty());
     assert!(app.plugin_panel().plugins.iter().all(|p| !p.trust.is_trusted()));
     app.open_engineering_tab("none");
@@ -270,7 +271,7 @@ fn bayes_mcmc_matches_leap_stats_fit_ols() {
 #[test]
 fn plugin_panel_refuses_untrusted_run_headlessly() {
     let mut panel = PluginPanel::new();
-    let demo = demo_registry_root();
+    let demo = demo_registry_root_with_tag("expansion-refusal");
     panel.refresh_registry(&demo).unwrap();
     assert!(!panel.plugins.is_empty());
     assert!(panel.plugins.iter().all(|p| !p.trust.is_trusted()));

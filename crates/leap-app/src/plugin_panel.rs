@@ -221,6 +221,12 @@ impl PluginPanel {
         Ok(())
     }
 
+    /// Surface a status message to the UI (used by the host to report a
+    /// failed demo-registry mount).
+    pub fn set_status_message(&mut self, msg: String) {
+        self.status_message = Some(msg);
+    }
+
     /// Reload a single plugin by id (used after trust changes).
     fn reload_one(&mut self, id: &str) {
         if let Some(root) = self.plugins.iter().find(|p| p.id == id).map(|p| p.root.clone()) {
@@ -356,8 +362,15 @@ impl PluginPanel {
 // user supplying a real plugin directory. The demo plugin produces metrics
 // via python3, which is available in the dev sandbox.
 
+/// Deterministic demo registry root. Pass a unique tag (e.g. per test) to get
+/// an isolated registry; the un-tagged form shares a per-process directory
+/// for back-compat.
 pub fn demo_registry_root() -> PathBuf {
-    let dir = std::env::temp_dir().join("leap-demo-registry");
+    demo_registry_root_with_tag("default")
+}
+
+pub fn demo_registry_root_with_tag(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("leap-demo-registry-{}-{}", std::process::id(), tag));
     let _ = std::fs::create_dir_all(&dir);
     let script_dir = dir.join("hello");
     let _ = std::fs::create_dir_all(&script_dir);
@@ -571,7 +584,7 @@ mod tests {
         assert!(panel.plugins.is_empty());
 
         let mut panel = PluginPanel::new();
-        let demo = demo_registry_root();
+        let demo = demo_registry_root_with_tag("unit-untrusted");
         panel.refresh_registry(&demo).unwrap();
         for entry in &panel.plugins {
             assert!(!entry.trust.is_trusted(), "demo plugin must not be trusted silently: {entry:?}");
@@ -582,7 +595,7 @@ mod tests {
     fn plugin_panel_untrusted_refuses_run_without_revoking_trust() {
         // Untrusted demo plugin: run must be refused (ADR-0005).
         let mut panel = PluginPanel::new();
-        let demo = demo_registry_root();
+        let demo = demo_registry_root_with_tag("unit-refusal");
         panel.refresh_registry(&demo).unwrap();
         let ran = panel.try_run_selected();
         assert!(!ran, "untrusted plugin run must be refused");
@@ -606,7 +619,7 @@ mod tests {
             let ctx = egui::Context::default();
             ctx.set_visuals(visuals);
             let mut panel = PluginPanel::new();
-            let demo = demo_registry_root();
+            let demo = demo_registry_root_with_tag("unit-render");
             panel.refresh_registry(&demo).unwrap();
             frame(&ctx, &mut panel, 0.0);
             frame(&ctx, &mut panel, 0.1);

@@ -26,6 +26,7 @@
 //! - The grid and the linked plots always render the same underlying data.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::collections::HashMap;
@@ -197,6 +198,9 @@ pub struct FitReport {
     pub selected_only: bool,
 }
 
+/// Monotonic per-process counter for unique demo-registry mount tags.
+static PLUGIN_MOUNT_SEQ: AtomicU32 = AtomicU32::new(0);
+
 /// Leap desktop application: the G3 vertical-slice wiring.
 ///
 /// The type is the single authority for import, edits, selections, sorts,
@@ -248,6 +252,10 @@ pub struct LeapApp {
     timeseries_panel: timeseries_panel::TimeSeriesPanel,
     bayes_panel: bayes_panel::BayesPanel,
     plugin_panel: plugin_panel::PluginPanel,
+    /// Unique per-instance tag for the demo-registry mount path.
+    plugins_mount_tag: u32,
+    /// Last demo-registry mount failure (if any), surfaced to tests/users.
+    last_engineering_mount_error: Option<String>,
 }
 
 /// Comparison operator for the view filter (numeric only).
@@ -320,6 +328,8 @@ impl LeapApp {
             timeseries_panel: timeseries_panel::TimeSeriesPanel::new(),
             bayes_panel: bayes_panel::BayesPanel::new(),
             plugin_panel: plugin_panel::PluginPanel::new(),
+            plugins_mount_tag: PLUGIN_MOUNT_SEQ.fetch_add(1, Ordering::Relaxed),
+            last_engineering_mount_error: None,
         }
     }
 
@@ -1732,6 +1742,13 @@ impl LeapApp {
         &mut self.plugin_panel
     }
 
+    /// Err (if any) from the most recent demo-registry mount in
+    /// [`open_engineering_tab`](Self::open_engineering_tab). Surfaced so the
+    /// acceptance path cannot silently no-op.
+    pub fn last_engineering_mount_error(&self) -> Option<&str> {
+        self.last_engineering_mount_error.as_deref()
+    }
+
     /// Open (or close with "none") an engineering tab. When opening, the
     /// Quality panel is re-fed from the live dataset's first numeric column
     /// (demo presets are retained when no numeric column exists).
@@ -1749,8 +1766,16 @@ impl LeapApp {
         if tab == EngineeringTab::Plugins && self.plugin_panel.plugins.is_empty() {
             // Mount the deterministic demo registry (intentionally untrusted)
             // so the panel is renderable and inspectable out of the box.
-            let dir = plugin_panel::demo_registry_root();
-            let _ = self.plugin_panel.refresh_registry(&dir);
+            // Each app instance gets its own isolated registry directory so
+            // parallel tests/users never race on the same files.
+            let tag = format!("app-{}", self.plugins_mount_tag);
+            let dir = plugin_panel::demo_registry_root_with_tag(&tag);
+            if let Err(e) = self.plugin_panel.refresh_registry(&dir) {
+                self.last_engineering_mount_error = Some(e.clone());
+                self.plugin_panel.set_status_message(format!("Demo registry mount failed: {e}"));
+            } else {
+                self.last_engineering_mount_error = None;
+            }
         }
     }
 
