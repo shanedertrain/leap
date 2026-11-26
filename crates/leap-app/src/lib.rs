@@ -41,15 +41,18 @@ use leap_data::project::{AnalysisRecord, CrashPoint, Project, ProjectStore, Sele
 use leap_data::query::SortOrder;
 
 pub mod analysis;
+pub mod bayes_panel;
 pub mod doe_panel;
 pub mod grid;
 pub mod harness;
 pub mod launch;
 pub mod plots;
+pub mod plugin_panel;
 pub mod quality_panel;
 pub mod reliability_panel;
 pub mod report;
 pub mod sidebar;
+pub mod timeseries_panel;
 pub mod workspace;
 
 pub use analysis::AnalysisState;
