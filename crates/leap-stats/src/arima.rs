@@ -662,7 +662,7 @@ pub fn forecast(
             let hi = i.max(j);
             let delta = hi - lo;
             let mut c = 0.0;
-            for k in 0..lo {
+            for k in 0..=lo {
                 let j2 = k + delta;
                 if j2 < psi.len() {
                     c += psi[k] * psi[j2];
@@ -909,6 +909,33 @@ mod tests {
         let fc = forecast(&r, 15, &CancelToken::new()).unwrap();
         assert!(fc[0].variance > 0.0);
         assert!(fc[14].variance > fc[0].variance);
+    }
+
+    #[test]
+    fn forecast_variance_grows_for_d1() {
+        // For d >= 1 the original-scale forecast variance must incorporate
+        // cross-covariances of the deepest level; in particular it must be
+        // larger than the diagonal-only lower bound and increase with horizon.
+        let y = gen_arima_1_1_1(0.5, 0.4, 250, 17);
+        let spec = ArimaSpec::new(1, 1, 1).unwrap();
+        let r = fit_arima(&y, &spec, &CancelToken::new()).unwrap();
+        let horizon = 10;
+        let fc = forecast(&r, horizon, &CancelToken::new()).unwrap();
+        assert_eq!(fc.len(), horizon);
+        for h in 0..horizon - 1 {
+            assert!(
+                fc[h + 1].variance > fc[h].variance,
+                "variance must grow with horizon: h={} var={} -> h={} var={}",
+                h,
+                fc[h].variance,
+                h + 1,
+                fc[h + 1].variance
+            );
+        }
+        // h=1 variance must be at least the deepest-level 1-step variance (the
+        // integrated level-0 variance is a sum that adds extra terms).
+        let w1_diag = r.sigma2 * 1.0; // psi[0]^2 = 1 for h=1
+        assert!(fc[0].variance >= w1_diag * 0.9);
     }
 
     #[test]
