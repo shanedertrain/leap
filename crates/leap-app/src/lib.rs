@@ -277,6 +277,11 @@ pub struct LeapApp {
     dataset_label: Option<String>,
     /// Status line shown in the classic footer.
     status_message: Option<String>,
+    /// Quick Search command palette modal (`Ctrl+,`).
+    quick_search_open: bool,
+    quick_search_query: String,
+    /// Keyboard Shortcuts reference modal (`F1` / `Ctrl+/`).
+    shortcuts_open: bool,
 }
 
 /// Stacking mode for open floating report windows.
@@ -410,6 +415,9 @@ impl LeapApp {
             focused_report: None,
             dataset_label: None,
             status_message: None,
+            quick_search_open: false,
+            quick_search_query: String::new(),
+            shortcuts_open: false,
         }
     }
 
@@ -2454,14 +2462,17 @@ impl LeapApp {
             MenuAction::GraphBuilder => self.show_graph_builder = !self.show_graph_builder,
             MenuAction::ToggleSidebar => {} // workspace.apply_event handles it
             MenuAction::ToggleToolbar => {}
+            MenuAction::RowsSelectAll => self.select_all_rows(),
             MenuAction::RowsClearSelection => self.clear_selection(),
             MenuAction::RowsInvertSelection => self.invert_selection(),
             MenuAction::RowsExcludeSelected => self.exclude_selected(),
+            MenuAction::RowsHideAndExcludeSelected => self.hide_and_exclude_selected(),
             MenuAction::RowsClearExclusions => self.clear_exclusions(),
             MenuAction::RowsHideSelected => self.hide_selected(),
             MenuAction::RowsUnhideAll => self.unhide_all(),
             MenuAction::RowsLabelSelected => self.label_selected(),
             MenuAction::RowsClearLabels => self.clear_labels(),
+            MenuAction::RowsClearAllStates => self.clear_all_row_states(),
             MenuAction::ColsCycleModelingType => {
                 // Cycle the modeling type of the grid cursor column.
                 let col = self.grid.cursor.col.min(self.columns.len().saturating_sub(1));
@@ -2481,8 +2492,18 @@ impl LeapApp {
                 }
             }
             MenuAction::WindowTileReports => self.tile_open_reports(),
+            MenuAction::WindowCloseActive => self.close_active_window(),
             MenuAction::WindowCloseAllReports => self.close_all_reports(),
             MenuAction::WindowFocusTable => self.focus_table(),
+            MenuAction::QuickSearch => {
+                self.quick_search_open = !self.quick_search_open;
+                if self.quick_search_open {
+                    self.quick_search_query.clear();
+                }
+            }
+            MenuAction::KeyboardShortcuts => {
+                self.shortcuts_open = !self.shortcuts_open;
+            }
             MenuAction::Undo => { let _ = self.undo(); }
             MenuAction::Redo => { let _ = self.redo(); }
             MenuAction::FormulaColumn => {
@@ -2873,6 +2894,31 @@ impl LeapApp {
         }
 
         self.render_import_dialog(ctx);
+        self.render_quick_search_modal(ctx);
+        self.render_shortcuts_modal(ctx);
+
+        // Escape dismisses open dialogs when not editing a grid cell.
+        let esc_pressed = ctx.input(|i| {
+            i.events.iter().any(|e| matches!(
+                e,
+                egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }
+            ))
+        });
+        if esc_pressed && self.grid.editing.is_none() {
+            if self.quick_search_open {
+                self.quick_search_open = false;
+            } else if self.shortcuts_open {
+                self.shortcuts_open = false;
+            } else if self.launch_open {
+                self.launch_open = false;
+            } else if self.import_open {
+                self.import_open = false;
+            } else if self.formula_open {
+                self.formula_open = false;
+            } else if self.summary_open {
+                self.summary_open = false;
+            }
+        }
 
         self.render_engineering_workbench(ctx);
 
@@ -3502,12 +3548,251 @@ impl LeapApp {
         obj
     }
 
-    /// Convenience alias for `tile_open_reports` used by the Window menu.
+    /// Select every non-excluded row (strictly preserving `!(selected && excluded)`).
+    pub fn select_all_rows(&mut self) {
+        self.ensure_row_states();
+        for f in &mut self.row_states {
+            if !f.is_excluded() {
+                *f = leap_core::RowStateFlags::new(
+                    true,
+                    false,
+                    f.is_hidden(),
+                    f.is_labeled(),
+                    f.color(),
+                    f.marker(),
+                )
+                .unwrap_or_else(|_| leap_core::RowStateFlags::default());
+            }
+        }
+        self.commit_row_states();
+    }
+
+    /// Hide AND exclude every currently selected row in one step (`Ctrl+Shift+E`).
+    pub fn hide_and_exclude_selected(&mut self) {
+        self.ensure_row_states();
+        for f in &mut self.row_states {
+            if f.is_selected() {
+                *f = leap_core::RowStateFlags::new(
+                    false,
+                    true,
+                    true,
+                    f.is_labeled(),
+                    f.color(),
+                    f.marker(),
+                )
+                .unwrap_or_else(|_| leap_core::RowStateFlags::default());
+            }
+        }
+        self.commit_row_states();
+    }
+
+    /// Clear exclusions, hidden flags, and labels across all rows (`Ctrl+Shift+U`).
+    pub fn clear_all_row_states(&mut self) {
+        self.ensure_row_states();
+        for f in &mut self.row_states {
+            *f = leap_core::RowStateFlags::new(
+                f.is_selected(),
+                false,
+                false,
+                false,
+                f.color(),
+                f.marker(),
+            )
+            .unwrap_or_else(|_| leap_core::RowStateFlags::default());
+        }
+        self.commit_row_states();
+    }
+
+    /// Close the active modal, topmost report window, Graph Builder, or engineering tab (`Ctrl+W`).
+    pub fn close_active_window(&mut self) {
+        if self.quick_search_open {
+            self.quick_search_open = false;
+        } else if self.shortcuts_open {
+            self.shortcuts_open = false;
+        } else if self.launch_open {
+            self.launch_open = false;
+        } else if self.import_open {
+            self.import_open = false;
+        } else if self.formula_open {
+            self.formula_open = false;
+        } else if self.summary_open {
+            self.summary_open = false;
+        } else if let Some(fid) = self.focused_report.take() {
+            if let Some(w) = self.report_windows.iter_mut().find(|w| w.id == fid && w.open) {
+                w.open = false;
+                return;
+            }
+            if let Some(w) = self.report_windows.iter_mut().rev().find(|w| w.open) {
+                w.open = false;
+            }
+        } else if let Some(w) = self.report_windows.iter_mut().rev().find(|w| w.open) {
+            w.open = false;
+        } else if self.show_graph_builder {
+            self.show_graph_builder = false;
+        } else if self.engineering_tab.is_some() {
+            self.engineering_tab = None;
+        }
+    }
+
+    /// Whether the Quick Search command palette is open.
+    pub fn is_quick_search_open(&self) -> bool {
+        self.quick_search_open
+    }
+
+    /// Whether the Keyboard Shortcuts reference modal is open.
+    pub fn is_shortcuts_open(&self) -> bool {
+        self.shortcuts_open
+    }
+
+    fn render_quick_search_modal(&mut self, ctx: &Context) {
+        if !self.quick_search_open {
+            return;
+        }
+        let mut chosen_action: Option<MenuAction> = None;
+        let mut chosen_script: Option<String> = None;
+        let mut close_now = false;
+        let scripts = self.sidebar.scripts.clone();
+        egui::Window::new("Quick Search")
+            .id(egui::Id::new("leap_quick_search_modal"))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(460.0)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 90.0))
+            .show(ctx, |ui| {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.quick_search_query)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Type a platform, action, or table script... (Enter to run)"),
+                );
+                edit.request_focus();
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.separator();
+
+                let needle = self.quick_search_query.trim().to_lowercase();
+                let mut first_action: Option<MenuAction> = None;
+                let mut first_script: Option<String> = None;
+
+                egui::ScrollArea::vertical()
+                    .id_salt("quick_search_results")
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        for script in &scripts {
+                            if !needle.is_empty()
+                                && !script.label.to_lowercase().contains(&needle)
+                                && !script.kind.to_lowercase().contains(&needle)
+                            {
+                                continue;
+                            }
+                            if first_script.is_none() && first_action.is_none() {
+                                first_script = Some(script.id.clone());
+                            }
+                            let label = format!("[Script] {}", script.label);
+                            if ui.button(label).clicked() {
+                                chosen_script = Some(script.id.clone());
+                                close_now = true;
+                            }
+                        }
+                        for &action in workspace::QUICK_SEARCH_ACTIONS {
+                            let name = action.display_label();
+                            let chord = action.shortcut_label();
+                            if !needle.is_empty()
+                                && !name.to_lowercase().contains(&needle)
+                                && !chord.to_lowercase().contains(&needle)
+                            {
+                                continue;
+                            }
+                            if first_action.is_none() && first_script.is_none() {
+                                first_action = Some(action);
+                            }
+                            let row_label = if chord.is_empty() {
+                                name.to_string()
+                            } else {
+                                format!("{name}   [{chord}]")
+                            };
+                            if ui.button(row_label).clicked() {
+                                chosen_action = Some(action);
+                                close_now = true;
+                            }
+                        }
+                    });
+
+                if enter && chosen_action.is_none() && chosen_script.is_none() {
+                    if let Some(sid) = first_script {
+                        chosen_script = Some(sid);
+                        close_now = true;
+                    } else if let Some(act) = first_action {
+                        chosen_action = Some(act);
+                        close_now = true;
+                    }
+                }
+                ui.separator();
+                if ui.button("Close (Esc)").clicked() {
+                    close_now = true;
+                }
+            });
+        if close_now {
+            self.quick_search_open = false;
+        }
+        if let Some(sid) = chosen_script {
+            let _ = self.run_table_script(&sid);
+        } else if let Some(action) = chosen_action {
+            workspace::apply_event(&mut self.workspace, action);
+            self.dispatch_menu_action(action);
+        }
+    }
+
+    fn render_shortcuts_modal(&mut self, ctx: &Context) {
+        if !self.shortcuts_open {
+            return;
+        }
+        let mut open = self.shortcuts_open;
+        egui::Window::new("Keyboard Shortcuts")
+            .id(egui::Id::new("leap_shortcuts_modal"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(540.0)
+            .default_height(480.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.weak("Quick Reference Card — press F1 or Ctrl+/ to toggle, Esc to close.");
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("shortcuts_ref_scroll")
+                    .max_height(400.0)
+                    .show(ui, |ui| {
+                        let mut current_cat = "";
+                        for &(cat, chord, desc) in workspace::SHORTCUT_REFERENCE {
+                            if cat != current_cat {
+                                if !current_cat.is_empty() {
+                                    ui.add_space(8.0);
+                                }
+                                ui.strong(cat);
+                                current_cat = cat;
+                            }
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    egui::vec2(195.0, 18.0),
+                                    egui::Label::new(
+                                        egui::RichText::new(chord).monospace().strong(),
+                                    ),
+                                );
+                                ui.label(desc);
+                            });
+                        }
+                    });
+            });
+        self.shortcuts_open = open;
+    }
+
+    /// Focus Data Table (`Ctrl+1`): dismiss floating modals and graph builder.
     pub fn focus_table(&mut self) {
         self.show_graph_builder = false;
         self.launch_open = false;
         self.summary_open = false;
         self.formula_open = false;
+        self.quick_search_open = false;
+        self.shortcuts_open = false;
     }
 
     /// Export the interactive Graph Builder canvas to a real SVG file.

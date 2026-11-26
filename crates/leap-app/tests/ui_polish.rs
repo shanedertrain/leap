@@ -426,3 +426,154 @@ fn classic_demo_startup_renders_in_light_and_dark_and_high_contrast() {
     let high = classic_demo_startup_renders(ThemeMode::HighContrast, 3.0);
     assert!(!high.shapes.is_empty(), "high-contrast theme renders shapes");
 }
+
+// ── 7. Keyboard shortcuts, Quick Search & Data Grid navigation ────────────
+
+fn frame_with_key(
+    app: &mut LeapApp,
+    c: &egui::Context,
+    time: f64,
+    key: egui::Key,
+    modifiers: egui::Modifiers,
+) -> egui::FullOutput {
+    // Mirror real Linux/Windows winit behavior where Ctrl also sets `command`.
+    let mut norm = modifiers;
+    if norm.ctrl {
+        norm.command = true;
+    }
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1440.0, 900.0),
+        )),
+        time: Some(time),
+        events: vec![
+            egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: norm,
+            },
+            egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: norm,
+            },
+        ],
+        ..Default::default()
+    };
+    c.run(raw, |ctx| app.render(ctx))
+}
+
+#[test]
+fn row_state_hotkeys_hide_exclude_select_all_and_reset() {
+    let mut app = demo_app();
+    let c = ctx();
+    let total = app.rows().len();
+
+    // Ctrl+A selects all eligible rows.
+    let _ = frame_with_key(&mut app, &c, 1.0, egui::Key::A, egui::Modifiers::CTRL);
+    assert_eq!(app.selection().len(), total);
+
+    // Ctrl+Shift+A clears selection.
+    let _ = frame_with_key(
+        &mut app,
+        &c,
+        1.2,
+        egui::Key::A,
+        egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+    );
+    assert!(app.selection().is_empty());
+
+    // Select 3 rows, then Ctrl+Shift+E hides AND excludes them in one step.
+    let sel = leap_core::SelectionSet::from_ids(
+        (0..3).map(|i| leap_core::RowId(app.ids()[i])),
+    );
+    app.set_selection(sel);
+    let _ = frame_with_key(
+        &mut app,
+        &c,
+        1.4,
+        egui::Key::E,
+        egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+    );
+    assert!(app.selection().is_empty(), "excluded rows must be unselected");
+    assert_eq!(app.row_states().iter().filter(|f| f.is_excluded()).count(), 3);
+    assert_eq!(app.row_states().iter().filter(|f| f.is_hidden()).count(), 3);
+    assert_eq!(app.eligible_rows().indices.len(), total - 3);
+
+    // Ctrl+A after exclusions selects only non-excluded rows (strict invariant).
+    let _ = frame_with_key(&mut app, &c, 1.6, egui::Key::A, egui::Modifiers::CTRL);
+    assert_eq!(app.selection().len(), total - 3);
+    for f in app.row_states() {
+        assert!(!(f.is_selected() && f.is_excluded()));
+    }
+
+    // Ctrl+Shift+U clears all exclusions, hidden flags, and labels.
+    let _ = frame_with_key(
+        &mut app,
+        &c,
+        1.8,
+        egui::Key::U,
+        egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+    );
+    assert_eq!(app.row_states().iter().filter(|f| f.is_excluded()).count(), 0);
+    assert_eq!(app.row_states().iter().filter(|f| f.is_hidden()).count(), 0);
+}
+
+#[test]
+fn quick_search_shortcuts_modal_and_window_hotkeys() {
+    let mut app = demo_app();
+    let c = ctx();
+
+    // Ctrl+, opens Quick Search; Esc closes it.
+    let out = frame_with_key(&mut app, &c, 1.0, egui::Key::Comma, egui::Modifiers::CTRL);
+    assert!(app.is_quick_search_open());
+    assert_clean_no_third_party_names(&out);
+    let _ = frame_with_key(&mut app, &c, 1.2, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!app.is_quick_search_open());
+
+    // F1 opens Keyboard Shortcuts modal; Ctrl+W closes it.
+    let out = frame_with_key(&mut app, &c, 1.4, egui::Key::F1, egui::Modifiers::NONE);
+    assert!(app.is_shortcuts_open());
+    assert_clean_no_third_party_names(&out);
+    let _ = frame_with_key(&mut app, &c, 1.6, egui::Key::W, egui::Modifiers::CTRL);
+    assert!(!app.is_shortcuts_open());
+
+    // Ctrl+G opens Graph Builder; Ctrl+1 focuses Data Table (hides Graph Builder).
+    let _ = frame_with_key(&mut app, &c, 1.8, egui::Key::G, egui::Modifiers::CTRL);
+    assert!(app.is_graph_builder_open());
+    let _ = frame_with_key(&mut app, &c, 2.0, egui::Key::Num1, egui::Modifiers::CTRL);
+    assert!(!app.is_graph_builder_open());
+}
+
+#[test]
+fn data_grid_table_navigation_hotkeys() {
+    let mut grid = leap_app::grid::Grid::new(leap_app::grid::synthetic_grid(40));
+    let cols = grid.data.column_count();
+    let rows = grid.data.row_count();
+
+    // Ctrl+Right jumps to last column; Ctrl+Down jumps to last row.
+    assert!(grid.handle_key(egui::Key::ArrowRight, true, egui::Modifiers::CTRL));
+    assert_eq!(grid.cursor.col, cols - 1);
+    assert!(grid.handle_key(egui::Key::ArrowDown, true, egui::Modifiers::CTRL));
+    assert_eq!(grid.cursor.row, rows - 1);
+
+    // Ctrl+Home jumps to (0, 0); Ctrl+End jumps to (rows-1, cols-1).
+    assert!(grid.handle_key(egui::Key::Home, true, egui::Modifiers::CTRL));
+    assert_eq!((grid.cursor.row, grid.cursor.col), (0, 0));
+    assert!(grid.handle_key(egui::Key::End, true, egui::Modifiers::CTRL));
+    assert_eq!((grid.cursor.row, grid.cursor.col), (rows - 1, cols - 1));
+
+    // PageUp / Tab / Shift+ArrowDown extend selection.
+    assert!(grid.handle_key(egui::Key::Home, true, egui::Modifiers::CTRL));
+    assert!(grid.handle_key(egui::Key::PageDown, true, egui::Modifiers::NONE));
+    assert_eq!(grid.cursor.row, 20);
+    assert!(grid.handle_key(egui::Key::Tab, true, egui::Modifiers::NONE));
+    assert_eq!(grid.cursor.col, 1);
+    assert!(grid.handle_key(egui::Key::ArrowDown, true, egui::Modifiers::SHIFT));
+    assert!(grid.selection.len() >= 2);
+}

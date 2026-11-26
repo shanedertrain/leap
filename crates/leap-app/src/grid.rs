@@ -252,7 +252,7 @@ impl Grid {
         &mut self,
         key: egui::Key,
         pressed: bool,
-        _modifiers: egui::Modifiers,
+        modifiers: egui::Modifiers,
     ) -> bool {
         if !pressed {
             return false;
@@ -278,38 +278,98 @@ impl Grid {
         if rows == 0 || cols == 0 {
             return false;
         }
+        let ctrl = modifiers.ctrl || modifiers.command;
+        let shift = modifiers.shift;
         match key {
             ArrowUp => {
-                self.cursor.row = self.cursor.row.saturating_sub(1);
+                let prev = self.cursor.row;
+                self.cursor.row = if ctrl { 0 } else { self.cursor.row.saturating_sub(1) };
+                if shift {
+                    let anchor = self.anchor.unwrap_or(prev);
+                    self.range_select(anchor, self.cursor.row);
+                    self.anchor = Some(anchor);
+                }
                 true
             }
             ArrowDown => {
-                self.cursor.row = (self.cursor.row + 1).min(rows - 1);
+                let prev = self.cursor.row;
+                self.cursor.row = if ctrl {
+                    rows - 1
+                } else {
+                    (self.cursor.row + 1).min(rows - 1)
+                };
+                if shift {
+                    let anchor = self.anchor.unwrap_or(prev);
+                    self.range_select(anchor, self.cursor.row);
+                    self.anchor = Some(anchor);
+                }
                 true
             }
             ArrowLeft => {
-                self.cursor.col = self.cursor.col.saturating_sub(1);
+                self.cursor.col = if ctrl { 0 } else { self.cursor.col.saturating_sub(1) };
                 true
             }
             ArrowRight => {
-                self.cursor.col = (self.cursor.col + 1).min(cols - 1);
+                self.cursor.col = if ctrl {
+                    cols - 1
+                } else {
+                    (self.cursor.col + 1).min(cols - 1)
+                };
+                true
+            }
+            Tab => {
+                if shift {
+                    if self.cursor.col > 0 {
+                        self.cursor.col -= 1;
+                    } else if self.cursor.row > 0 {
+                        self.cursor.row -= 1;
+                        self.cursor.col = cols - 1;
+                    }
+                } else if self.cursor.col + 1 < cols {
+                    self.cursor.col += 1;
+                } else if self.cursor.row + 1 < rows {
+                    self.cursor.row += 1;
+                    self.cursor.col = 0;
+                }
+                true
+            }
+            PageUp => {
+                self.cursor.row = self.cursor.row.saturating_sub(20);
+                true
+            }
+            PageDown => {
+                self.cursor.row = (self.cursor.row + 20).min(rows - 1);
                 true
             }
             Home => {
                 self.cursor.row = 0;
+                if ctrl {
+                    self.cursor.col = 0;
+                }
                 true
             }
             End => {
                 self.cursor.row = rows - 1;
+                if ctrl {
+                    self.cursor.col = cols - 1;
+                }
                 true
             }
             Enter => {
                 self.start_edit(self.cursor.row, self.cursor.col);
                 true
             }
-            Space => {
+            Space if !ctrl => {
                 self.toggle_row(self.cursor.row);
                 true
+            }
+            Escape => {
+                if !self.selection.is_empty() {
+                    self.clear_selection();
+                    true
+                } else {
+                    false
+                }
             }
             _ => false,
         }
@@ -320,11 +380,14 @@ impl Grid {
     /// Render the grid inside an existing egui `Ui` container (used by
     /// `LeapApp`'s `CentralPanel` without nesting panels).
     pub fn show_in_ui(&mut self, ui: &mut egui::Ui) {
-        // Drain keyboard events first so state updates before paint.
-        let events: Vec<egui::Event> = ui.ctx().input(|i| i.events.clone());
-        for ev in events {
-            if let egui::Event::Key { key, pressed, modifiers, .. } = ev {
-                self.handle_key(key, pressed, modifiers);
+        // Drain keyboard events first so state updates before paint, skipping
+        // navigation keys when another TextEdit has keyboard focus.
+        if self.editing.is_some() || !ui.ctx().wants_keyboard_input() {
+            let events: Vec<egui::Event> = ui.ctx().input(|i| i.events.clone());
+            for ev in events {
+                if let egui::Event::Key { key, pressed, modifiers, .. } = ev {
+                    self.handle_key(key, pressed, modifiers);
+                }
             }
         }
         self.render_grid(ui);

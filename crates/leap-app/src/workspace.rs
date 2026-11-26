@@ -62,20 +62,26 @@ pub enum MenuAction {
     ToggleHighContrast,
     // ── Classic Workbench polish (menu taxonomy + quick actions) ────────
     ExportCsv,
+    RowsSelectAll,
     RowsClearSelection,
     RowsInvertSelection,
     RowsExcludeSelected,
+    RowsHideAndExcludeSelected,
     RowsClearExclusions,
     RowsHideSelected,
     RowsUnhideAll,
     RowsLabelSelected,
     RowsClearLabels,
+    RowsClearAllStates,
     ColsCycleModelingType,
     ToggleSidebar,
     ToggleToolbar,
     WindowTileReports,
+    WindowCloseActive,
     WindowCloseAllReports,
     WindowFocusTable,
+    QuickSearch,
+    KeyboardShortcuts,
     Undo,
     Redo,
     // ── G5 Engineering Beta ────────────────────────────────────────────
@@ -113,21 +119,27 @@ impl MenuAction {
             MenuAction::SwitchProfile => "Ctrl+Shift+P",
             MenuAction::CycleTheme => "Ctrl+Shift+T",
             MenuAction::ToggleHighContrast => "Ctrl+Shift+H",
-            MenuAction::ExportCsv => "Ctrl+Shift+E",
-            MenuAction::RowsClearSelection => "",
-            MenuAction::RowsInvertSelection => "",
-            MenuAction::RowsExcludeSelected => "",
+            MenuAction::ExportCsv => "Ctrl+Shift+S",
+            MenuAction::RowsSelectAll => "Ctrl+A",
+            MenuAction::RowsClearSelection => "Ctrl+Shift+A",
+            MenuAction::RowsInvertSelection => "Ctrl+Shift+I",
+            MenuAction::RowsExcludeSelected => "Ctrl+E",
+            MenuAction::RowsHideAndExcludeSelected => "Ctrl+Shift+E",
             MenuAction::RowsClearExclusions => "",
-            MenuAction::RowsHideSelected => "",
+            MenuAction::RowsHideSelected => "Ctrl+H",
             MenuAction::RowsUnhideAll => "",
-            MenuAction::RowsLabelSelected => "",
+            MenuAction::RowsLabelSelected => "Ctrl+L",
             MenuAction::RowsClearLabels => "",
+            MenuAction::RowsClearAllStates => "Ctrl+Shift+U",
             MenuAction::ColsCycleModelingType => "",
-            MenuAction::ToggleSidebar => "",
+            MenuAction::ToggleSidebar => "Ctrl+B",
             MenuAction::ToggleToolbar => "",
-            MenuAction::WindowTileReports => "",
-            MenuAction::WindowCloseAllReports => "",
-            MenuAction::WindowFocusTable => "",
+            MenuAction::WindowTileReports => "Ctrl+2",
+            MenuAction::WindowCloseActive => "Ctrl+W",
+            MenuAction::WindowCloseAllReports => "Ctrl+Shift+W",
+            MenuAction::WindowFocusTable => "Ctrl+1",
+            MenuAction::QuickSearch => "Ctrl+,",
+            MenuAction::KeyboardShortcuts => "F1",
             MenuAction::Undo => "Ctrl+Z",
             MenuAction::Redo => "Ctrl+Shift+Z",
             MenuAction::DoeClassicalFactorial => "",
@@ -162,23 +174,29 @@ impl MenuAction {
             MenuAction::SwitchProfile => Some((Key::P, Modifiers::CTRL | Modifiers::SHIFT)),
             MenuAction::CycleTheme => Some((Key::T, Modifiers::CTRL | Modifiers::SHIFT)),
             MenuAction::ToggleHighContrast => Some((Key::H, Modifiers::CTRL | Modifiers::SHIFT)),
-            MenuAction::ExportCsv => Some((Key::E, Modifiers::CTRL | Modifiers::SHIFT)),
-            MenuAction::RowsClearSelection
-            | MenuAction::RowsInvertSelection
-            | MenuAction::RowsExcludeSelected
-            | MenuAction::RowsClearExclusions
-            | MenuAction::RowsHideSelected
+            MenuAction::ExportCsv => Some((Key::S, Modifiers::CTRL | Modifiers::SHIFT)),
+            MenuAction::RowsSelectAll => Some((Key::A, Modifiers::CTRL)),
+            MenuAction::RowsClearSelection => Some((Key::A, Modifiers::CTRL | Modifiers::SHIFT)),
+            MenuAction::RowsInvertSelection => Some((Key::I, Modifiers::CTRL | Modifiers::SHIFT)),
+            MenuAction::RowsExcludeSelected => Some((Key::E, Modifiers::CTRL)),
+            MenuAction::RowsHideAndExcludeSelected => Some((Key::E, Modifiers::CTRL | Modifiers::SHIFT)),
+            MenuAction::RowsHideSelected => Some((Key::H, Modifiers::CTRL)),
+            MenuAction::RowsLabelSelected => Some((Key::L, Modifiers::CTRL)),
+            MenuAction::RowsClearAllStates => Some((Key::U, Modifiers::CTRL | Modifiers::SHIFT)),
+            MenuAction::ToggleSidebar => Some((Key::B, Modifiers::CTRL)),
+            MenuAction::WindowFocusTable => Some((Key::Num1, Modifiers::CTRL)),
+            MenuAction::WindowTileReports => Some((Key::Num2, Modifiers::CTRL)),
+            MenuAction::WindowCloseActive => Some((Key::W, Modifiers::CTRL)),
+            MenuAction::WindowCloseAllReports => Some((Key::W, Modifiers::CTRL | Modifiers::SHIFT)),
+            MenuAction::QuickSearch => Some((Key::Comma, Modifiers::CTRL)),
+            MenuAction::KeyboardShortcuts => Some((Key::F1, Modifiers::NONE)),
+            MenuAction::RowsClearExclusions
             | MenuAction::RowsUnhideAll
-            | MenuAction::RowsLabelSelected
             | MenuAction::RowsClearLabels
             | MenuAction::ColsCycleModelingType
-            | MenuAction::ToggleSidebar
             | MenuAction::ToggleToolbar
-            | MenuAction::WindowTileReports
-            | MenuAction::WindowCloseAllReports
-            | MenuAction::WindowFocusTable
-            // Undo/Redo are wired explicitly below so their conventional
-            // Ctrl+Z / Ctrl+Shift+Z chords never alias another action.
+            // Undo/Redo are wired explicitly below so Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y
+            // stay distinct and respect text-editor focus.
             | MenuAction::Undo
             | MenuAction::Redo => None,
             MenuAction::DoeClassicalFactorial => Some((Key::F, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)),
@@ -215,20 +233,26 @@ impl MenuAction {
             MenuAction::CycleTheme => "Cycle Theme (System/Light/Dark)",
             MenuAction::ToggleHighContrast => "Toggle High Contrast",
             MenuAction::ExportCsv => "Export CSV...",
+            MenuAction::RowsSelectAll => "Select All Rows",
             MenuAction::RowsClearSelection => "Clear Selection",
             MenuAction::RowsInvertSelection => "Invert Selection",
             MenuAction::RowsExcludeSelected => "Exclude Selected",
+            MenuAction::RowsHideAndExcludeSelected => "Hide & Exclude Selected",
             MenuAction::RowsClearExclusions => "Clear Exclusions",
             MenuAction::RowsHideSelected => "Hide Selected",
             MenuAction::RowsUnhideAll => "Unhide All",
             MenuAction::RowsLabelSelected => "Label Selected",
             MenuAction::RowsClearLabels => "Clear Labels",
+            MenuAction::RowsClearAllStates => "Clear All Row States",
             MenuAction::ColsCycleModelingType => "Cycle Modeling Type",
             MenuAction::ToggleSidebar => "Toggle Sidebar",
             MenuAction::ToggleToolbar => "Toggle Toolbar",
             MenuAction::WindowTileReports => "Tile Open Windows",
+            MenuAction::WindowCloseActive => "Close Active Window",
             MenuAction::WindowCloseAllReports => "Close All Reports",
             MenuAction::WindowFocusTable => "Focus Data Table",
+            MenuAction::QuickSearch => "Quick Search...",
+            MenuAction::KeyboardShortcuts => "Keyboard Shortcuts...",
             MenuAction::Undo => "Undo",
             MenuAction::Redo => "Redo",
             MenuAction::DoeClassicalFactorial => "Classical Factorial",
@@ -450,14 +474,17 @@ const FILE_MENU: &[MenuEntry] = &[
 ];
 
 const ROWS_MENU: &[MenuEntry] = &[
+    MenuEntry::new(MenuAction::RowsSelectAll),
     MenuEntry::new(MenuAction::RowsClearSelection),
     MenuEntry::new(MenuAction::RowsInvertSelection),
     MenuEntry::new(MenuAction::RowsExcludeSelected),
+    MenuEntry::new(MenuAction::RowsHideAndExcludeSelected),
     MenuEntry::new(MenuAction::RowsClearExclusions),
     MenuEntry::new(MenuAction::RowsHideSelected),
     MenuEntry::new(MenuAction::RowsUnhideAll),
     MenuEntry::new(MenuAction::RowsLabelSelected),
     MenuEntry::new(MenuAction::RowsClearLabels),
+    MenuEntry::new(MenuAction::RowsClearAllStates),
 ];
 
 const COLS_MENU: &[MenuEntry] = &[
@@ -467,10 +494,111 @@ const COLS_MENU: &[MenuEntry] = &[
 ];
 
 const WINDOW_MENU: &[MenuEntry] = &[
-    MenuEntry::new(MenuAction::WindowTileReports),
-    MenuEntry::new(MenuAction::WindowCloseAllReports),
     MenuEntry::new(MenuAction::WindowFocusTable),
+    MenuEntry::new(MenuAction::WindowTileReports),
+    MenuEntry::new(MenuAction::WindowCloseActive),
+    MenuEntry::new(MenuAction::WindowCloseAllReports),
 ];
+
+const HELP_MENU: &[MenuEntry] = &[
+    MenuEntry::new(MenuAction::QuickSearch),
+    MenuEntry::new(MenuAction::KeyboardShortcuts),
+];
+
+/// Complete clean-room keyboard shortcut reference shown in the Help modal.
+/// Each entry is `(category, chord, description)`.
+pub const SHORTCUT_REFERENCE: &[(&str, &str, &str)] = &[
+    ("Navigation & Search", "Ctrl+,", "Quick Search / Command Palette"),
+    ("Navigation & Search", "F1 / Ctrl+/", "Keyboard Shortcuts reference"),
+    ("Navigation & Search", "Ctrl+1", "Focus Data Table (close modals)"),
+    ("Navigation & Search", "Ctrl+2", "Tile Open Report Windows"),
+    ("Navigation & Search", "Ctrl+W", "Close Active Report or Dialog"),
+    ("Navigation & Search", "Ctrl+Shift+W", "Close All Report Windows"),
+    ("Navigation & Search", "Ctrl+B", "Toggle Left Sidebar"),
+    ("Navigation & Search", "Ctrl+Shift+P", "Switch Profile (Classic / Modern)"),
+    ("Navigation & Search", "Ctrl+Shift+T", "Cycle Theme (System / Light / Dark / HC)"),
+    ("Navigation & Search", "Ctrl+Shift+H", "Toggle High Contrast"),
+    ("Row States & Selection", "Ctrl+A", "Select All Eligible Rows"),
+    ("Row States & Selection", "Ctrl+Shift+A", "Clear Row Selection"),
+    ("Row States & Selection", "Ctrl+Shift+I", "Invert Row Selection"),
+    ("Row States & Selection", "Ctrl+E", "Exclude Selected Rows"),
+    ("Row States & Selection", "Ctrl+Shift+E", "Hide & Exclude Selected Rows"),
+    ("Row States & Selection", "Ctrl+H", "Hide Selected Rows"),
+    ("Row States & Selection", "Ctrl+L", "Label Selected Rows"),
+    ("Row States & Selection", "Ctrl+Shift+U", "Clear All Row States (Exclusions / Hide / Labels)"),
+    ("Data Table Navigation", "Arrows / Tab / Shift+Tab", "Move active cell cursor"),
+    ("Data Table Navigation", "Ctrl+Left / Ctrl+Right", "Jump to first / last column in row"),
+    ("Data Table Navigation", "Ctrl+Up / Ctrl+Down", "Jump to top / bottom row in column"),
+    ("Data Table Navigation", "Ctrl+Home / Ctrl+End", "Jump to top-left / bottom-right table corner"),
+    ("Data Table Navigation", "PageUp / PageDown", "Jump 20 rows up / down"),
+    ("Data Table Navigation", "Shift+Up / Shift+Down", "Extend row selection range"),
+    ("Data Table Navigation", "Space / Enter / Esc", "Toggle row / Edit cell / Cancel or clear"),
+    ("Analyses & Graphs", "Ctrl+D", "Distribution"),
+    ("Analyses & Graphs", "Ctrl+F", "Fit Y by X"),
+    ("Analyses & Graphs", "Ctrl+M", "Fit Model"),
+    ("Analyses & Graphs", "Ctrl+Alt+M", "Multivariate"),
+    ("Analyses & Graphs", "Ctrl+Alt+C", "Contingency"),
+    ("Analyses & Graphs", "Ctrl+G", "Graph Builder"),
+    ("File & Tables", "Ctrl+O", "Import CSV / Parquet"),
+    ("File & Tables", "Ctrl+Shift+D", "Load Demo Dataset"),
+    ("File & Tables", "Ctrl+Shift+S", "Export CSV"),
+    ("File & Tables", "Ctrl+Alt+L", "New Formula Column"),
+    ("File & Tables", "Ctrl+Alt+S", "Summary Table"),
+    ("File & Tables", "Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z", "Undo / Redo"),
+];
+
+/// Every action exposed in the Quick Search command palette (clean-room).
+pub const QUICK_SEARCH_ACTIONS: &[MenuAction] = &[
+    MenuAction::Distribution,
+    MenuAction::FitYByX,
+    MenuAction::FitModel,
+    MenuAction::Multivariate,
+    MenuAction::Contingency,
+    MenuAction::GraphBuilder,
+    MenuAction::DoeClassicalFactorial,
+    MenuAction::DoeResponseSurface,
+    MenuAction::DoeOptimalDesign,
+    MenuAction::DoeDesirabilityProfiler,
+    MenuAction::QualitySpcControlChart,
+    MenuAction::QualityProcessCapability,
+    MenuAction::QualityGageRr,
+    MenuAction::ReliabilityKaplanMeier,
+    MenuAction::ReliabilityLifeTest,
+    MenuAction::ReliabilityCoxAlt,
+    MenuAction::MixedModels,
+    MenuAction::TimeSeriesDsp,
+    MenuAction::BayesianInference,
+    MenuAction::PluginsExtensions,
+    MenuAction::FormulaColumn,
+    MenuAction::SummaryTable,
+    MenuAction::ImportFile,
+    MenuAction::ExportCsv,
+    MenuAction::LoadDemoData,
+    MenuAction::RowsSelectAll,
+    MenuAction::RowsClearSelection,
+    MenuAction::RowsInvertSelection,
+    MenuAction::RowsExcludeSelected,
+    MenuAction::RowsHideAndExcludeSelected,
+    MenuAction::RowsHideSelected,
+    MenuAction::RowsLabelSelected,
+    MenuAction::RowsClearAllStates,
+    MenuAction::WindowFocusTable,
+    MenuAction::WindowTileReports,
+    MenuAction::WindowCloseActive,
+    MenuAction::WindowCloseAllReports,
+    MenuAction::ToggleSidebar,
+    MenuAction::ToggleToolbar,
+    MenuAction::SwitchProfile,
+    MenuAction::CycleTheme,
+    MenuAction::KeyboardShortcuts,
+];
+
+impl MenuAction {
+    /// Human-readable label exposed for menus and the Quick Search palette.
+    pub fn display_label(self) -> &'static str {
+        self.label()
+    }
+}
 
 const ANALYSE_MENU: &[MenuEntry] = &[
     MenuEntry::new(MenuAction::Distribution),
@@ -619,6 +747,10 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
             render_menu_entries(ui, WINDOW_MENU, config, &mut events);
         });
 
+        ui.menu_button("Help", |ui| {
+            render_menu_entries(ui, HELP_MENU, config, &mut events);
+        });
+
         ui.separator();
         let (profile_label, _) = match config.profile {
             WorkspaceProfile::ClassicWorkbench => ("Classic Workbench", false),
@@ -638,7 +770,8 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
         }
     });
 
-    // Keyboard shortcuts (pressed this frame, not consumed by the menu).
+    // Keyboard shortcuts (pressed this frame, not consumed by a text editor).
+    let text_focused = ui.ctx().wants_keyboard_input();
     let pressed: Vec<(Key, Modifiers)> = ui
         .ctx()
         .input(|i| {
@@ -654,17 +787,36 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
         });
 
     for (key, mods) in pressed {
-        // Undo/Redo use the conventional Ctrl+Z / Ctrl+Shift+Z bindings and
-        // are wired explicitly so they are real, distinct actions rather than
-        // aliases of the profile/theme toggles.
-        if key == Key::Z && mods == Modifiers::CTRL {
+        // Global help / command palette chords work even while a text box has focus.
+        if key == Key::F1 && mods_match(mods, Modifiers::NONE) {
+            events.push(MenuAction::KeyboardShortcuts);
+            continue;
+        }
+        if key == Key::Slash && mods_match(mods, Modifiers::CTRL) {
+            events.push(MenuAction::KeyboardShortcuts);
+            continue;
+        }
+        if key == Key::Comma && mods_match(mods, Modifiers::CTRL) {
+            events.push(MenuAction::QuickSearch);
+            continue;
+        }
+        if text_focused {
+            continue;
+        }
+        // Undo/Redo: Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y.
+        if key == Key::Z && mods_match(mods, Modifiers::CTRL) {
             events.push(MenuAction::Undo);
-        } else if key == Key::Z && mods == (Modifiers::CTRL | Modifiers::SHIFT) {
+            continue;
+        } else if (key == Key::Z && mods_match(mods, Modifiers::CTRL | Modifiers::SHIFT))
+            || (key == Key::Y && mods_match(mods, Modifiers::CTRL))
+        {
             events.push(MenuAction::Redo);
+            continue;
         }
         for &action in &[
             MenuAction::LoadDemoData,
             MenuAction::ImportFile,
+            MenuAction::ExportCsv,
             MenuAction::Distribution,
             MenuAction::FitYByX,
             MenuAction::FitModel,
@@ -676,10 +828,36 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
             MenuAction::SwitchProfile,
             MenuAction::CycleTheme,
             MenuAction::ToggleHighContrast,
-            MenuAction::ExportCsv,
+            MenuAction::ToggleSidebar,
+            MenuAction::RowsSelectAll,
+            MenuAction::RowsClearSelection,
+            MenuAction::RowsInvertSelection,
+            MenuAction::RowsExcludeSelected,
+            MenuAction::RowsHideAndExcludeSelected,
+            MenuAction::RowsHideSelected,
+            MenuAction::RowsLabelSelected,
+            MenuAction::RowsClearAllStates,
+            MenuAction::WindowFocusTable,
+            MenuAction::WindowTileReports,
+            MenuAction::WindowCloseActive,
+            MenuAction::WindowCloseAllReports,
+            MenuAction::DoeClassicalFactorial,
+            MenuAction::DoeResponseSurface,
+            MenuAction::DoeOptimalDesign,
+            MenuAction::DoeDesirabilityProfiler,
+            MenuAction::QualitySpcControlChart,
+            MenuAction::QualityProcessCapability,
+            MenuAction::QualityGageRr,
+            MenuAction::ReliabilityKaplanMeier,
+            MenuAction::ReliabilityLifeTest,
+            MenuAction::ReliabilityCoxAlt,
+            MenuAction::MixedModels,
+            MenuAction::TimeSeriesDsp,
+            MenuAction::BayesianInference,
+            MenuAction::PluginsExtensions,
         ] {
             let Some((k, m)) = action.shortcut_key() else { continue };
-            if key == k && mods == m {
+            if key == k && mods_match(mods, m) {
                 apply_event(config, action);
                 events.push(action);
             }
@@ -687,6 +865,14 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
     }
 
     events
+}
+
+/// Match modifiers across Linux/Windows (`ctrl + command`), macOS (`command`),
+/// and synthetic headless `RawInput` (`ctrl` only).
+fn mods_match(actual: Modifiers, expected: Modifiers) -> bool {
+    let actual_ctrl = actual.ctrl || actual.command;
+    let expected_ctrl = expected.ctrl || expected.command;
+    actual_ctrl == expected_ctrl && actual.shift == expected.shift && actual.alt == expected.alt
 }
 
 /// Apply the workspace logic implied by a returned event (profile/config edits).
@@ -1006,14 +1192,17 @@ mod tests {
             (
                 ROWS_MENU,
                 &[
+                    ("Select All Rows", MenuAction::RowsSelectAll),
                     ("Clear Selection", MenuAction::RowsClearSelection),
                     ("Invert Selection", MenuAction::RowsInvertSelection),
                     ("Exclude Selected", MenuAction::RowsExcludeSelected),
+                    ("Hide & Exclude Selected", MenuAction::RowsHideAndExcludeSelected),
                     ("Clear Exclusions", MenuAction::RowsClearExclusions),
                     ("Hide Selected", MenuAction::RowsHideSelected),
                     ("Unhide All", MenuAction::RowsUnhideAll),
                     ("Label Selected", MenuAction::RowsLabelSelected),
                     ("Clear Labels", MenuAction::RowsClearLabels),
+                    ("Clear All Row States", MenuAction::RowsClearAllStates),
                 ],
             ),
             (
@@ -1036,9 +1225,17 @@ mod tests {
             (
                 WINDOW_MENU,
                 &[
-                    ("Tile Open Windows", MenuAction::WindowTileReports),
-                    ("Close All Reports", MenuAction::WindowCloseAllReports),
                     ("Focus Data Table", MenuAction::WindowFocusTable),
+                    ("Tile Open Windows", MenuAction::WindowTileReports),
+                    ("Close Active Window", MenuAction::WindowCloseActive),
+                    ("Close All Reports", MenuAction::WindowCloseAllReports),
+                ],
+            ),
+            (
+                HELP_MENU,
+                &[
+                    ("Quick Search...", MenuAction::QuickSearch),
+                    ("Keyboard Shortcuts...", MenuAction::KeyboardShortcuts),
                 ],
             ),
         ];
