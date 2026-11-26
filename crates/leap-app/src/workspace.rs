@@ -76,6 +76,24 @@ pub enum MenuAction {
     TimeSeriesDsp,
     BayesianInference,
     PluginsExtensions,
+    // -- Workbench polish pass ────────────────────────────────────────
+    ExportCsv,
+    RowsClearSelection,
+    RowsInvertSelection,
+    RowsExcludeSelected,
+    RowsClearExclusions,
+    RowsHideSelected,
+    RowsUnhideAll,
+    RowsLabelSelected,
+    RowsClearLabels,
+    ColsCycleModelingType,
+    ToggleSidebar,
+    ToggleToolbar,
+    WindowTileReports,
+    WindowCloseAllReports,
+    WindowFocusTable,
+    Undo,
+    Redo,
 }
 
 impl MenuAction {
@@ -109,39 +127,74 @@ impl MenuAction {
             MenuAction::TimeSeriesDsp => "",
             MenuAction::BayesianInference => "",
             MenuAction::PluginsExtensions => "",
+            MenuAction::ExportCsv => "",
+            MenuAction::RowsClearSelection => "",
+            MenuAction::RowsInvertSelection => "",
+            MenuAction::RowsExcludeSelected => "",
+            MenuAction::RowsClearExclusions => "",
+            MenuAction::RowsHideSelected => "",
+            MenuAction::RowsUnhideAll => "",
+            MenuAction::RowsLabelSelected => "",
+            MenuAction::RowsClearLabels => "",
+            MenuAction::ColsCycleModelingType => "",
+            MenuAction::ToggleSidebar => "",
+            MenuAction::ToggleToolbar => "",
+            MenuAction::WindowTileReports => "",
+            MenuAction::WindowCloseAllReports => "",
+            MenuAction::WindowFocusTable => "",
+            MenuAction::Undo => "Ctrl+Z",
+            MenuAction::Redo => "Ctrl+Shift+Z",
         }
     }
 
-    fn shortcut_key(self) -> (Key, Modifiers) {
-        match self {
-            MenuAction::LoadDemoData => (Key::D, Modifiers::CTRL | Modifiers::SHIFT),
-            MenuAction::ImportFile => (Key::O, Modifiers::CTRL),
-            MenuAction::Distribution => (Key::D, Modifiers::CTRL),
-            MenuAction::FitYByX => (Key::F, Modifiers::CTRL),
-            MenuAction::FitModel => (Key::M, Modifiers::CTRL),
-            MenuAction::Multivariate => (Key::M, Modifiers::CTRL | Modifiers::ALT),
-            MenuAction::Contingency => (Key::C, Modifiers::CTRL | Modifiers::ALT),
-            MenuAction::GraphBuilder => (Key::G, Modifiers::CTRL),
-            MenuAction::FormulaColumn => (Key::L, Modifiers::CTRL | Modifiers::ALT),
-            MenuAction::SummaryTable => (Key::S, Modifiers::CTRL | Modifiers::ALT),
-            MenuAction::SwitchProfile => (Key::P, Modifiers::CTRL | Modifiers::SHIFT),
-            MenuAction::CycleTheme => (Key::T, Modifiers::CTRL | Modifiers::SHIFT),
-            MenuAction::ToggleHighContrast => (Key::H, Modifiers::CTRL | Modifiers::SHIFT),
-            MenuAction::DoeClassicalFactorial => (Key::F, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
-            MenuAction::DoeResponseSurface => (Key::R, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
-            MenuAction::DoeOptimalDesign => (Key::O, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
-            MenuAction::DoeDesirabilityProfiler => (Key::P, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
-            MenuAction::QualitySpcControlChart => (Key::C, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
-            MenuAction::QualityProcessCapability => (Key::K, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
-            MenuAction::QualityGageRr => (Key::G, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
-            MenuAction::ReliabilityKaplanMeier => (Key::M, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
-            MenuAction::ReliabilityLifeTest => (Key::L, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
-            MenuAction::ReliabilityCoxAlt => (Key::X, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
-            MenuAction::MixedModels => (Key::N, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
-            MenuAction::TimeSeriesDsp => (Key::S, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
-            MenuAction::BayesianInference => (Key::B, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
-            MenuAction::PluginsExtensions => (Key::E, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT),
-        }
+    fn shortcut_key(self) -> Option<(Key, Modifiers)> {
+        let key = match self {
+            MenuAction::LoadDemoData => Some((Key::D, Modifiers::CTRL | Modifiers::SHIFT)),
+            MenuAction::ImportFile => Some((Key::O, Modifiers::CTRL)),
+            MenuAction::Distribution => Some((Key::D, Modifiers::CTRL)),
+            MenuAction::FitYByX => Some((Key::F, Modifiers::CTRL)),
+            MenuAction::FitModel => Some((Key::M, Modifiers::CTRL)),
+            MenuAction::Multivariate => Some((Key::M, Modifiers::CTRL | Modifiers::ALT)),
+            MenuAction::Contingency => Some((Key::C, Modifiers::CTRL | Modifiers::ALT)),
+            MenuAction::GraphBuilder => Some((Key::G, Modifiers::CTRL)),
+            MenuAction::FormulaColumn => Some((Key::L, Modifiers::CTRL | Modifiers::ALT)),
+            MenuAction::SummaryTable => Some((Key::S, Modifiers::CTRL | Modifiers::ALT)),
+            MenuAction::SwitchProfile => Some((Key::P, Modifiers::CTRL | Modifiers::SHIFT)),
+            MenuAction::CycleTheme => Some((Key::T, Modifiers::CTRL | Modifiers::SHIFT)),
+            MenuAction::ToggleHighContrast => Some((Key::H, Modifiers::CTRL | Modifiers::SHIFT)),
+            MenuAction::DoeClassicalFactorial => Some((Key::F, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)),
+            MenuAction::DoeResponseSurface => Some((Key::R, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)),
+            MenuAction::DoeOptimalDesign => Some((Key::O, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)),
+            MenuAction::DoeDesirabilityProfiler => Some((Key::P, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)),
+            MenuAction::QualitySpcControlChart => Some((Key::C, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)),
+            MenuAction::QualityProcessCapability => Some((Key::K, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)),
+            MenuAction::QualityGageRr => Some((Key::G, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)),
+            MenuAction::ReliabilityKaplanMeier => Some((Key::M, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)),
+            MenuAction::ReliabilityLifeTest => Some((Key::L, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)),
+            MenuAction::ReliabilityCoxAlt => Some((Key::X, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)),
+            MenuAction::MixedModels => Some((Key::N, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)),
+            MenuAction::TimeSeriesDsp => Some((Key::S, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)),
+            MenuAction::BayesianInference => Some((Key::B, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)),
+            MenuAction::PluginsExtensions => Some((Key::E, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)),
+            MenuAction::ExportCsv => None,
+            MenuAction::RowsClearSelection => None,
+            MenuAction::RowsInvertSelection => None,
+            MenuAction::RowsExcludeSelected => None,
+            MenuAction::RowsClearExclusions => None,
+            MenuAction::RowsHideSelected => None,
+            MenuAction::RowsUnhideAll => None,
+            MenuAction::RowsLabelSelected => None,
+            MenuAction::RowsClearLabels => None,
+            MenuAction::ColsCycleModelingType => None,
+            MenuAction::ToggleSidebar => None,
+            MenuAction::ToggleToolbar => None,
+            MenuAction::WindowTileReports => None,
+            MenuAction::WindowCloseAllReports => None,
+            MenuAction::WindowFocusTable => None,
+            MenuAction::Undo => Some((Key::Z, Modifiers::CTRL)),
+            MenuAction::Redo => Some((Key::Z, Modifiers::CTRL | Modifiers::SHIFT)),
+        };
+        key
     }
 
     fn label(self) -> &'static str {
@@ -173,8 +226,29 @@ impl MenuAction {
             MenuAction::TimeSeriesDsp => "Time Series & DSP",
             MenuAction::BayesianInference => "Bayesian Inference",
             MenuAction::PluginsExtensions => "Plugins & Extensions",
+            MenuAction::ExportCsv => "Export CSV...",
+            MenuAction::RowsClearSelection => "Clear Selection",
+            MenuAction::RowsInvertSelection => "Invert Selection",
+            MenuAction::RowsExcludeSelected => "Exclude Selected",
+            MenuAction::RowsClearExclusions => "Clear Exclusions",
+            MenuAction::RowsHideSelected => "Hide Selected",
+            MenuAction::RowsUnhideAll => "Unhide All",
+            MenuAction::RowsLabelSelected => "Label Selected",
+            MenuAction::RowsClearLabels => "Clear Labels",
+            MenuAction::ColsCycleModelingType => "Cycle Modeling Type",
+            MenuAction::ToggleSidebar => "Toggle Sidebar",
+            MenuAction::ToggleToolbar => "Toggle Toolbar",
+            MenuAction::WindowTileReports => "Tile Open Windows",
+            MenuAction::WindowCloseAllReports => "Close All Reports",
+            MenuAction::WindowFocusTable => "Focus Data Table",
+            MenuAction::Undo => "Undo",
+            MenuAction::Redo => "Redo",
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Workspace-level configuration persisted in user preferences.
@@ -186,6 +260,8 @@ pub struct WorkspaceConfig {
     pub high_contrast: bool,
     pub font_scale: f32,
     pub show_sidebar: bool,
+    #[serde(default = "default_true")]
+    pub show_toolbar: bool,
 }
 
 impl WorkspaceConfig {
@@ -196,6 +272,7 @@ impl WorkspaceConfig {
             high_contrast: false,
             font_scale: 1.0,
             show_sidebar: true,
+            show_toolbar: true,
         }
     }
 
@@ -237,6 +314,10 @@ impl WorkspaceConfig {
 
     pub fn set_show_sidebar(&mut self, show: bool) {
         self.show_sidebar = show;
+    }
+
+    pub fn set_show_toolbar(&mut self, show: bool) {
+        self.show_toolbar = show;
     }
 
     /// Apply visuals for this config to an egui context (headless-safe).
@@ -293,6 +374,40 @@ impl WorkspaceConfig {
                 }
             }
         }
+
+        // Workbench polish: crisp separators, softer light panel vs pure-white
+        // grid contrast, legible dark-mode text/stroke hierarchy. Tweaks are
+        // applied on top of the resolved theme; `zoom_factor` stays untouched.
+        ctx.style_mut(|style| {
+            let visuals = &mut style.visuals;
+            match effective {
+                ThemeMode::Light => {
+                    visuals.panel_fill = egui::Color32::from_rgb(0xf4, 0xf5, 0xf7);
+                    visuals.window_stroke = Stroke::new(1.0_f32, egui::Color32::from_rgb(0xd8, 0xdb, 0xe0));
+                    visuals.window_corner_radius = egui::CornerRadius::same(6);
+                    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, egui::Color32::from_rgb(0xc6, 0xca, 0xd1));
+                    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, egui::Color32::from_rgb(0x9a, 0xa0, 0xae));
+                    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, egui::Color32::from_rgb(0x3d, 0x46, 0x54));
+                }
+                ThemeMode::Dark => {
+                    visuals.panel_fill = egui::Color32::from_rgb(0x1e, 0x21, 0x26);
+                    visuals.window_stroke = Stroke::new(1.0_f32, egui::Color32::from_rgb(0x3a, 0x3f, 0x48));
+                    visuals.window_corner_radius = egui::CornerRadius::same(6);
+                    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, egui::Color32::from_rgb(0x3a, 0x3f, 0x48));
+                    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, egui::Color32::from_rgb(0x6a, 0x72, 0x84));
+                    visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, egui::Color32::from_rgb(0x9a, 0xa8, 0xbd));
+                }
+                ThemeMode::HighContrast => {
+                    // High contrast stays aggressive and legible; only crisp up lines.
+                    visuals.window_corner_radius = egui::CornerRadius::same(4);
+                    visuals.window_stroke = Stroke::new(2.0_f32, hc_fg);
+                }
+                ThemeMode::System => {
+                    // System: leave theme colors alone, just crisp the window frame.
+                    visuals.window_corner_radius = egui::CornerRadius::same(6);
+                }
+            }
+        });
     }
 }
 
@@ -310,7 +425,31 @@ struct MenuEntry {
 const FILE_MENU: &[MenuEntry] = &[
     MenuEntry { action: MenuAction::LoadDemoData },
     MenuEntry { action: MenuAction::ImportFile },
+    MenuEntry { action: MenuAction::ExportCsv },
     MenuEntry { action: MenuAction::PluginsExtensions },
+];
+
+const ROWS_MENU: &[MenuEntry] = &[
+    MenuEntry { action: MenuAction::RowsClearSelection },
+    MenuEntry { action: MenuAction::RowsInvertSelection },
+    MenuEntry { action: MenuAction::RowsExcludeSelected },
+    MenuEntry { action: MenuAction::RowsClearExclusions },
+    MenuEntry { action: MenuAction::RowsHideSelected },
+    MenuEntry { action: MenuAction::RowsUnhideAll },
+    MenuEntry { action: MenuAction::RowsLabelSelected },
+    MenuEntry { action: MenuAction::RowsClearLabels },
+];
+
+const COLS_MENU: &[MenuEntry] = &[
+    MenuEntry { action: MenuAction::FormulaColumn },
+    MenuEntry { action: MenuAction::ColsCycleModelingType },
+    MenuEntry { action: MenuAction::SummaryTable },
+];
+
+const WINDOW_MENU: &[MenuEntry] = &[
+    MenuEntry { action: MenuAction::WindowTileReports },
+    MenuEntry { action: MenuAction::WindowCloseAllReports },
+    MenuEntry { action: MenuAction::WindowFocusTable },
 ];
 
 const ANALYSE_MENU: &[MenuEntry] = &[
@@ -357,6 +496,8 @@ const GRAPH_MENU: &[MenuEntry] = &[
 
 const VIEW_MENU: &[MenuEntry] = &[
     MenuEntry { action: MenuAction::SwitchProfile },
+    MenuEntry { action: MenuAction::ToggleSidebar },
+    MenuEntry { action: MenuAction::ToggleToolbar },
     MenuEntry { action: MenuAction::ToggleHighContrast },
 ];
 
@@ -364,7 +505,7 @@ fn file_menu() -> &'static str {
     "File"
 }
 
-/// Render the top menu bar (File / DOE / Tables / Analyze / Graph / View) into `ui`.
+/// Render the top menu bar (File / Tables / Rows / Cols / DOE / Analyze / Graph / View / Window) into `ui`.
 ///
 /// Returns the actions selected by menu clicks during this frame; callers are
 /// responsible for applying the returned [`MenuAction`]s. Keyboard shortcuts
@@ -386,9 +527,9 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
             }
         });
 
-        ui.menu_button("DOE", |ui| {
-            for entry in DOE_MENU {
-                let label = entry.action.label();
+        ui.menu_button("Tables", |ui| {
+            for entry in TABLES_MENU {
+                let label = format!("{}  {}", entry.action.label(), entry.action.shortcut_label());
                 if ui.button(label).clicked() {
                     events.push(entry.action);
                     ui.close_menu();
@@ -396,9 +537,29 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
             }
         });
 
-        ui.menu_button("Tables", |ui| {
-            for entry in TABLES_MENU {
+        ui.menu_button("Rows", |ui| {
+            for entry in ROWS_MENU {
                 let label = format!("{}  {}", entry.action.label(), entry.action.shortcut_label());
+                if ui.button(label).clicked() {
+                    events.push(entry.action);
+                    ui.close_menu();
+                }
+            }
+        });
+
+        ui.menu_button("Cols", |ui| {
+            for entry in COLS_MENU {
+                let label = format!("{}  {}", entry.action.label(), entry.action.shortcut_label());
+                if ui.button(label).clicked() {
+                    events.push(entry.action);
+                    ui.close_menu();
+                }
+            }
+        });
+
+        ui.menu_button("DOE", |ui| {
+            for entry in DOE_MENU {
+                let label = entry.action.label();
                 if ui.button(label).clicked() {
                     events.push(entry.action);
                     ui.close_menu();
@@ -461,6 +622,8 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
                         MenuAction::SwitchProfile => config.cycle_profile(),
                         MenuAction::CycleTheme => config.cycle_theme(),
                         MenuAction::ToggleHighContrast => config.toggle_high_contrast(),
+                        MenuAction::ToggleSidebar => config.set_show_sidebar(!config.show_sidebar),
+                        MenuAction::ToggleToolbar => config.set_show_toolbar(!config.show_toolbar),
                         _ => {}
                     }
                     ui.close_menu();
@@ -484,6 +647,16 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
                     }
                 }
             });
+        });
+
+        ui.menu_button("Window", |ui| {
+            for entry in WINDOW_MENU {
+                let label = format!("{}  {}", entry.action.label(), entry.action.shortcut_label());
+                if ui.button(label).clicked() {
+                    events.push(entry.action);
+                    ui.close_menu();
+                }
+            }
         });
 
         ui.separator();
@@ -535,8 +708,10 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
             MenuAction::SwitchProfile,
             MenuAction::CycleTheme,
             MenuAction::ToggleHighContrast,
+            MenuAction::Undo,
+            MenuAction::Redo,
         ] {
-            let (k, m) = action.shortcut_key();
+            let Some((k, m)) = action.shortcut_key() else { continue };
             if key == k && mods == m {
                 events.push(action);
                 match action {
@@ -558,8 +733,87 @@ pub fn apply_event(config: &mut WorkspaceConfig, action: MenuAction) {
         MenuAction::SwitchProfile => config.cycle_profile(),
         MenuAction::CycleTheme => config.cycle_theme(),
         MenuAction::ToggleHighContrast => config.toggle_high_contrast(),
+        MenuAction::ToggleSidebar => config.set_show_sidebar(!config.show_sidebar),
+        MenuAction::ToggleToolbar => config.set_show_toolbar(!config.show_toolbar),
         _ => {}
     }
+}
+
+/// Compact single-row quick-launch bar rendered directly under the top menu bar.
+///
+/// Returns the list of [`MenuAction`]s clicked this frame plus an optional
+/// report id when a window pill was clicked (to bring that report to front).
+pub fn render_quick_toolbar(
+    ui: &mut egui::Ui,
+    config: &WorkspaceConfig,
+    open_reports: &[(u64, String)],
+    graph_builder_open: bool,
+) -> (Vec<MenuAction>, Option<u64>) {
+    let mut events: Vec<MenuAction> = Vec::new();
+    let mut focus_report: Option<u64> = None;
+    if !config.show_toolbar {
+        return (events, focus_report);
+    }
+
+    ui.horizontal(|ui| {
+        ui.strong("Quick");
+        ui.separator();
+        let quick: &[(&str, MenuAction)] = &[
+            ("Open", MenuAction::ImportFile),
+            ("Demo", MenuAction::LoadDemoData),
+        ];
+        for &(label, action) in quick {
+            if ui.small_button(label).clicked() {
+                events.push(action);
+            }
+        }
+        ui.separator();
+        let analyses: &[(&str, MenuAction)] = &[
+            ("Distribution", MenuAction::Distribution),
+            ("Fit Y by X", MenuAction::FitYByX),
+            ("Fit Model", MenuAction::FitModel),
+            ("Graph Builder", MenuAction::GraphBuilder),
+        ];
+        for &(label, action) in analyses {
+            if ui.small_button(label).clicked() {
+                events.push(action);
+            }
+        }
+        ui.separator();
+        let engineering: &[(&str, MenuAction)] = &[
+            ("DOE", MenuAction::DoeClassicalFactorial),
+            ("SPC", MenuAction::QualitySpcControlChart),
+        ];
+        for &(label, action) in engineering {
+            if ui.small_button(label).clicked() {
+                events.push(action);
+            }
+        }
+        ui.separator();
+        if ui.small_button("Undo").clicked() {
+            events.push(MenuAction::Undo);
+        }
+        if ui.small_button("Redo").clicked() {
+            events.push(MenuAction::Redo);
+        }
+
+        // Right side: compact open-report pills + Graph Builder indicator.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if graph_builder_open {
+                let (rect, _) = ui.allocate_at_least(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                let center = rect.center();
+                ui.painter().circle_filled(center, 6.0, egui::Color32::from_rgb(38, 150, 140));
+                ui.painter().circle_stroke(center, 6.0, Stroke::new(1.5_f32, egui::Color32::WHITE));
+            }
+            for (id, title) in open_reports.iter().rev() {
+                if ui.small_button(format!("{title}  >")).clicked() {
+                    focus_report = Some(*id);
+                }
+            }
+        });
+    });
+
+    (events, focus_report)
 }
 
 /// Workspace chrome: top menu bar plus an optional sidebar slot.
@@ -709,6 +963,279 @@ mod tests {
         let (_out, events_out) = render_menu_bar_headless(&mut cfg, events);
         assert!(events_out.contains(&MenuAction::ToggleHighContrast));
         assert_ne!(cfg.high_contrast, before);
+    }
+
+    #[test]
+    fn show_toolbar_defaults_true_and_serde_default() {
+        let cfg = WorkspaceConfig::default();
+        assert!(cfg.show_toolbar);
+
+        let json = r#"{"profile":"ClassicWorkbench","theme":"System","high_contrast":false,"font_scale":1.0,"show_sidebar":true}"#;
+        let de: WorkspaceConfig = serde_json::from_str(json).unwrap();
+        assert!(de.show_toolbar, "missing show_toolbar must default to true");
+
+        let json2 = r#"{"profile":"ModernDocked","theme":"Dark","high_contrast":false,"font_scale":1.5,"show_sidebar":true,"show_toolbar":false}"#;
+        let de2: WorkspaceConfig = serde_json::from_str(json2).unwrap();
+        assert!(!de2.show_toolbar);
+
+        let mut cfg = WorkspaceConfig::default();
+        cfg.set_show_toolbar(false);
+        assert!(!cfg.show_toolbar);
+        cfg.set_show_toolbar(true);
+        assert!(cfg.show_toolbar);
+    }
+
+    #[test]
+    fn toggle_sidebar_and_toolbar_applied_in_apply_event() {
+        let mut cfg = WorkspaceConfig::default();
+        let before = cfg.show_sidebar;
+        apply_event(&mut cfg, MenuAction::ToggleSidebar);
+        assert_eq!(cfg.show_sidebar, !before);
+        assert!(cfg.show_toolbar, "sidebar toggle must not touch toolbar");
+
+        let before = cfg.show_toolbar;
+        apply_event(&mut cfg, MenuAction::ToggleToolbar);
+        assert_eq!(cfg.show_toolbar, !before);
+
+        // And the reverse direction works.
+        apply_event(&mut cfg, MenuAction::ToggleSidebar);
+        apply_event(&mut cfg, MenuAction::ToggleToolbar);
+        assert!(cfg.show_sidebar);
+        assert!(cfg.show_toolbar);
+    }
+
+    fn top_bar_texts(output: &egui::FullOutput) -> String {
+        let mut text = String::new();
+        for clipped in &output.shapes {
+            match &clipped.shape {
+                egui::Shape::Text(t) => text.push_str(&format!("{} ", t.galley.job.text)),
+                _ => {}
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn menu_taxonomy_renders() {
+        let mut cfg = WorkspaceConfig::new(WorkspaceProfile::ClassicWorkbench);
+        let (output, _events) = render_menu_bar_headless(&mut cfg, Vec::new());
+        let text = top_bar_texts(&output);
+        for menu in ["File", "Tables", "Rows", "Cols", "DOE", "Analyze", "Graph", "View", "Window"] {
+            assert!(text.contains(menu), "missing top menu {menu:?} in {text:?}");
+        }
+    }
+
+    #[test]
+    fn new_menu_actions_and_labels() {
+        // New actions must have labels and the correct shortcut labels.
+        assert_eq!(MenuAction::ExportCsv.label(), "Export CSV...");
+        assert_eq!(MenuAction::RowsClearSelection.label(), "Clear Selection");
+        assert_eq!(MenuAction::RowsInvertSelection.label(), "Invert Selection");
+        assert_eq!(MenuAction::RowsExcludeSelected.label(), "Exclude Selected");
+        assert_eq!(MenuAction::RowsClearExclusions.label(), "Clear Exclusions");
+        assert_eq!(MenuAction::RowsHideSelected.label(), "Hide Selected");
+        assert_eq!(MenuAction::RowsUnhideAll.label(), "Unhide All");
+        assert_eq!(MenuAction::RowsLabelSelected.label(), "Label Selected");
+        assert_eq!(MenuAction::RowsClearLabels.label(), "Clear Labels");
+        assert_eq!(MenuAction::ColsCycleModelingType.label(), "Cycle Modeling Type");
+        assert_eq!(MenuAction::ToggleSidebar.label(), "Toggle Sidebar");
+        assert_eq!(MenuAction::ToggleToolbar.label(), "Toggle Toolbar");
+        assert_eq!(MenuAction::WindowTileReports.label(), "Tile Open Windows");
+        assert_eq!(MenuAction::WindowCloseAllReports.label(), "Close All Reports");
+        assert_eq!(MenuAction::WindowFocusTable.label(), "Focus Data Table");
+        assert_eq!(MenuAction::Undo.label(), "Undo");
+        assert_eq!(MenuAction::Redo.label(), "Redo");
+        assert_eq!(MenuAction::Undo.shortcut_label(), "Ctrl+Z");
+        assert_eq!(MenuAction::Redo.shortcut_label(), "Ctrl+Shift+Z");
+    }
+
+    #[test]
+    fn undo_redo_shortcuts_emit_actions() {
+        let mut cfg = WorkspaceConfig::default();
+        let undo_events = vec![egui::Event::Key {
+            key: Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        }];
+        let (_out, events_out) = render_menu_bar_headless(&mut cfg, undo_events);
+        assert!(events_out.contains(&MenuAction::Undo));
+
+        let redo_events = vec![egui::Event::Key {
+            key: Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL | Modifiers::SHIFT,
+        }];
+        let (_out, events_out) = render_menu_bar_headless(&mut cfg, redo_events);
+        assert!(events_out.contains(&MenuAction::Redo));
+    }
+
+    fn render_quick_toolbar_headless(
+        cfg: &mut WorkspaceConfig,
+        reports: &[(u64, String)],
+        graph_open: bool,
+    ) -> (egui::FullOutput, Vec<MenuAction>, Option<u64>) {
+        let ctx = Context::default();
+        cfg.apply_to_ctx(&ctx);
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 200.0)));
+        let mut captured: Option<(Vec<MenuAction>, Option<u64>)> = None;
+        let output = ctx.run(raw, |ctx| {
+            let mut out = (Vec::new(), None);
+            egui::TopBottomPanel::top("quickbar").show(ctx, |ui| {
+                out = render_quick_toolbar(ui, cfg, reports, graph_open);
+            });
+            captured = Some(out);
+        });
+        let (events, focus) = captured.unwrap();
+        (output, events, focus)
+    }
+
+    #[test]
+    fn quick_toolbar_renders_when_enabled_and_hidden_when_disabled() {
+        let reports = vec![(7u64, "Report A".to_string()), (9u64, "Report B".to_string())];
+
+        let mut cfg = WorkspaceConfig::new(WorkspaceProfile::ClassicWorkbench);
+        cfg.set_show_toolbar(true);
+        let (output, events, focus) = render_quick_toolbar_headless(&mut cfg, &reports, true);
+        assert!(!output.shapes.is_empty(), "quick toolbar must render");
+        let text = top_bar_texts(&output);
+        for label in ["Open", "Demo", "Distribution", "Fit Y by X", "Fit Model", "Graph Builder", "DOE", "SPC", "Undo", "Redo"] {
+            assert!(text.contains(label), "missing quick button {label:?} in {text:?}");
+        }
+        assert!(text.contains("Report A"), "missing pill: {text:?}");
+        assert!(text.contains("Report B"), "missing pill: {text:?}");
+        assert!(events.is_empty());
+        assert!(focus.is_none());
+        // Active Graph Builder indicator (vector circle shape) is present.
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(_))));
+
+        let mut cfg2 = WorkspaceConfig::new(WorkspaceProfile::ClassicWorkbench);
+        cfg2.set_show_toolbar(false);
+        let (output2, events2, focus2) = render_quick_toolbar_headless(&mut cfg2, &reports, true);
+        assert!(!top_bar_texts(&output2).contains("Undo"));
+        assert!(events2.is_empty());
+        assert!(focus2.is_none());
+    }
+
+    fn text_position(output: &egui::FullOutput, needle: &str) -> Option<Pos2> {
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(t) = &clipped.shape {
+                if t.galley.job.text.contains(needle) {
+                    return Some(t.pos);
+                }
+            }
+        }
+        None
+    }
+
+    fn rect_containing(output: &egui::FullOutput, pos: Pos2) -> Option<Rect> {
+        let mut best: Option<Rect> = None;
+        for clipped in &output.shapes {
+            if let egui::Shape::Rect(r) = &clipped.shape {
+                if r.rect.contains(pos) {
+                    let area = r.rect.width() * r.rect.height();
+                    let better = best.map(|b| area < (b.width() * b.height())).unwrap_or(true);
+                    if better {
+                        best = Some(r.rect);
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn quick_toolbar_click(
+        needle: &str,
+        cfg: &mut WorkspaceConfig,
+        reports: &[(u64, String)],
+    ) -> (Vec<MenuAction>, Option<u64>) {
+        let ctx = Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 200.0));
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(screen);
+
+        let output = ctx.run(raw.clone(), |ctx| {
+            egui::TopBottomPanel::top("quickbar").show(ctx, |ui| {
+                let _ = render_quick_toolbar(ui, cfg, reports, false);
+            });
+        });
+        // Some text/button shapes may sit inside a scroll or panel; find the needle.
+        let pos = text_position(&output, needle).unwrap_or_else(|| panic!("needle {needle:?} rendered"));
+        let rect = rect_containing(&output, pos).unwrap_or_else(|| panic!("button rect for {needle:?}"));
+        let center = rect.center();
+
+        // Frame 1: press.
+        let mut raw_press = egui::RawInput::default();
+        raw_press.screen_rect = Some(screen);
+        raw_press.events = vec![
+            egui::Event::PointerMoved(center),
+            egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        let _ = ctx.run(raw_press, |ctx| {
+            egui::TopBottomPanel::top("quickbar").show(ctx, |ui| {
+                let _ = render_quick_toolbar(ui, cfg, reports, false);
+            });
+        });
+
+        // Frame 2: release -> click commits.
+        let mut raw_release = egui::RawInput::default();
+        raw_release.screen_rect = Some(screen);
+        raw_release.events = vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }];
+        let mut captured = (Vec::new(), None);
+        let _ = ctx.run(raw_release, |ctx| {
+            egui::TopBottomPanel::top("quickbar").show(ctx, |ui| {
+                captured = render_quick_toolbar(ui, cfg, reports, false);
+            });
+        });
+        captured
+    }
+
+    #[test]
+    fn quick_toolbar_pill_click_returns_report_id() {
+        let reports = vec![(42u64, "Alpha Report".to_string())];
+        let mut cfg = WorkspaceConfig::default();
+        let (_events, focus) = quick_toolbar_click("Alpha Report", &mut cfg, &reports);
+        assert_eq!(focus, Some(42u64));
+    }
+
+    #[test]
+    fn undo_quick_button_click_emits_undo_action() {
+        let mut cfg = WorkspaceConfig::default();
+        let reports: Vec<(u64, String)> = Vec::new();
+        let (events, _) = quick_toolbar_click("Undo", &mut cfg, &reports);
+        assert!(events.contains(&MenuAction::Undo), "events: {events:?}");
+    }
+
+    #[test]
+    fn quick_toolbar_renders_clean_room() {
+        const QUICK_BANNER: &[&str] = &[
+            "jmp", "minitab", "origin", "jamovi", "jasp", "rstudio", "excel", "orange", "jsL",
+            "sas", "spss",
+        ];
+        let reports = vec![(1u64, "Alpha".to_string())];
+        let mut cfg = WorkspaceConfig::default();
+        let (output, _, _) = render_quick_toolbar_headless(&mut cfg, &reports, false);
+        let text = all_text(&output).to_lowercase();
+        for banned in QUICK_BANNER {
+            assert!(
+                !text.contains(&banned.to_lowercase()),
+                "trademark/third-party text {banned:?} found in quick toolbar"
+            );
+        }
     }
 
     #[test]
