@@ -6,6 +6,7 @@ pub mod builder;
 pub mod charts;
 pub mod doe_plot;
 pub mod export;
+pub mod lod;
 pub mod matrix;
 pub mod reliability_plot;
 pub mod signal_plot;

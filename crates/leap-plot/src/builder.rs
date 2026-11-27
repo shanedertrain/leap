@@ -47,6 +47,33 @@ const PALETTE: [RGBColor; 8] = [
 const BG_COLOR: RGBColor = RGBColor(0xff, 0xff, 0xff);
 const AXIS_COLOR: RGBColor = RGBColor(0x22, 0x22, 0x22);
 const MEAN_COLOR: RGBColor = RGBColor(0xbb, 0x22, 0x11);
+const DENSE_LINE_THRESHOLD: usize = 20_000;
+
+fn composite_rgba_over(dst: &mut [u8], src: &[u8]) {
+    let (dst_px, _) = dst.as_chunks_mut::<4>();
+    let (src_px, _) = src.as_chunks::<4>();
+    for (d, s) in dst_px.iter_mut().zip(src_px.iter()) {
+        let sa = s[3];
+        if sa == 0 {
+            continue;
+        }
+        if sa == 255 || d[3] == 0 {
+            d.copy_from_slice(s);
+            continue;
+        }
+        let a_s = f64::from(sa) / 255.0;
+        let a_d = f64::from(d[3]) / 255.0;
+        let out_a = a_s + a_d * (1.0 - a_s);
+        if out_a <= 1e-9 {
+            continue;
+        }
+        for c in 0..3 {
+            let v = (f64::from(s[c]) * a_s + f64::from(d[c]) * a_d * (1.0 - a_s)) / out_a;
+            d[c] = v.round().clamp(0.0, 255.0) as u8;
+        }
+        d[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+}
 
 fn palette_color(index: usize) -> RGBColor {
     PALETTE[index % PALETTE.len()]
@@ -465,10 +492,10 @@ fn backend_err<E: std::fmt::Display>(e: E) -> LeapError {
 // SVG renderer
 // ---------------------------------------------------------------------------
 
-fn range_of(values: &[f64], floor: f64, pad: f64) -> (f64, f64) {
+fn range_of_iter(values: impl Iterator<Item = f64>, floor: f64, pad: f64) -> (f64, f64) {
     let mut min = f64::INFINITY;
     let mut max = f64::NEG_INFINITY;
-    for &v in values {
+    for v in values {
         if v.is_finite() {
             min = min.min(v);
             max = max.max(v);
@@ -484,7 +511,12 @@ fn range_of(values: &[f64], floor: f64, pad: f64) -> (f64, f64) {
     (min, max)
 }
 
+fn range_of(values: &[f64], floor: f64, pad: f64) -> (f64, f64) {
+    range_of_iter(values.iter().copied(), floor, pad)
+}
+
 /// Draw one facet panel (or the single un-faced panel) into `cell`.
+#[allow(clippy::too_many_arguments)]
 fn draw_panel(
     cell: &DrawingArea<SVGBackend, Shift>,
     plan: &GraphPlan,
@@ -492,9 +524,10 @@ fn draw_panel(
     rows: &[usize],
     palette_groups: &BTreeMap<String, usize>,
     overlay_groups: &BTreeMap<String, usize>,
+    embedded_images: &mut Vec<String>,
 ) -> Result<(), LeapError> {
     let spec = &plan.spec;
-    let y_values: Vec<f64> = match spec.layers.iter().any(|l| {
+    let wants_y_range = spec.layers.iter().any(|l| {
         matches!(
             l,
             GraphLayer::Scatter
@@ -503,17 +536,7 @@ fn draw_panel(
                 | GraphLayer::Box
                 | GraphLayer::Violin
         )
-    }) {
-        true => plan
-            .y_numeric
-            .as_ref()
-            .map(|ys| rows.iter().filter_map(|&i| {
-                let v = ys[i];
-                if v.is_finite() { Some(v) } else { None }
-            }).collect())
-            .unwrap_or_default(),
-        false => Vec::new(),
-    };
+    });
 
     let histogram_layer = spec.layers.contains(&GraphLayer::Histogram);
 
@@ -537,21 +560,11 @@ fn draw_panel(
         (BTreeMap::new(), 0)
     };
 
-    let x_values_numeric: Vec<f64> = if categorical_panel {
-        Vec::new()
-    } else {
-        rows.iter()
-            .filter_map(|&i| {
-                let v = plan.x_numeric.as_ref().unwrap()[i];
-                if v.is_finite() { Some(v) } else { None }
-            })
-            .collect()
-    };
-
     let (x_min, x_max) = if categorical_panel {
         (-0.6, x_max_i as f64 - 0.4)
     } else {
-        range_of(&x_values_numeric, 0.0, 0.5)
+        let xs = plan.x_numeric.as_ref().expect("numeric x column bound");
+        range_of_iter(rows.iter().map(|&i| xs[i]), 0.0, 0.5)
     };
 
     // Y range.
@@ -562,44 +575,29 @@ fn draw_panel(
         (0.0, 1.0)
     } else if spec.layers.contains(&GraphLayer::Box)
         || spec.layers.contains(&GraphLayer::Violin)
-        || !y_values.is_empty()
+        || wants_y_range
     {
-        let mut values = y_values.clone();
-        if spec.layers.contains(&GraphLayer::Bar) {
-            // per-facet: mean of y per category
-            if let (Some(labels), Some(ys)) = (&plan.x_categorical, &plan.y_numeric) {
-                let mut sums: BTreeMap<String, (f64, usize)> = BTreeMap::new();
-                for &i in rows {
-                    let v = ys[i];
-                    if v.is_finite() {
-                        let e = sums.entry(labels[i].clone()).or_default();
-                        e.0 += v;
-                        e.1 += 1;
-                    }
+        if let Some(ys) = plan.y_numeric.as_ref() {
+            let mut min = f64::INFINITY;
+            let mut max = f64::NEG_INFINITY;
+            for &i in rows {
+                let v = ys[i];
+                if v.is_finite() {
+                    min = min.min(v);
+                    max = max.max(v);
                 }
-                values = sums
-                    .values()
-                    .map(|(s, n)| if *n > 0 { s / *n as f64 } else { 0.0 })
-                    .collect();
             }
-        }
-        if values.is_empty() {
-            (0.0, 1.0)
+            if !min.is_finite() {
+                (0.0, 1.0)
+            } else {
+                if min == max {
+                    min -= 1.0;
+                    max += 1.0;
+                }
+                (min, max)
+            }
         } else {
-            let mut min = values.iter().copied().fold(f64::INFINITY, f64::min);
-            let mut max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            // Histogram-only & bar-only panels: floor at 0.
-            if spec.layers.contains(&GraphLayer::Histogram)
-                || spec.layers.contains(&GraphLayer::Bar)
-            {
-                min = min.max(0.0);
-                max = max.max(1.0);
-            }
-            if min == max {
-                min -= 1.0;
-                max += 1.0;
-            }
-            (min, max)
+            (0.0, 1.0)
         }
     } else {
         (0.0, 1.0)
@@ -700,117 +698,232 @@ fn draw_panel(
 
     if scatter_layer || line_layer || smooth_layer {
         // Numeric layers.
-        let xs = plan.x_numeric.as_ref().unwrap();
-        let ys = plan.y_numeric.as_ref().unwrap();
-        // Points in this facet (sorted by x for line/smooth determinism).
-        let mut points: Vec<(f64, f64, usize)> = rows
-            .iter()
-            .filter_map(|&i| {
-                let x = xs[i];
-                let y = ys[i];
-                if x.is_finite() && y.is_finite() {
-                    Some((x, y, i))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        points.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let xs = plan.x_numeric.as_ref().expect("numeric x column bound");
+        let ys = plan.y_numeric.as_ref().expect("numeric y column bound");
+        let (xr, yr) = chart.plotting_area().get_pixel_range();
+        let plot_px_w = (xr.end - xr.start).max(1) as usize;
+        let plot_px_h = (yr.end - yr.start).max(1) as usize;
 
-        let overlay_of = |i: usize| -> Option<&String> {
-            plan.overlay.as_ref().map(|o| &o[i])
+        let finite_scatter_count = if scatter_layer {
+            rows.iter()
+                .filter(|&&i| xs[i].is_finite() && ys[i].is_finite())
+                .count()
+        } else {
+            0
         };
+        let dense_scatter =
+            scatter_layer && finite_scatter_count > crate::lod::DENSE_SCATTER_THRESHOLD;
 
-        if scatter_layer {
-            let size_vals: Vec<Option<f64>> = rows
-                .iter()
-                .map(|&i| plan.size.as_ref().map(|s| s[i]).filter(|v| v.is_finite()))
-                .collect();
-            let max_size: f64 = size_vals.iter().flatten().cloned().fold(0.0, f64::max);
-
-            // Group points by overlay label for one series per group.
-            let mut groups: BTreeMap<Option<String>, Vec<(f64, f64, usize)>> = BTreeMap::new();
-            for &(x, y, i) in &points {
-                groups.entry(overlay_of(i).cloned()).or_default().push((x, y, i));
-            }
-            for (group_label, grp) in groups {
-                // Per-row colors (from the color column) always win; only when
-                // no color column is bound do points fall back to their overlay
-                // group's palette color (or the default green otherwise).
-                let default_color = if plan.color.is_some() {
-                    palette_color(0)
-                } else {
-                    group_label.as_ref().map(|label| {
-                        let idx = overlay_groups.get(label.as_str()).copied().unwrap_or(0);
-                        palette_color(idx)
-                    }).unwrap_or(palette_color(0))
-                };
-
-                for &(x, y, i) in &grp {
-                    let per_row = plan.color.as_ref().map(|c| {
-                        let label = &c[i];
-                        let idx = palette_groups.get(label.as_str()).copied().unwrap_or(0);
-                        palette_color(idx)
-                    });
-                    let col = per_row.unwrap_or(default_color);
-                    let radius = match plan.size.as_ref().map(|s| s[i]) {
-                        Some(v) if v.is_finite() => 1.5 + 2.0 * (v / max_size.max(1.0)),
-                        _ => 1.5,
+        if dense_scatter {
+            let rgba = if plan.color.is_none() && plan.overlay.is_none() {
+                let grid = crate::lod::bin_scatter_2d_iter(
+                    rows.iter().map(|&i| (xs[i], ys[i], false)),
+                    (x_min, x_max),
+                    (y_min, y_max),
+                    plot_px_w,
+                    plot_px_h,
+                );
+                let c = palette_color(0);
+                crate::lod::render_density_rgba(&grid, false, [c.0, c.1, c.2], [c.0, c.1, c.2])
+            } else {
+                let mut by_palette: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+                for &i in rows {
+                    if !xs[i].is_finite() || !ys[i].is_finite() {
+                        continue;
+                    }
+                    let pal_idx = if let Some(ref color_col) = plan.color {
+                        palette_groups.get(color_col[i].as_str()).copied().unwrap_or(0)
+                    } else if let Some(ref overlay_col) = plan.overlay {
+                        overlay_groups.get(overlay_col[i].as_str()).copied().unwrap_or(0)
+                    } else {
+                        0
                     };
-                    let style = col.mix(0.9).filled();
-                    let pt = Circle::new((x, y), radius, style);
-                    chart
-                        .plotting_area()
-                        .draw(&pt)
-                        .map_err(backend_err)?;
+                    by_palette.entry(pal_idx).or_default().push(i);
+                }
+                let mut composite = vec![0u8; plot_px_w * plot_px_h * 4];
+                for (pal_idx, group_rows) in by_palette {
+                    let grid = crate::lod::bin_scatter_2d_iter(
+                        group_rows.iter().map(|&i| (xs[i], ys[i], false)),
+                        (x_min, x_max),
+                        (y_min, y_max),
+                        plot_px_w,
+                        plot_px_h,
+                    );
+                    let c = palette_color(pal_idx);
+                    let layer = crate::lod::render_density_rgba(
+                        &grid,
+                        false,
+                        [c.0, c.1, c.2],
+                        [c.0, c.1, c.2],
+                    );
+                    composite_rgba_over(&mut composite, &layer);
+                }
+                composite
+            };
+            let png_bytes =
+                crate::lod::encode_rgba_png(&rgba, plot_px_w as u32, plot_px_h as u32)
+                    .map_err(backend_err)?;
+            let b64 = crate::lod::encode_base64(&png_bytes);
+            embedded_images.push(format!(
+                "<image x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" href=\"data:image/png;base64,{b64}\"/>",
+                xr.start, yr.start, plot_px_w, plot_px_h
+            ));
+        }
+
+        let need_sorted_points = (!dense_scatter && scatter_layer) || line_layer || smooth_layer;
+        if need_sorted_points {
+            // Points in this facet (sorted by x for line/smooth determinism).
+            let mut points: Vec<(f64, f64, usize)> = rows
+                .iter()
+                .filter_map(|&i| {
+                    let x = xs[i];
+                    let y = ys[i];
+                    if x.is_finite() && y.is_finite() {
+                        Some((x, y, i))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            points.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+
+            let overlay_of = |i: usize| -> Option<&String> {
+                plan.overlay.as_ref().map(|o| &o[i])
+            };
+
+            if scatter_layer && !dense_scatter {
+                let size_vals: Vec<Option<f64>> = rows
+                    .iter()
+                    .map(|&i| plan.size.as_ref().map(|s| s[i]).filter(|v| v.is_finite()))
+                    .collect();
+                let max_size: f64 = size_vals.iter().flatten().cloned().fold(0.0, f64::max);
+
+                // Group points by overlay label for one series per group.
+                let mut groups: BTreeMap<Option<String>, Vec<(f64, f64, usize)>> = BTreeMap::new();
+                for &(x, y, i) in &points {
+                    groups.entry(overlay_of(i).cloned()).or_default().push((x, y, i));
+                }
+                for (group_label, grp) in groups {
+                    // Per-row colors (from the color column) always win; only when
+                    // no color column is bound do points fall back to their overlay
+                    // group's palette color (or the default green otherwise).
+                    let default_color = if plan.color.is_some() {
+                        palette_color(0)
+                    } else {
+                        group_label
+                            .as_ref()
+                            .map(|label| {
+                                let idx = overlay_groups.get(label.as_str()).copied().unwrap_or(0);
+                                palette_color(idx)
+                            })
+                            .unwrap_or(palette_color(0))
+                    };
+
+                    for &(x, y, i) in &grp {
+                        let per_row = plan.color.as_ref().map(|c| {
+                            let label = &c[i];
+                            let idx = palette_groups.get(label.as_str()).copied().unwrap_or(0);
+                            palette_color(idx)
+                        });
+                        let col = per_row.unwrap_or(default_color);
+                        let radius = match plan.size.as_ref().map(|s| s[i]) {
+                            Some(v) if v.is_finite() => 1.5 + 2.0 * (v / max_size.max(1.0)),
+                            _ => 1.5,
+                        };
+                        let style = col.mix(0.9).filled();
+                        let pt = Circle::new((x, y), radius, style);
+                        chart
+                            .plotting_area()
+                            .draw(&pt)
+                            .map_err(backend_err)?;
+                    }
                 }
             }
-        }
 
-        if line_layer {
-            // One line per overlay group (sorted by x).
-            let mut groups: BTreeMap<Option<String>, Vec<(f64, f64, usize)>> = BTreeMap::new();
-            for &(x, y, i) in &points {
-                groups.entry(overlay_of(i).cloned()).or_default().push((x, y, i));
+            if line_layer {
+                // One line per overlay group (sorted by x).
+                let mut groups: BTreeMap<Option<String>, Vec<(f64, f64, usize)>> = BTreeMap::new();
+                for &(x, y, i) in &points {
+                    groups.entry(overlay_of(i).cloned()).or_default().push((x, y, i));
+                }
+                for (group_label, grp) in groups {
+                    let style = ShapeStyle::from(
+                        group_label
+                            .as_ref()
+                            .map(|label| {
+                                palette_color(
+                                    overlay_groups.get(label.as_str()).copied().unwrap_or(0),
+                                )
+                            })
+                            .unwrap_or(palette_color(0)),
+                    )
+                    .stroke_width(2);
+                    if grp.len() > DENSE_LINE_THRESHOLD {
+                        let decimated = crate::lod::decimate_line_m4_iter(
+                            grp.iter().map(|&(x, y, _)| [x, y]),
+                            plot_px_w,
+                        );
+                        chart
+                            .draw_series(LineSeries::new(
+                                decimated.into_iter().map(|[x, y]| (x, y)),
+                                style,
+                            ))
+                            .map_err(backend_err)?;
+                    } else {
+                        chart
+                            .draw_series(LineSeries::new(
+                                grp.iter().map(|&(x, y, _)| (x, y)),
+                                style,
+                            ))
+                            .map_err(backend_err)?;
+                    }
+                }
             }
-            for (group_label, grp) in groups {
-                let style = ShapeStyle::from(
-                    group_label
-                        .as_ref()
-                        .map(|label| palette_color(overlay_groups.get(label.as_str()).copied().unwrap_or(0)))
-                        .unwrap_or(palette_color(0)),
-                )
-                .stroke_width(2);
-                chart
-                    .draw_series(LineSeries::new(grp.iter().map(|&(x, y, _)| (x, y)), style))
-                    .map_err(backend_err)?;
-            }
-        }
 
-        if smooth_layer {
-            // Moving average over each overlay group (window 5).
-            let mut groups: BTreeMap<Option<String>, Vec<(f64, f64, usize)>> = BTreeMap::new();
-            for &(x, y, i) in &points {
-                groups.entry(overlay_of(i).cloned()).or_default().push((x, y, i));
-            }
-            for (group_label, grp) in groups {
-                let ys_raw: Vec<f64> = grp.iter().map(|&(_, y, _)| y).collect();
-                let smoothed = moving_average(&ys_raw, 5);
-                let pts: Vec<(f64, f64)> = grp
-                    .iter()
-                    .zip(smoothed.iter())
-                    .map(|(&(x, _, _), &s)| (x, s))
-                    .collect();
-                let style = ShapeStyle::from(
-                    group_label
-                        .as_ref()
-                        .map(|label| palette_color(overlay_groups.get(label.as_str()).copied().unwrap_or(0)))
-                        .unwrap_or(palette_color(1)),
-                )
-                .stroke_width(2);
-                chart
-                    .draw_series(LineSeries::new(pts, style))
-                    .map_err(backend_err)?;
+            if smooth_layer {
+                // Moving average over each overlay group (window 5).
+                let mut groups: BTreeMap<Option<String>, Vec<(f64, f64, usize)>> = BTreeMap::new();
+                for &(x, y, i) in &points {
+                    groups.entry(overlay_of(i).cloned()).or_default().push((x, y, i));
+                }
+                for (group_label, grp) in groups {
+                    let ys_raw: Vec<f64> = grp.iter().map(|&(_, y, _)| y).collect();
+                    let smoothed = moving_average(&ys_raw, 5);
+                    let style = ShapeStyle::from(
+                        group_label
+                            .as_ref()
+                            .map(|label| {
+                                palette_color(
+                                    overlay_groups.get(label.as_str()).copied().unwrap_or(0),
+                                )
+                            })
+                            .unwrap_or(palette_color(1)),
+                    )
+                    .stroke_width(2);
+                    if grp.len() > DENSE_LINE_THRESHOLD {
+                        let decimated = crate::lod::decimate_line_m4_iter(
+                            grp.iter()
+                                .zip(smoothed.iter())
+                                .map(|(&(x, _, _), &s)| [x, s]),
+                            plot_px_w,
+                        );
+                        chart
+                            .draw_series(LineSeries::new(
+                                decimated.into_iter().map(|[x, y]| (x, y)),
+                                style,
+                            ))
+                            .map_err(backend_err)?;
+                    } else {
+                        let pts: Vec<(f64, f64)> = grp
+                            .iter()
+                            .zip(smoothed.iter())
+                            .map(|(&(x, _, _), &s)| (x, s))
+                            .collect();
+                        chart
+                            .draw_series(LineSeries::new(pts, style))
+                            .map_err(backend_err)?;
+                    }
+                }
             }
         }
     }
@@ -966,6 +1079,7 @@ pub fn render_graph_svg(
     let rows_grid = n_facets.div_ceil(cols);
 
     let mut buffer = String::new();
+    let mut embedded_images: Vec<String> = Vec::new();
     {
         let root = SVGBackend::with_string(&mut buffer, (options.width, options.height))
             .into_drawing_area();
@@ -991,6 +1105,7 @@ pub fn render_graph_svg(
                 row_idx,
                 &palette_groups,
                 &overlay_groups,
+                &mut embedded_images,
             )?;
         }
 
@@ -1028,6 +1143,16 @@ pub fn render_graph_svg(
                     y += 13;
                 }
             }
+        }
+    }
+    if !embedded_images.is_empty() {
+        let mut snippet = String::new();
+        for img in &embedded_images {
+            snippet.push_str(img);
+            snippet.push('\n');
+        }
+        if let Some(pos) = buffer.rfind("</svg>") {
+            buffer.insert_str(pos, &snippet);
         }
     }
     Ok(buffer)
@@ -1268,6 +1393,49 @@ mod tests {
         spec.layers = vec![GraphLayer::Scatter];
         let svg = render_graph_svg(&spec, &data, &GraphExportOptions::default()).unwrap();
         assert!(svg.contains("<svg"));
+    }
+
+    #[test]
+    fn svg_dense_scatter_over_threshold_embeds_compact_image() {
+        let n = crate::lod::DENSE_SCATTER_THRESHOLD + 5_000;
+        let xs: Vec<f64> = (0..n).map(|i| i as f64 / n as f64 * 100.0).collect();
+        let ys: Vec<f64> = (0..n)
+            .map(|i| (i as f64 * 0.01).sin() * 10.0 + ((i % 29) as f64) * 0.2)
+            .collect();
+        let data = GraphData::new().numeric("x", xs).numeric("y", ys);
+        let mut spec = GraphSpec::new("Dense Builder Scatter", "x");
+        spec.y = Some("y".into());
+        spec.layers = vec![GraphLayer::Scatter];
+        spec.show_legend = false;
+
+        let svg1 = render_graph_svg(&spec, &data, &GraphExportOptions::default()).unwrap();
+        let svg2 = render_graph_svg(&spec, &data, &GraphExportOptions::default()).unwrap();
+        assert_eq!(svg1, svg2);
+        assert!(svg1.contains("<svg"));
+        assert!(svg1.trim_end().ends_with("</svg>"));
+        assert!(svg1.contains("<image "));
+        assert!(svg1.contains("preserveAspectRatio=\"none\""));
+        assert!(svg1.contains("href=\"data:image/png;base64,"));
+        assert!(!svg1.contains("<circle "));
+        assert!(svg1.len() < 300_000, "dense builder SVG too large: {} bytes", svg1.len());
+    }
+
+    #[test]
+    fn svg_dense_line_over_20k_uses_m4_decimation() {
+        let n = 40_000usize;
+        let xs: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        let ys: Vec<f64> = (0..n).map(|i| (i as f64 * 0.02).sin()).collect();
+        let data = GraphData::new().numeric("x", xs).numeric("y", ys);
+        let mut spec = GraphSpec::new("Dense Builder Line", "x");
+        spec.y = Some("y".into());
+        spec.layers = vec![GraphLayer::Line];
+        spec.show_legend = false;
+
+        let svg = render_graph_svg(&spec, &data, &GraphExportOptions::default()).unwrap();
+        assert!(svg.contains("<svg"));
+        assert!(svg.trim_end().ends_with("</svg>"));
+        assert!(svg.contains("<polyline"));
+        assert!(svg.len() < 200_000, "decimated line SVG too large: {} bytes", svg.len());
     }
 }
 

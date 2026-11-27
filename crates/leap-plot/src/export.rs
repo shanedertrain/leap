@@ -301,6 +301,17 @@ pub enum DrawCmd {
         h: f64,
     },
     ClipPop,
+    /// Pre-rasterized straight-alpha RGBA8 image composited into `(x, y, w, h)`
+    /// in scene coordinates.
+    RasterImage {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        img_w: u32,
+        img_h: u32,
+        rgba: Vec<u8>,
+    },
 }
 
 /// Backend-neutral 2D plot scene that compiles identically to SVG and PNG.
@@ -442,6 +453,36 @@ impl PlotScene {
             bold,
             vertical,
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_raster_image(
+        &mut self,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        img_w: u32,
+        img_h: u32,
+        rgba: Vec<u8>,
+    ) {
+        self.commands.push(DrawCmd::RasterImage {
+            x,
+            y,
+            w,
+            h,
+            img_w,
+            img_h,
+            rgba,
+        });
+    }
+
+    #[must_use]
+    fn is_dark_theme(&self) -> bool {
+        let sum = u16::from(self.palette.bg.r)
+            + u16::from(self.palette.bg.g)
+            + u16::from(self.palette.bg.b);
+        sum < 384
     }
 
     /// Emit deterministic, publication-grade vector SVG XML.
@@ -597,6 +638,26 @@ impl PlotScene {
                         color.svg_hex(),
                         escape_xml(text)
                     );
+                }
+                DrawCmd::RasterImage {
+                    x,
+                    y,
+                    w,
+                    h,
+                    img_w,
+                    img_h,
+                    rgba,
+                } => {
+                    if *img_w > 0
+                        && *img_h > 0
+                        && let Ok(png_bytes) = crate::lod::encode_rgba_png(rgba, *img_w, *img_h)
+                    {
+                        let b64 = crate::lod::encode_base64(&png_bytes);
+                        let _ = write!(
+                            body,
+                            "<image x=\"{x:.2}\" y=\"{y:.2}\" width=\"{w:.2}\" height=\"{h:.2}\" preserveAspectRatio=\"none\" href=\"data:image/png;base64,{b64}\"/>\n"
+                        );
+                    }
                 }
             }
         }
@@ -768,6 +829,17 @@ impl PlotScene {
                         *bold,
                         *vertical,
                     );
+                }
+                DrawCmd::RasterImage {
+                    x,
+                    y,
+                    w,
+                    h,
+                    img_w,
+                    img_h,
+                    rgba,
+                } => {
+                    fb.blit_rgba(*x * s, *y * s, *w * s, *h * s, *img_w, *img_h, rgba);
                 }
             }
         }
@@ -1062,6 +1134,17 @@ impl ChartFrame {
         width: f64,
         dashed: bool,
     ) {
+        if pts.len() > 20_000 && is_x_monotonic(pts) {
+            let pixel_w = (self.plot_w.ceil() as usize).max(1);
+            let decimated =
+                crate::lod::decimate_line_m4_iter(pts.iter().map(|&(x, y)| [x, y]), pixel_w);
+            let mapped: Vec<(f64, f64)> = decimated
+                .into_iter()
+                .map(|[x, y]| (self.map_x(x), self.map_y(y)))
+                .collect();
+            scene.push_polyline(mapped, color, width, dashed);
+            return;
+        }
         let mapped: Vec<(f64, f64)> = pts
             .iter()
             .filter(|(x, y)| x.is_finite() && y.is_finite())
@@ -1102,11 +1185,60 @@ impl ChartFrame {
         fill: Rgba,
         stroke: Option<(Rgba, f64)>,
     ) {
+        if pts.len() > crate::lod::DENSE_SCATTER_THRESHOLD {
+            self.draw_dense_scatter_iter(
+                scene,
+                pts.iter().map(|&(x, y)| (x, y, false)),
+                fill,
+                fill,
+            );
+            return;
+        }
         for &(x, y) in pts {
             if x.is_finite() && y.is_finite() {
                 scene.push_circle(self.map_x(x), self.map_y(y), radius, fill, stroke);
             }
         }
+    }
+
+    /// Render a dense scatter cloud from an `(x, y, is_selected)` iterator into
+    /// a 2D pixel-grid density raster composited inside this frame.
+    pub fn draw_dense_scatter_iter<I>(
+        &self,
+        scene: &mut PlotScene,
+        iter: I,
+        base_color: Rgba,
+        selected_color: Rgba,
+    ) where
+        I: Iterator<Item = (f64, f64, bool)>,
+    {
+        let img_w = (self.plot_w.round() as usize).clamp(1, MAX_RASTER_DIM as usize);
+        let img_h = (self.plot_h.round() as usize).clamp(1, MAX_RASTER_DIM as usize);
+        let grid = crate::lod::bin_scatter_2d_iter(
+            iter,
+            (self.x_min, self.x_max),
+            (self.y_min, self.y_max),
+            img_w,
+            img_h,
+        );
+        if grid.total_points == 0 {
+            return;
+        }
+        let rgba = crate::lod::render_density_rgba(
+            &grid,
+            scene.is_dark_theme(),
+            [base_color.r, base_color.g, base_color.b],
+            [selected_color.r, selected_color.g, selected_color.b],
+        );
+        scene.push_raster_image(
+            self.plot_x,
+            self.plot_y,
+            self.plot_w,
+            self.plot_h,
+            img_w as u32,
+            img_h as u32,
+            rgba,
+        );
     }
 
     pub fn draw_plus_markers(
@@ -1726,6 +1858,102 @@ impl Framebuffer {
         }
         Ok(out)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blit_rgba(
+        &mut self,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        img_w: u32,
+        img_h: u32,
+        rgba: &[u8],
+    ) {
+        if img_w == 0 || img_h == 0 || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let sw = img_w as usize;
+        let sh = img_h as usize;
+        if rgba.len() < sw.saturating_mul(sh).saturating_mul(4) {
+            return;
+        }
+
+        let clip = self.current_clip();
+        let dx0 = (x.floor() as i32).max(clip.x0);
+        let dy0 = (y.floor() as i32).max(clip.y0);
+        let dx1 = ((x + w).ceil() as i32).min(clip.x1);
+        let dy1 = ((y + h).ceil() as i32).min(clip.y1);
+        if dx0 >= dx1 || dy0 >= dy1 {
+            return;
+        }
+
+        let fb_w = self.w as usize;
+        let scale_x = sw as f64 / w;
+        let scale_y = sh as f64 / h;
+
+        for py in dy0..dy1 {
+            let v = (f64::from(py) + 0.5 - y) * scale_y;
+            if v < 0.0 || v >= sh as f64 {
+                continue;
+            }
+            let sy = (v.floor() as usize).min(sh - 1);
+            let src_row = sy * sw;
+            let dst_row = (py as usize) * fb_w;
+
+            for px in dx0..dx1 {
+                let u = (f64::from(px) + 0.5 - x) * scale_x;
+                if u < 0.0 || u >= sw as f64 {
+                    continue;
+                }
+                let sx = (u.floor() as usize).min(sw - 1);
+                let sidx = (src_row + sx) * 4;
+                let sa = rgba[sidx + 3];
+                if sa == 0 {
+                    continue;
+                }
+                let didx = (dst_row + px as usize) * 4;
+                if sa == 255 {
+                    self.pixels[didx] = rgba[sidx];
+                    self.pixels[didx + 1] = rgba[sidx + 1];
+                    self.pixels[didx + 2] = rgba[sidx + 2];
+                    self.pixels[didx + 3] = 255;
+                } else {
+                    let alpha = f64::from(sa) / 255.0;
+                    let inv = 1.0 - alpha;
+                    self.pixels[didx] =
+                        (f64::from(rgba[sidx]) * alpha + f64::from(self.pixels[didx]) * inv)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                    self.pixels[didx + 1] =
+                        (f64::from(rgba[sidx + 1]) * alpha + f64::from(self.pixels[didx + 1]) * inv)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                    self.pixels[didx + 2] =
+                        (f64::from(rgba[sidx + 2]) * alpha + f64::from(self.pixels[didx + 2]) * inv)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                    self.pixels[didx + 3] = 255;
+                }
+            }
+        }
+    }
+}
+
+fn is_x_monotonic(pts: &[(f64, f64)]) -> bool {
+    let mut prev_x: Option<f64> = None;
+    for &(x, y) in pts {
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
+        if let Some(px) = prev_x
+            && x < px
+        {
+            return false;
+        }
+        prev_x = Some(x);
+    }
+    true
 }
 
 /// Clean-room 5x7 monochrome bitmap font covering printable ASCII `0x20..=0x7E`.
@@ -1948,5 +2176,103 @@ mod tests {
         assert_eq!(out_png.width_px, 1440);
         assert_eq!(out_png.height_px, 960);
         assert!(std::fs::read(&png_path).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn dense_scatter_over_threshold_embeds_compact_raster_in_svg_and_png() {
+        let n = crate::lod::DENSE_SCATTER_THRESHOLD + 10_000;
+        let pts: Vec<(f64, f64)> = (0..n)
+            .map(|i| {
+                let t = i as f64 / n as f64;
+                let x = t * 100.0;
+                let y = 50.0 + 30.0 * (t * 25.0).sin() + ((i % 97) as f64 - 48.0) * 0.25;
+                (x, y)
+            })
+            .collect();
+
+        let mut scene = PlotScene::new(640, 400, PlotTheme::Light);
+        let pal = scene.palette;
+        let frame = ChartFrame::begin(
+            &mut scene,
+            &FrameConfig {
+                x: 0.0,
+                y: 0.0,
+                w: 640.0,
+                h: 400.0,
+                title: "Dense Scatter".to_string(),
+                x_label: "X".to_string(),
+                y_label: "Y".to_string(),
+                x_range: (0.0, 100.0),
+                y_range: (0.0, 100.0),
+                x_categories: None,
+                y_categories: None,
+                compact: false,
+            },
+        );
+        frame.push_clip(&mut scene);
+        frame.draw_points(&mut scene, &pts, 3.0, pal.primary, None);
+        frame.pop_clip(&mut scene);
+
+        let svg1 = scene.to_svg();
+        let svg2 = scene.to_svg();
+        assert_eq!(svg1, svg2, "dense SVG export must be deterministic");
+        assert!(svg1.contains("<image "), "expected embedded raster image in dense SVG");
+        assert!(svg1.contains("preserveAspectRatio=\"none\""));
+        assert!(svg1.contains("href=\"data:image/png;base64,"));
+        assert!(
+            !svg1.contains("<circle "),
+            "dense scatter should not emit per-point vector circles"
+        );
+        assert!(
+            svg1.len() < 300_000,
+            "dense SVG should stay compact, got {} bytes",
+            svg1.len()
+        );
+
+        let png_bytes = scene.to_png(2).expect("dense png export");
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
+        let mut reader = decoder.read_info().expect("png header");
+        assert_eq!(reader.info().width, 1280);
+        assert_eq!(reader.info().height, 800);
+        let mut decoded = vec![0u8; reader.output_buffer_size().expect("png output buffer size")];
+        reader.next_frame(&mut decoded).expect("decode png");
+        // Verify density pixels were actually composited (not just plain background).
+        let bg = [pal.plot_bg.r, pal.plot_bg.g, pal.plot_bg.b];
+        let painted_primary = decoded
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] != bg[0] || px[1] != bg[1] || px[2] != bg[2])
+            .count();
+        assert!(painted_primary > 500, "expected rasterized scatter pixels in PNG");
+    }
+
+    #[test]
+    fn scatter_at_threshold_keeps_vector_circles() {
+        let pts: Vec<(f64, f64)> = (0..100).map(|i| (i as f64, i as f64 * 0.5)).collect();
+        let mut scene = PlotScene::new(320, 240, PlotTheme::Light);
+        let pal = scene.palette;
+        let frame = ChartFrame::begin(
+            &mut scene,
+            &FrameConfig {
+                x: 0.0,
+                y: 0.0,
+                w: 320.0,
+                h: 240.0,
+                title: "Vector Scatter".to_string(),
+                x_label: "X".to_string(),
+                y_label: "Y".to_string(),
+                x_range: (0.0, 100.0),
+                y_range: (0.0, 50.0),
+                x_categories: None,
+                y_categories: None,
+                compact: false,
+            },
+        );
+        frame.draw_points(&mut scene, &pts, 3.0, pal.primary, None);
+        let svg = scene.to_svg();
+        assert!(svg.contains("<circle "));
+        assert!(!svg.contains("<image "));
     }
 }

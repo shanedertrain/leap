@@ -8,4 +8,5 @@ pub mod project;
 pub mod query;
 pub mod row_state;
 pub mod snapshot;
+pub mod table;
 pub mod transform;

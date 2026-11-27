@@ -28,8 +28,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, LargeStringArray, StringArray,
-    UInt64Array,
+    Array, ArrayRef, BooleanArray, BooleanBuilder, Float64Array, Float64Builder, Int64Array,
+    Int64Builder, LargeStringArray, StringArray, StringBuilder, UInt64Array, UInt64Builder,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
@@ -51,11 +51,168 @@ pub struct ImportOutcome {
 // Import
 // ---------------------------------------------------------------------------
 
-/// Import a CSV file into a [`ImportOutcome`].
+/// Read buffer capacity (64 KiB) used for streaming CSV passes.
+const CSV_BUF_CAPACITY: usize = 64 * 1024;
+
+/// Parquet reader batch size (65,536 rows) to avoid excessive tiny batches on
+/// multi-million-row files.
+const PARQUET_BATCH_SIZE: usize = 65_536;
+
+/// Streaming column-type inference state machine for CSV Pass 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColInfer {
+    AllNull,
+    Int64,
+    Float64,
+    Boolean,
+    Utf8,
+}
+
+#[inline]
+fn is_bool_str(s: &str) -> bool {
+    s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false")
+}
+
+impl ColInfer {
+    #[inline]
+    fn observe(&mut self, s: &str) {
+        *self = match *self {
+            Self::AllNull => {
+                if s.parse::<i64>().is_ok() {
+                    Self::Int64
+                } else if s.parse::<f64>().is_ok() {
+                    Self::Float64
+                } else if is_bool_str(s) {
+                    Self::Boolean
+                } else {
+                    Self::Utf8
+                }
+            }
+            Self::Int64 => {
+                if s.parse::<i64>().is_ok() {
+                    Self::Int64
+                } else if s.parse::<f64>().is_ok() {
+                    Self::Float64
+                } else {
+                    Self::Utf8
+                }
+            }
+            Self::Float64 => {
+                if s.parse::<f64>().is_ok() {
+                    Self::Float64
+                } else {
+                    Self::Utf8
+                }
+            }
+            Self::Boolean => {
+                if is_bool_str(s) {
+                    Self::Boolean
+                } else {
+                    Self::Utf8
+                }
+            }
+            Self::Utf8 => Self::Utf8,
+        };
+    }
+}
+
+enum ColBuilder {
+    RowId(UInt64Builder),
+    Int64(Int64Builder),
+    Float64(Float64Builder),
+    Boolean(BooleanBuilder),
+    Utf8(StringBuilder),
+}
+
+impl ColBuilder {
+    fn from_inferred(is_row_id: bool, infer: ColInfer, n_rows: usize, utf8_bytes: usize) -> Self {
+        if is_row_id {
+            return Self::RowId(UInt64Builder::with_capacity(n_rows));
+        }
+        match infer {
+            ColInfer::AllNull | ColInfer::Int64 => Self::Int64(Int64Builder::with_capacity(n_rows)),
+            ColInfer::Float64 => Self::Float64(Float64Builder::with_capacity(n_rows)),
+            ColInfer::Boolean => Self::Boolean(BooleanBuilder::with_capacity(n_rows)),
+            ColInfer::Utf8 => Self::Utf8(StringBuilder::with_capacity(n_rows, utf8_bytes)),
+        }
+    }
+
+    #[inline]
+    fn push_trimmed(&mut self, s: &str, row_num: usize) -> Result<(), LeapError> {
+        match self {
+            Self::RowId(b) => {
+                if s.is_empty() {
+                    return Err(LeapError::Schema(format!(
+                        "'{ROW_ID_COLUMN}' column has a null cell at row {row_num}"
+                    )));
+                }
+                let v = s.parse::<u64>().map_err(|_| {
+                    LeapError::Schema(format!(
+                        "'{ROW_ID_COLUMN}' column value {s:?} is not a u64"
+                    ))
+                })?;
+                b.append_value(v);
+            }
+            Self::Int64(b) => {
+                if s.is_empty() {
+                    b.append_null();
+                } else {
+                    let v = s.parse::<i64>().map_err(|e| {
+                        LeapError::Parse(format!("CSV row {row_num}: invalid i64 {s:?}: {e}"))
+                    })?;
+                    b.append_value(v);
+                }
+            }
+            Self::Float64(b) => {
+                if s.is_empty() {
+                    b.append_null();
+                } else {
+                    let v = s.parse::<f64>().map_err(|e| {
+                        LeapError::Parse(format!("CSV row {row_num}: invalid f64 {s:?}: {e}"))
+                    })?;
+                    b.append_value(v);
+                }
+            }
+            Self::Boolean(b) => {
+                if s.is_empty() {
+                    b.append_null();
+                } else {
+                    b.append_value(s.eq_ignore_ascii_case("true"));
+                }
+            }
+            Self::Utf8(b) => {
+                if s.is_empty() {
+                    b.append_null();
+                } else {
+                    b.append_value(s);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> (ArrayRef, DataType) {
+        match self {
+            Self::RowId(mut b) => (Arc::new(b.finish()) as ArrayRef, DataType::UInt64),
+            Self::Int64(mut b) => (Arc::new(b.finish()) as ArrayRef, DataType::Int64),
+            Self::Float64(mut b) => (Arc::new(b.finish()) as ArrayRef, DataType::Float64),
+            Self::Boolean(mut b) => (Arc::new(b.finish()) as ArrayRef, DataType::Boolean),
+            Self::Utf8(mut b) => (Arc::new(b.finish()) as ArrayRef, DataType::Utf8),
+        }
+    }
+}
+
+/// Import a CSV file into a [`ImportOutcome`] using a 2-pass streaming parser
+/// with zero per-cell heap allocations.
 pub fn import_csv<P: AsRef<Path>>(path: P) -> Result<ImportOutcome, LeapError> {
     let path = path.as_ref();
+
+    // Pass 1: validate headers, rectangularity, UTF-8, and row_id, while
+    // inferring per-column Arrow types and exact Utf8 byte budgets.
     let mut reader = csv::ReaderBuilder::new()
+        .buffer_capacity(CSV_BUF_CAPACITY)
         .has_headers(true)
+        .flexible(true)
         .from_path(path)
         .map_err(|e| LeapError::Parse(format!("cannot open CSV {:?}: {e}", path)))?;
 
@@ -71,70 +228,110 @@ pub fn import_csv<P: AsRef<Path>>(path: P) -> Result<ImportOutcome, LeapError> {
             path
         )));
     }
-    let mut seen = std::collections::HashSet::new();
-    for h in &headers {
+    let mut seen = std::collections::HashSet::with_capacity(headers.len());
+    let mut row_id_col: Option<usize> = None;
+    for (idx, h) in headers.iter().enumerate() {
         if h.is_empty() {
             return Err(LeapError::Parse("CSV has an empty column name".to_string()));
         }
-        if !seen.insert(h) {
+        if !seen.insert(h.as_str()) {
             return Err(LeapError::Schema(format!("duplicate CSV column name {h:?}")));
+        }
+        if h == ROW_ID_COLUMN {
+            row_id_col = Some(idx);
         }
     }
 
     let n_cols = headers.len();
-    // Raw string cells: null iff empty/whitespace-only.
-    let mut cells: Vec<Vec<Option<String>>> = vec![Vec::new(); n_cols];
-    for (row_idx, record) in reader.records().enumerate() {
-        let record = record
-            .map_err(|e| LeapError::Parse(format!("CSV row {}: {e}", row_idx + 2)))?;
+    let mut infer = vec![ColInfer::AllNull; n_cols];
+    let mut utf8_bytes = vec![0usize; n_cols];
+    let mut n_rows: usize = 0;
+    let mut record = csv::ByteRecord::new();
+
+    while reader
+        .read_byte_record(&mut record)
+        .map_err(|e| LeapError::Parse(format!("CSV row {}: {e}", n_rows + 2)))?
+    {
+        let row_num = n_rows + 2;
         if record.len() != n_cols {
             return Err(LeapError::Parse(format!(
-                "CSV row {} has {} cells, expected {}",
-                row_idx + 2,
-                record.len(),
-                n_cols
+                "CSV row {row_num} has {} cells, expected {n_cols}",
+                record.len()
             )));
         }
-        for (j, cell) in cells.iter_mut().zip(record.iter()) {
-            let trimmed = cell.trim();
-            j.push(if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            });
+        for c in 0..n_cols {
+            let raw = &record[c];
+            let text = std::str::from_utf8(raw).map_err(|e| {
+                LeapError::Parse(format!("CSV row {row_num} col {}: invalid UTF-8: {e}", c + 1))
+            })?;
+            let trimmed = text.trim();
+            if Some(c) == row_id_col {
+                if trimmed.is_empty() {
+                    return Err(LeapError::Schema(format!(
+                        "'{ROW_ID_COLUMN}' column has a null cell at row {row_num}"
+                    )));
+                }
+                if trimmed.parse::<u64>().is_err() {
+                    return Err(LeapError::Schema(format!(
+                        "'{ROW_ID_COLUMN}' column value {trimmed:?} is not a u64"
+                    )));
+                }
+            } else if !trimmed.is_empty() {
+                infer[c].observe(trimmed);
+                utf8_bytes[c] += trimmed.len();
+            }
+        }
+        n_rows += 1;
+    }
+    drop(reader);
+
+    // Pass 2: pre-allocate exact-capacity Arrow builders and stream directly
+    // from disk into typed columnar buffers.
+    let mut builders: Vec<ColBuilder> = (0..n_cols)
+        .map(|c| ColBuilder::from_inferred(Some(c) == row_id_col, infer[c], n_rows, utf8_bytes[c]))
+        .collect();
+
+    if n_rows > 0 {
+        let mut reader2 = csv::ReaderBuilder::new()
+            .buffer_capacity(CSV_BUF_CAPACITY)
+            .has_headers(true)
+            .flexible(true)
+            .from_path(path)
+            .map_err(|e| LeapError::Parse(format!("cannot reopen CSV {:?}: {e}", path)))?;
+        let _ = reader2
+            .byte_headers()
+            .map_err(|e| LeapError::Parse(format!("cannot read CSV header: {e}")))?;
+
+        let mut pass2_rows: usize = 0;
+        while reader2
+            .read_byte_record(&mut record)
+            .map_err(|e| LeapError::Parse(format!("CSV row {}: {e}", pass2_rows + 2)))?
+        {
+            let row_num = pass2_rows + 2;
+            if record.len() != n_cols {
+                return Err(LeapError::Parse(format!(
+                    "CSV row {row_num} has {} cells, expected {n_cols}",
+                    record.len()
+                )));
+            }
+            for (c, builder) in builders.iter_mut().enumerate() {
+                let text = std::str::from_utf8(&record[c]).map_err(|e| {
+                    LeapError::Parse(format!(
+                        "CSV row {row_num} col {}: invalid UTF-8: {e}",
+                        c + 1
+                    ))
+                })?;
+                builder.push_trimmed(text.trim(), row_num)?;
+            }
+            pass2_rows += 1;
         }
     }
 
     let mut fields: Vec<Arc<Field>> = Vec::with_capacity(n_cols);
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(n_cols);
-    for (name, col) in headers.iter().zip(cells.iter()) {
-        let (array, data_type) = if name == ROW_ID_COLUMN {
-            // row_id is always UInt64; treat it as the identifier it is.
-            let mut values: Vec<Option<u64>> = Vec::with_capacity(col.len());
-            for (i, c) in col.iter().enumerate() {
-                match c {
-                    None => {
-                        return Err(LeapError::Schema(format!(
-                            "'{ROW_ID_COLUMN}' column has a null cell at row {}",
-                            i + 2
-                        )));
-                    }
-                    Some(s) => match s.parse::<u64>() {
-                        Ok(v) => values.push(Some(v)),
-                        Err(_) => {
-                            return Err(LeapError::Schema(format!(
-                                "'{ROW_ID_COLUMN}' column value {s:?} is not a u64"
-                            )));
-                        }
-                    },
-                }
-            }
-            (Arc::new(UInt64Array::from(values)) as ArrayRef, DataType::UInt64)
-        } else {
-            build_column(col)
-        };
-        // row_id is never nullable; other columns are.
+    for (name, builder) in headers.into_iter().zip(builders) {
         let nullable = name != ROW_ID_COLUMN;
+        let (array, data_type) = builder.finish();
         fields.push(Arc::new(Field::new(name, data_type, nullable)));
         columns.push(array);
     }
@@ -152,7 +349,8 @@ pub fn import_parquet<P: AsRef<Path>>(path: P) -> Result<ImportOutcome, LeapErro
     let file = std::fs::File::open(path)
         .map_err(|e| LeapError::Storage(format!("cannot open Parquet {:?}: {e}", path)))?;
     let builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
-        .map_err(|e| LeapError::Storage(format!("cannot read Parquet {:?}: {e}", path)))?;
+        .map_err(|e| LeapError::Storage(format!("cannot read Parquet {:?}: {e}", path)))?
+        .with_batch_size(PARQUET_BATCH_SIZE);
     let schema = builder.schema().clone();
 
     let mut batches = Vec::new();
@@ -185,22 +383,23 @@ pub fn import_parquet<P: AsRef<Path>>(path: P) -> Result<ImportOutcome, LeapErro
 pub fn export_csv<P: AsRef<Path>>(batch: &RecordBatch, path: P) -> Result<(), LeapError> {
     let mut writer = csv::Writer::from_path(path.as_ref())
         .map_err(|e| LeapError::Storage(format!("cannot open CSV {:?}: {e}", path.as_ref())))?;
-    let header: Vec<String> = batch
-        .schema()
+    let schema = batch.schema();
+    let header: Vec<&str> = schema
         .fields()
         .iter()
-        .map(|f| f.name().clone())
+        .map(|f| f.name().as_str())
         .collect();
     writer
         .write_record(header)
         .map_err(|e| LeapError::Storage(format!("CSV write failed: {e}")))?;
+    let mut record = Vec::with_capacity(batch.num_columns());
     for row in 0..batch.num_rows() {
-        let mut record = Vec::with_capacity(batch.num_columns());
+        record.clear();
         for col in 0..batch.num_columns() {
             record.push(cell_string(batch.column(col), row)?);
         }
         writer
-            .write_record(record)
+            .write_record(&record)
             .map_err(|e| LeapError::Storage(format!("CSV write failed: {e}")))?;
     }
     writer
@@ -251,13 +450,12 @@ fn finalize(batch: RecordBatch) -> Result<ImportOutcome, LeapError> {
         }
         None => {
             let n = batch.num_rows();
-            let ids: UInt64Array = (0..n as u64).collect();
+            let ids = UInt64Array::from_iter_values(0..n as u64);
             let mut fields: Vec<Arc<Field>> = schema.fields().to_vec();
             fields.push(Arc::new(Field::new(ROW_ID_COLUMN, DataType::UInt64, false)));
             let new_schema = Arc::new(Schema::new(fields));
-            let mut columns: Vec<ArrayRef> = (0..batch.num_columns())
-                .map(|i| batch.column(i).clone())
-                .collect();
+            let mut columns: Vec<ArrayRef> = Vec::with_capacity(batch.num_columns() + 1);
+            columns.extend(batch.columns().iter().cloned());
             columns.push(Arc::new(ids) as ArrayRef);
             let new_batch = RecordBatch::try_new(new_schema.clone(), columns)
                 .map_err(|e| LeapError::Schema(format!("failed to add row_id: {e}")))?;
@@ -277,58 +475,6 @@ fn finalize(batch: RecordBatch) -> Result<ImportOutcome, LeapError> {
         .collect();
 
     Ok(ImportOutcome { batch, columns })
-}
-
-/// Infer a column's Arrow type from its raw string cells.
-///
-/// Rules, in order: every non-null cell parses as `i64` (Int64); else every
-/// non-null cell parses as `f64` (Float64); else every non-null cell is
-/// `true`/`false` (Boolean); else Utf8.
-///
-/// A column whose cells are all empty/null is therefore Int64 (documented,
-/// stable default: empty columns carry no type signal of their own).
-fn build_column(cells: &[Option<String>]) -> (ArrayRef, DataType) {
-    let all_int = cells.iter().all(|c| match c {
-        None => true,
-        Some(s) => s.parse::<i64>().is_ok(),
-    });
-    if all_int {
-        let values: Vec<Option<i64>> = cells
-            .iter()
-            .map(|c| c.as_ref().map(|s| s.parse::<i64>().expect("i64 parse")))
-            .collect();
-        return (Arc::new(Int64Array::from(values)) as ArrayRef, DataType::Int64);
-    }
-
-    let all_float = cells.iter().all(|c| match c {
-        None => true,
-        Some(s) => s.parse::<f64>().is_ok(),
-    });
-    if all_float {
-        let values: Vec<Option<f64>> = cells
-            .iter()
-            .map(|c| c.as_ref().map(|s| s.parse::<f64>().expect("f64 parse")))
-            .collect();
-        return (Arc::new(Float64Array::from(values)) as ArrayRef, DataType::Float64);
-    }
-
-    let all_bool = cells.iter().all(|c| match c {
-        None => true,
-        Some(s) => {
-            let l = s.to_ascii_lowercase();
-            l == "true" || l == "false"
-        }
-    });
-    if all_bool {
-        let values: Vec<Option<bool>> = cells
-            .iter()
-            .map(|c| c.as_ref().map(|s| s.eq_ignore_ascii_case("true")))
-            .collect();
-        return (Arc::new(BooleanArray::from(values)) as ArrayRef, DataType::Boolean);
-    }
-
-    let values: Vec<Option<String>> = cells.to_vec();
-    (Arc::new(StringArray::from(values)) as ArrayRef, DataType::Utf8)
 }
 
 /// Map a column name + Arrow type to the modeling type used in metadata.
@@ -525,7 +671,7 @@ mod tests {
         assert_eq!(b.null_count(), 1);
         assert!(b.is_null(2));
         assert!(!b.is_null(1));
-        assert!(b.value(1) == false);
+        assert!(!b.value(1));
     }
 
     #[test]
@@ -741,5 +887,117 @@ mod tests {
         let out = import_parquet(&pq).unwrap();
         assert_eq!(out.batch.num_rows(), 0);
         assert_eq!(out.columns.len(), 3); // a, b, row_id
+    }
+
+    #[test]
+    fn csv_streaming_inference_transitions_and_ragged_message() {
+        let dir = tempdir().unwrap();
+
+        // Transition coverage:
+        // c1: AllNull -> Int64 -> Float64
+        // c2: AllNull -> Boolean -> Utf8 (boolean then int)
+        // c3: AllNull -> Int64 -> Utf8 (int then boolean)
+        // c4: AllNull -> Boolean (mixed case + whitespace)
+        // c5: whitespace-only -> AllNull -> Int64
+        let path = dir.path().join("transitions.csv");
+        write_csv(
+            &path,
+            "c1,c2,c3,c4,c5\n,true,1,  TRUE ,   \n2,1,false,False,\n3.5,false,2,, \n",
+        );
+        let out = import_csv(&path).unwrap();
+        let schema = out.batch.schema();
+        assert_eq!(schema.field(0).data_type(), &DataType::Float64);
+        assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
+        assert_eq!(schema.field(2).data_type(), &DataType::Utf8);
+        assert_eq!(schema.field(3).data_type(), &DataType::Boolean);
+        assert_eq!(schema.field(4).data_type(), &DataType::Int64);
+
+        let c4 = out
+            .batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        assert!(c4.value(0));
+        assert!(!c4.value(1));
+        assert!(c4.is_null(2));
+
+        // Exact rectangularity error message format.
+        let ragged = dir.path().join("ragged_exact.csv");
+        write_csv(&ragged, "a,b,c\n1,2,3\n4,5\n");
+        let err = import_csv(&ragged).unwrap_err().to_string();
+        assert!(
+            err.contains("CSV row 3 has 2 cells, expected 3"),
+            "unexpected error: {err}"
+        );
+
+        // row_id validation in CSV: valid u64, null rejected, non-u64 rejected.
+        let good_id = dir.path().join("good_id.csv");
+        write_csv(&good_id, "row_id,x\n10,1.5\n20,2.5\n");
+        let out = import_csv(&good_id).unwrap();
+        let ids = out
+            .batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        assert_eq!(ids.values().as_ref(), &[10, 20]);
+
+        let null_id = dir.path().join("null_id.csv");
+        write_csv(&null_id, "row_id,x\n10,1.5\n,2.5\n");
+        assert!(import_csv(&null_id).unwrap_err().to_string().contains("null cell at row 3"));
+
+        let bad_id = dir.path().join("bad_id.csv");
+        write_csv(&bad_id, "row_id,x\n-1,1.5\n");
+        assert!(import_csv(&bad_id).unwrap_err().to_string().contains("not a u64"));
+    }
+
+    #[test]
+    fn streaming_csv_one_million_rows_roundtrip_and_memory_budget() {
+        use std::io::{BufWriter, Write};
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("one_million.csv");
+        const N: usize = 1_000_000;
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut w = BufWriter::with_capacity(256 * 1024, file);
+            writeln!(w, "idx,val,grp").unwrap();
+            for i in 0..N {
+                let grp = match i & 3 {
+                    0 => "A",
+                    1 => "B",
+                    2 => "C",
+                    _ => "D",
+                };
+                writeln!(w, "{i},{:.2},{grp}", (i as f64) * 0.25).unwrap();
+            }
+            w.flush().unwrap();
+        }
+
+        let outcome = import_csv(&path).unwrap();
+        assert_eq!(outcome.batch.num_rows(), N);
+        assert_eq!(outcome.batch.schema().field(0).data_type(), &DataType::Int64);
+        assert_eq!(outcome.batch.schema().field(1).data_type(), &DataType::Float64);
+        assert_eq!(outcome.batch.schema().field(2).data_type(), &DataType::Utf8);
+
+        let table = crate::table::ColumnarTable::from_import_outcome(outcome).unwrap();
+        assert_eq!(table.row_count(), N);
+        assert_eq!(table.column_count(), 3);
+        assert_eq!(table.ids()[0], 0);
+        assert_eq!(table.ids()[N - 1], (N - 1) as u64);
+
+        // Zero-copy Float64 slice directly over the 1M-row Arrow buffer.
+        let vals = table.f64_slice_if_dense(1).expect("dense f64 slice");
+        assert_eq!(vals.len(), N);
+        assert!((vals[0] - 0.0).abs() < 1e-12);
+        assert!((vals[N - 1] - ((N - 1) as f64) * 0.25).abs() < 1e-6);
+
+        // Compact memory footprint: ~8 MB i64 + ~8 MB f64 + ~5 MB utf8 + ~8 MB ids = ~29 MB.
+        let heap = table.estimated_heap_bytes();
+        assert!(
+            heap < 64 * 1024 * 1024,
+            "expected < 64 MB for 1M x 3 table, got {heap} bytes"
+        );
     }
 }

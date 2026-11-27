@@ -508,6 +508,31 @@ impl ReportWindow {
             .collect()
     }
 
+    /// Hidden rows extracted in O(N/64 + |hidden|) from a [`leap_core::CompactRowStates`] bitset.
+    fn hidden_ids_compact(row_ids: &[u64], row_states: &leap_core::CompactRowStates) -> std::collections::HashSet<RowId> {
+        let mut hidden = std::collections::HashSet::new();
+        let n = row_ids.len().min(row_states.len());
+        if n == 0 || row_states.hidden_count() == 0 {
+            return hidden;
+        }
+        for (w_idx, &word) in row_states.hidden_words().iter().enumerate() {
+            let mut w = word;
+            let base = w_idx << 6;
+            if base >= n {
+                break;
+            }
+            while w != 0 {
+                let tz = w.trailing_zeros() as usize;
+                let idx = base + tz;
+                if idx < n {
+                    hidden.insert(RowId(row_ids[idx]));
+                }
+                w &= w - 1;
+            }
+        }
+        hidden
+    }
+
     fn apply_menu_action(&mut self, action: ReportAction) {
         self.sink.apply(action);
         if action == ReportAction::ToggleCiPi {
@@ -614,6 +639,17 @@ impl ReportWindow {
         self.render_contents_with_mode(ui, selection, row_states, row_ids, false, None);
     }
 
+    /// Zero-copy report rendering backed by [`leap_core::CompactRowStates`].
+    pub fn render_contents_compact(
+        &mut self,
+        ui: &mut Ui,
+        selection: &mut SelectionSet,
+        row_states: &leap_core::CompactRowStates,
+        row_ids: &[u64],
+    ) {
+        self.render_contents_with_mode_compact(ui, selection, row_states, row_ids, false, None);
+    }
+
     /// Render report contents in floating, fullscreen-window, or single-chart focus mode.
     pub fn render_contents_with_mode(
         &mut self,
@@ -621,6 +657,32 @@ impl ReportWindow {
         selection: &mut SelectionSet,
         row_states: &[leap_core::RowStateFlags],
         row_ids: &[u64],
+        is_fullscreen: bool,
+        only_chart: Option<&str>,
+    ) {
+        let hidden = Self::hidden_ids(row_ids, row_states);
+        self.render_contents_inner(ui, selection, hidden, is_fullscreen, only_chart);
+    }
+
+    /// Zero-copy report rendering in floating, fullscreen-window, or single-chart focus mode.
+    pub fn render_contents_with_mode_compact(
+        &mut self,
+        ui: &mut Ui,
+        selection: &mut SelectionSet,
+        row_states: &leap_core::CompactRowStates,
+        row_ids: &[u64],
+        is_fullscreen: bool,
+        only_chart: Option<&str>,
+    ) {
+        let hidden = Self::hidden_ids_compact(row_ids, row_states);
+        self.render_contents_inner(ui, selection, hidden, is_fullscreen, only_chart);
+    }
+
+    fn render_contents_inner(
+        &mut self,
+        ui: &mut Ui,
+        selection: &mut SelectionSet,
+        hidden: std::collections::HashSet<RowId>,
         is_fullscreen: bool,
         only_chart: Option<&str>,
     ) {
@@ -691,7 +753,6 @@ impl ReportWindow {
             (avail_h * 0.36).clamp(170.0, 440.0)
         };
 
-        let hidden = Self::hidden_ids(row_ids, row_states);
         let visual = self.visual.clone();
         let win_id = self.id;
         let mut draw_body = |ui: &mut Ui| match visual.clone() {

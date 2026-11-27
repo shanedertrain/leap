@@ -12,9 +12,17 @@
 //! size, release to apply). Dragging outside the scatter plot does nothing;
 //! a plain click clears the selection.
 
+use std::collections::HashMap;
+
 use egui::{Color32, PointerButton, Rect, Stroke};
 use egui_plot::{Bar, BarChart, Points, Plot, PlotPoint};
-use leap_core::{BrushRect, RowId, SelectionSet};
+use leap_core::{BrushRect, CompactRowStates, RowId, SelectionSet};
+use leap_data::table::ColumnarTable;
+
+use crate::gpu_plot::{
+    GpuPlotKey, GpuPlotTelemetry, GpuScatterCanvas, GpuVertexPayload, VERTEX_STRIDE_BYTES,
+    pack_vertex,
+};
 
 /// Unselected (background) scatter marker color.
 pub const POINT_COLOR: Color32 = Color32::from_rgb(0x8a, 0x93, 0x9e);
@@ -153,11 +161,35 @@ pub struct LinkedPlots {
     /// In-flight brush in plot coordinates: (start, end).
     brush_start: Option<(f64, f64)>,
     brush_end: Option<(f64, f64)>,
+    /// Persistent-VBO GPU scatter canvas for large datasets (`N >= GPU_SCATTER_THRESHOLD`).
+    gpu_canvas: GpuScatterCanvas,
+    /// Cached histogram bins keyed by `(dataset_version, col_name, bin_count, state_gen)`.
+    cached_hist: Option<((u64, String, usize, u64), Vec<HistogramBin>)>,
 }
 
 impl LinkedPlots {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Access the embedded GPU scatter canvas.
+    pub fn gpu_canvas(&self) -> &GpuScatterCanvas {
+        &self.gpu_canvas
+    }
+
+    /// Mutable access to the embedded GPU scatter canvas.
+    pub fn gpu_canvas_mut(&mut self) -> &mut GpuScatterCanvas {
+        &mut self.gpu_canvas
+    }
+
+    /// Latest GPU renderer telemetry for the linked scatter view.
+    pub fn gpu_telemetry(&self) -> GpuPlotTelemetry {
+        self.gpu_canvas.telemetry()
+    }
+
+    /// Release GPU resources (call on app exit when GL context is available).
+    pub fn destroy_gpu(&mut self, gl: &eframe::glow::Context) {
+        self.gpu_canvas.destroy(gl);
     }
 
     /// Empty the selection. Does not touch the rendered data or bins.
@@ -349,6 +381,725 @@ impl LinkedPlots {
             self.selection.len()
         ));
     }
+
+    /// Zero-copy Arc wrapper for [`LinkedPlots::render_columnar`] that borrows
+    /// `&CompactRowStates` on read-only frames and only triggers `Arc::make_mut`
+    /// when a brush or selection-clear actually occurs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_columnar_arc(
+        &mut self,
+        ui: &mut egui::Ui,
+        table: &ColumnarTable,
+        dataset_version: u64,
+        x_col: &str,
+        y_col: &str,
+        row_states: &mut std::sync::Arc<CompactRowStates>,
+        bin_count: usize,
+    ) -> bool {
+        let Some(x_idx) = table.column_index(x_col) else {
+            ui.weak(format!("Select valid X/Y columns (missing {x_col:?})"));
+            return false;
+        };
+        let Some(y_idx) = table.column_index(y_col) else {
+            ui.weak(format!("Select valid X/Y columns (missing {y_col:?})"));
+            return false;
+        };
+
+        if table.row_count() < leap_plot::lod::GPU_SCATTER_THRESHOLD {
+            let ids = table.ids();
+            let mut points = Vec::with_capacity(table.row_count());
+            table.for_each_finite_xy(x_idx, y_idx, Some(row_states.hidden_words()), |row_i, x, y| {
+                let rid = ids.get(row_i).copied().unwrap_or(row_i as u64);
+                points.push(ScatterPoint::new(RowId(rid), x, y));
+            });
+            let prev_sel = self.selection.clone();
+            self.render(ui, &points, bin_count);
+            if self.selection != prev_sel {
+                std::sync::Arc::make_mut(row_states).apply_selection_set(&self.selection, ids);
+                return true;
+            }
+            return false;
+        }
+
+        ui.heading("Scatter");
+        let dark = ui.visuals().dark_mode;
+        let key = GpuPlotKey {
+            dataset_version,
+            x_col: x_col.to_string(),
+            y_col: y_col.to_string(),
+            color_col: None,
+            wrap_level: None,
+            state_gen: row_states.generation(),
+        };
+        if self.gpu_canvas.needs_upload(&key) {
+            let need_preview = !self.gpu_canvas.telemetry().gpu_active;
+            let base_rgb = [POINT_COLOR.r(), POINT_COLOR.g(), POINT_COLOR.b()];
+            let sel_rgb = [SELECT_COLOR.r(), SELECT_COLOR.g(), SELECT_COLOR.b()];
+            let payload = build_columnar_gpu_payload(
+                table,
+                x_idx,
+                y_idx,
+                None,
+                None,
+                None,
+                row_states,
+                base_rgb,
+                sel_rgb,
+                dark,
+                need_preview,
+            );
+            self.gpu_canvas.stage_payload(key, payload);
+        }
+
+        let plot_w = ui.available_width().max(220.0);
+        let resp = self.gpu_canvas.show(
+            ui,
+            ui.id().with("linked_gpu_scatter_plot"),
+            egui::vec2(plot_w, 240.0),
+            x_col,
+            y_col,
+            &[],
+            &[],
+        );
+        let mut mutated = false;
+        if let Some(rect) = resp.brushed_rect {
+            let rs = std::sync::Arc::make_mut(row_states);
+            apply_columnar_brush(table, x_idx, y_idx, None, None, &rect, rs);
+            self.selection = rs.to_selection_set(table.ids());
+            mutated = true;
+        } else if resp.cleared_selection {
+            std::sync::Arc::make_mut(row_states).clear_selected();
+            self.selection = SelectionSet::new();
+            mutated = true;
+        }
+
+        ui.add_space(8.0);
+        ui.heading("Histogram (y)");
+        let hist_key = (dataset_version, y_col.to_string(), bin_count, row_states.generation());
+        let needs_rebin = self
+            .cached_hist
+            .as_ref()
+            .map(|(k, _)| k != &hist_key)
+            .unwrap_or(true);
+        if needs_rebin {
+            let bins = histogram_bins_columnar(table, y_idx, row_states, bin_count, false);
+            self.cached_hist = Some((hist_key, bins));
+        }
+        let bins = self
+            .cached_hist
+            .as_ref()
+            .map(|(_, b)| b.as_slice())
+            .unwrap_or(&[]);
+        render_histogram_bars(ui, "linked_histogram_plot", 160.0, bins);
+        ui.label(format!(
+            "{} records, {} selected (explicit selection; nothing is excluded)",
+            table.row_count(),
+            row_states.selected_count()
+        ));
+        mutated
+    }
+
+    /// Zero-copy columnar render path for the linked scatter and histogram panels.
+    ///
+    /// Uses [`GpuScatterCanvas`] with persistent VBO caching and cached columnar
+    /// histogram binning when `table.row_count() >= GPU_SCATTER_THRESHOLD`, and
+    /// falls back to the classic `egui_plot` path for small datasets so every
+    /// small-dataset test behaves identically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_columnar(
+        &mut self,
+        ui: &mut egui::Ui,
+        table: &ColumnarTable,
+        dataset_version: u64,
+        x_col: &str,
+        y_col: &str,
+        row_states: &mut CompactRowStates,
+        bin_count: usize,
+    ) {
+        let Some(x_idx) = table.column_index(x_col) else {
+            ui.weak(format!("Select valid X/Y columns (missing {x_col:?})"));
+            return;
+        };
+        let Some(y_idx) = table.column_index(y_col) else {
+            ui.weak(format!("Select valid X/Y columns (missing {y_col:?})"));
+            return;
+        };
+
+        if table.row_count() < leap_plot::lod::GPU_SCATTER_THRESHOLD {
+            let ids = table.ids();
+            let mut points = Vec::with_capacity(table.row_count());
+            table.for_each_finite_xy(x_idx, y_idx, Some(row_states.hidden_words()), |row_i, x, y| {
+                let rid = ids.get(row_i).copied().unwrap_or(row_i as u64);
+                points.push(ScatterPoint::new(RowId(rid), x, y));
+            });
+            let prev_sel = self.selection.clone();
+            self.render(ui, &points, bin_count);
+            if self.selection != prev_sel {
+                row_states.apply_selection_set(&self.selection, ids);
+            }
+            return;
+        }
+
+        // Large dataset path: persistent GPU VBO scatter + cached columnar histogram.
+        ui.heading("Scatter");
+        let dark = ui.visuals().dark_mode;
+        let key = GpuPlotKey {
+            dataset_version,
+            x_col: x_col.to_string(),
+            y_col: y_col.to_string(),
+            color_col: None,
+            wrap_level: None,
+            state_gen: row_states.generation(),
+        };
+        if self.gpu_canvas.needs_upload(&key) {
+            let need_preview = !self.gpu_canvas.telemetry().gpu_active;
+            let base_rgb = [POINT_COLOR.r(), POINT_COLOR.g(), POINT_COLOR.b()];
+            let sel_rgb = [SELECT_COLOR.r(), SELECT_COLOR.g(), SELECT_COLOR.b()];
+            let payload = build_columnar_gpu_payload(
+                table,
+                x_idx,
+                y_idx,
+                None,
+                None,
+                None,
+                row_states,
+                base_rgb,
+                sel_rgb,
+                dark,
+                need_preview,
+            );
+            self.gpu_canvas.stage_payload(key, payload);
+        }
+
+        let plot_w = ui.available_width().max(220.0);
+        let resp = self.gpu_canvas.show(
+            ui,
+            ui.id().with("linked_gpu_scatter_plot"),
+            egui::vec2(plot_w, 240.0),
+            x_col,
+            y_col,
+            &[],
+            &[],
+        );
+        if let Some(rect) = resp.brushed_rect {
+            apply_columnar_brush(table, x_idx, y_idx, None, None, &rect, row_states);
+            self.selection = row_states.to_selection_set(table.ids());
+        } else if resp.cleared_selection {
+            row_states.clear_selected();
+            self.selection = SelectionSet::new();
+        }
+
+        ui.add_space(8.0);
+        ui.heading("Histogram (y)");
+        let hist_key = (dataset_version, y_col.to_string(), bin_count, row_states.generation());
+        let needs_rebin = self
+            .cached_hist
+            .as_ref()
+            .map(|(k, _)| k != &hist_key)
+            .unwrap_or(true);
+        if needs_rebin {
+            let bins = histogram_bins_columnar(table, y_idx, row_states, bin_count, false);
+            self.cached_hist = Some((hist_key, bins));
+        }
+        let bins = self
+            .cached_hist
+            .as_ref()
+            .map(|(_, b)| b.as_slice())
+            .unwrap_or(&[]);
+        render_histogram_bars(ui, "linked_histogram_plot", 160.0, bins);
+        ui.label(format!(
+            "{} records, {} selected (explicit selection; nothing is excluded)",
+            table.row_count(),
+            row_states.selected_count()
+        ));
+    }
+}
+
+fn render_histogram_bars(ui: &mut egui::Ui, plot_id: &str, height: f32, bins: &[HistogramBin]) {
+    let width = if bins.len() > 1 {
+        bins.iter().map(|b| b.width()).fold(f64::INFINITY, f64::min) * 0.9
+    } else {
+        1.0
+    };
+    Plot::new(plot_id)
+        .height(height)
+        .show_background(true)
+        .allow_drag(false)
+        .allow_boxed_zoom(false)
+        .allow_double_click_reset(false)
+        .allow_scroll(false)
+        .allow_zoom(false)
+        .show(ui, |plot_ui| {
+            let background_bars: Vec<Bar> = bins
+                .iter()
+                .filter(|b| b.total > 0)
+                .map(|b| {
+                    Bar::new((b.x_start + b.x_end) / 2.0, b.total as f64)
+                        .width(width)
+                        .fill(HISTOGRAM_COLOR)
+                        .stroke(egui::Stroke::NONE)
+                        .name("all")
+                })
+                .collect();
+            let selected_bars: Vec<Bar> = bins
+                .iter()
+                .filter(|b| b.selected > 0)
+                .map(|b| {
+                    Bar::new((b.x_start + b.x_end) / 2.0, b.selected as f64)
+                        .width(width)
+                        .fill(HISTOGRAM_SELECT_COLOR)
+                        .stroke(egui::Stroke::NONE)
+                        .name("selected")
+                })
+                .collect();
+            if !background_bars.is_empty() {
+                plot_ui.bar_chart(BarChart::new(background_bars).name("Background histogram (all records)"));
+            }
+            if !selected_bars.is_empty() {
+                plot_ui.bar_chart(BarChart::new(selected_bars).name("Selected records"));
+            }
+        });
+}
+
+/// Compute `bin_count` histogram bins directly over a [`ColumnarTable`] column and
+/// [`CompactRowStates`] without allocating any per-row structs.
+pub fn histogram_bins_columnar(
+    table: &ColumnarTable,
+    col_idx: usize,
+    row_states: &CompactRowStates,
+    bin_count: usize,
+    skip_excluded: bool,
+) -> Vec<HistogramBin> {
+    let n = table.row_count();
+    if n == 0 || bin_count == 0 || col_idx >= table.column_count() {
+        return Vec::new();
+    }
+    let has_hidden = row_states.hidden_count() > 0;
+    let has_excluded = skip_excluded && row_states.excluded_count() > 0;
+    let has_selected = row_states.selected_count() > 0;
+    let hid_words = row_states.hidden_words();
+    let ex_words = row_states.excluded_words();
+    let sel_words = row_states.selected_words();
+
+    #[inline]
+    fn bit_set(words: &[u64], idx: usize) -> bool {
+        let w = idx >> 6;
+        w < words.len() && ((words[w] >> (idx & 63)) & 1) != 0
+    }
+
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    let mut finite_count = 0u64;
+    let mut selected_finite = 0u64;
+
+    if let Some(slice) = table.f64_slice_if_dense(col_idx) {
+        for (i, &v) in slice.iter().enumerate() {
+            if !v.is_finite() {
+                continue;
+            }
+            if has_hidden && bit_set(hid_words, i) {
+                continue;
+            }
+            if has_excluded && bit_set(ex_words, i) {
+                continue;
+            }
+            if v < min {
+                min = v;
+            }
+            if v > max {
+                max = v;
+            }
+            finite_count += 1;
+            if has_selected && bit_set(sel_words, i) {
+                selected_finite += 1;
+            }
+        }
+    } else {
+        for i in 0..n {
+            if has_hidden && bit_set(hid_words, i) {
+                continue;
+            }
+            if has_excluded && bit_set(ex_words, i) {
+                continue;
+            }
+            if let Some(v) = table.cell_f64(i, col_idx)
+                && v.is_finite()
+            {
+                if v < min {
+                    min = v;
+                }
+                if v > max {
+                    max = v;
+                }
+                finite_count += 1;
+                if has_selected && bit_set(sel_words, i) {
+                    selected_finite += 1;
+                }
+            }
+        }
+    }
+
+    if finite_count == 0 || !min.is_finite() || !max.is_finite() {
+        return Vec::new();
+    }
+
+    let bin_width = (max - min) / bin_count as f64;
+    if bin_width <= 0.0 || !bin_width.is_finite() {
+        return vec![HistogramBin {
+            x_start: min,
+            x_end: max,
+            total: finite_count,
+            selected: selected_finite,
+        }];
+    }
+
+    let inv_w = 1.0 / bin_width;
+    let mut bins: Vec<HistogramBin> = (0..bin_count)
+        .map(|i| HistogramBin {
+            x_start: min + i as f64 * bin_width,
+            x_end: min + (i + 1) as f64 * bin_width,
+            total: 0,
+            selected: 0,
+        })
+        .collect();
+
+    if let Some(slice) = table.f64_slice_if_dense(col_idx) {
+        for (i, &v) in slice.iter().enumerate() {
+            if !v.is_finite() {
+                continue;
+            }
+            if has_hidden && bit_set(hid_words, i) {
+                continue;
+            }
+            if has_excluded && bit_set(ex_words, i) {
+                continue;
+            }
+            let idx = (((v - min) * inv_w) as usize).min(bin_count - 1);
+            bins[idx].total += 1;
+            if has_selected && bit_set(sel_words, i) {
+                bins[idx].selected += 1;
+            }
+        }
+    } else {
+        for i in 0..n {
+            if has_hidden && bit_set(hid_words, i) {
+                continue;
+            }
+            if has_excluded && bit_set(ex_words, i) {
+                continue;
+            }
+            if let Some(v) = table.cell_f64(i, col_idx)
+                && v.is_finite()
+            {
+                let idx = (((v - min) * inv_w) as usize).min(bin_count - 1);
+                bins[idx].total += 1;
+                if has_selected && bit_set(sel_words, i) {
+                    bins[idx].selected += 1;
+                }
+            }
+        }
+    }
+
+    bins
+}
+
+#[inline]
+fn safe_midpoint(lo: f64, hi: f64) -> f64 {
+    let diff = hi - lo;
+    if diff.is_finite() {
+        lo + 0.5 * diff
+    } else {
+        0.5 * lo + 0.5 * hi
+    }
+}
+
+/// Build a tightly-packed 12-byte-per-vertex GPU payload directly from a
+/// [`ColumnarTable`] in two tight passes (bounds -> packed vertices), with an
+/// optional 480×320 density raster preview for headless/non-GL environments.
+#[allow(clippy::too_many_arguments)]
+fn build_columnar_gpu_payload(
+    table: &ColumnarTable,
+    x_idx: usize,
+    y_idx: usize,
+    color_idx: Option<usize>,
+    wrap_idx: Option<usize>,
+    wrap_filter: Option<&str>,
+    row_states: &CompactRowStates,
+    base_rgb: [u8; 3],
+    selected_rgb: [u8; 3],
+    dark_mode: bool,
+    build_cpu_preview: bool,
+) -> GpuVertexPayload {
+    let hidden_opt = if row_states.hidden_count() > 0 {
+        Some(row_states.hidden_words())
+    } else {
+        None
+    };
+
+    // Pass 1: exact f64 bounds & finite count.
+    let mut x_min = f64::INFINITY;
+    let mut x_max = f64::NEG_INFINITY;
+    let mut y_min = f64::INFINITY;
+    let mut y_max = f64::NEG_INFINITY;
+    let mut count = 0usize;
+    let mut sel_count_est = 0usize;
+    let has_selected = row_states.selected_count() > 0;
+
+    table.for_each_finite_xy(x_idx, y_idx, hidden_opt, |row_i, x, y| {
+        if let (Some(wi), Some(target)) = (wrap_idx, wrap_filter) {
+            if table.cell_text(row_i, wi).as_deref() != Some(target) {
+                return;
+            }
+        }
+        if x < x_min {
+            x_min = x;
+        }
+        if x > x_max {
+            x_max = x;
+        }
+        if y < y_min {
+            y_min = y;
+        }
+        if y > y_max {
+            y_max = y;
+        }
+        count += 1;
+        if has_selected && row_states.is_selected(row_i) {
+            sel_count_est += 1;
+        }
+    });
+
+    if count == 0 || !x_min.is_finite() || !y_min.is_finite() {
+        return GpuVertexPayload {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            x_min: 0.0,
+            x_max: 1.0,
+            y_min: 0.0,
+            y_max: 1.0,
+            count: 0,
+            bytes: Vec::new(),
+            selected_bytes: Vec::new(),
+            selected_count: 0,
+            cpu_preview_rgba: None,
+        };
+    }
+
+    let origin_x = safe_midpoint(x_min, x_max);
+    let origin_y = safe_midpoint(y_min, y_max);
+    let base_rgba = [base_rgb[0], base_rgb[1], base_rgb[2], 0xff];
+    let sel_rgba = [selected_rgb[0], selected_rgb[1], selected_rgb[2], 0xff];
+
+    let mut bytes = Vec::with_capacity(count.saturating_mul(VERTEX_STRIDE_BYTES));
+    let mut selected_bytes = Vec::with_capacity(sel_count_est.saturating_mul(VERTEX_STRIDE_BYTES));
+    let mut packed_count = 0usize;
+    let mut packed_sel_count = 0usize;
+
+    // Optional categorical color palette map.
+    let mut color_map: HashMap<String, [u8; 4]> = HashMap::new();
+
+    // Optional 480x320 headless density raster accumulator (computed in the same pass!).
+    const PREVIEW_W: usize = 480;
+    const PREVIEW_H: usize = 320;
+    let mut preview_counts = if build_cpu_preview {
+        vec![0u32; PREVIEW_W * PREVIEW_H]
+    } else {
+        Vec::new()
+    };
+    let mut preview_sel_counts = if build_cpu_preview {
+        vec![0u32; PREVIEW_W * PREVIEW_H]
+    } else {
+        Vec::new()
+    };
+    let mut preview_max = 0u32;
+    let preview_x_span = x_max - x_min;
+    let preview_y_span = y_max - y_min;
+    let preview_x_scale = if preview_x_span.is_finite() && preview_x_span > 0.0 {
+        PREVIEW_W as f64 / preview_x_span
+    } else {
+        0.0
+    };
+    let preview_y_scale = if preview_y_span.is_finite() && preview_y_span > 0.0 {
+        PREVIEW_H as f64 / preview_y_span
+    } else {
+        0.0
+    };
+
+    // Pass 2: pack relative f32 vertices directly into contiguous byte buffers.
+    table.for_each_finite_xy(x_idx, y_idx, hidden_opt, |row_i, x, y| {
+        if let (Some(wi), Some(target)) = (wrap_idx, wrap_filter) {
+            if table.cell_text(row_i, wi).as_deref() != Some(target) {
+                return;
+            }
+        }
+        let is_sel = has_selected && row_states.is_selected(row_i);
+        let rgba = if let Some(ci) = color_idx {
+            if let Some(key) = table.cell_text(row_i, ci) {
+                let next_idx = color_map.len();
+                *color_map.entry(key).or_insert_with(|| {
+                    let c = BUILD_PALETTE[next_idx % BUILD_PALETTE.len()];
+                    [c.r(), c.g(), c.b(), 0xff]
+                })
+            } else {
+                base_rgba
+            }
+        } else {
+            base_rgba
+        };
+        let dx = (x - origin_x) as f32;
+        let dy = (y - origin_y) as f32;
+        pack_vertex(&mut bytes, dx, dy, rgba);
+        packed_count += 1;
+        if is_sel {
+            pack_vertex(&mut selected_bytes, dx, dy, sel_rgba);
+            packed_sel_count += 1;
+        }
+        if build_cpu_preview {
+            let col = if preview_x_scale > 0.0 {
+                (((x - x_min) * preview_x_scale).floor().max(0.0) as usize).min(PREVIEW_W - 1)
+            } else {
+                PREVIEW_W / 2
+            };
+            let row = if preview_y_scale > 0.0 {
+                (((y_max - y) * preview_y_scale).floor().max(0.0) as usize).min(PREVIEW_H - 1)
+            } else {
+                PREVIEW_H / 2
+            };
+            let cell = row * PREVIEW_W + col;
+            let next = preview_counts[cell].saturating_add(1);
+            preview_counts[cell] = next;
+            if next > preview_max {
+                preview_max = next;
+            }
+            if is_sel {
+                preview_sel_counts[cell] = preview_sel_counts[cell].saturating_add(1);
+            }
+        }
+    });
+
+    let cpu_preview_rgba = if build_cpu_preview && preview_max > 0 {
+        let grid = leap_plot::lod::DensityGrid2D {
+            width: PREVIEW_W,
+            height: PREVIEW_H,
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+            counts: preview_counts,
+            selected_counts: preview_sel_counts,
+            max_count: preview_max,
+            total_points: packed_count as u64,
+            selected_points: packed_sel_count as u64,
+        };
+        let rgba = leap_plot::lod::render_density_rgba(&grid, dark_mode, base_rgb, selected_rgb);
+        Some((PREVIEW_W, PREVIEW_H, rgba))
+    } else {
+        None
+    };
+
+    GpuVertexPayload {
+        origin_x,
+        origin_y,
+        x_min,
+        x_max,
+        y_min,
+        y_max,
+        count: packed_count,
+        bytes,
+        selected_bytes,
+        selected_count: packed_sel_count,
+        cpu_preview_rgba,
+    }
+}
+
+/// Apply a rectangular `f64` brush selection directly into [`CompactRowStates`].
+fn apply_columnar_brush(
+    table: &ColumnarTable,
+    x_idx: usize,
+    y_idx: usize,
+    wrap_idx: Option<usize>,
+    wrap_filter: Option<&str>,
+    rect: &BrushRect,
+    row_states: &mut CompactRowStates,
+) {
+    let hidden_opt = if row_states.hidden_count() > 0 {
+        Some(row_states.hidden_words().to_vec())
+    } else {
+        None
+    };
+    row_states.clear_selected();
+    table.for_each_finite_xy(x_idx, y_idx, hidden_opt.as_deref(), |row_i, x, y| {
+        if !rect.contains(x, y) || row_states.is_excluded(row_i) {
+            return;
+        }
+        if let (Some(wi), Some(target)) = (wrap_idx, wrap_filter) {
+            if table.cell_text(row_i, wi).as_deref() != Some(target) {
+                return;
+            }
+        }
+        let _ = row_states.set_selected(row_i, true);
+    });
+}
+
+/// Compute a binned smoother polyline directly from [`ColumnarTable`] (skipping excluded/hidden rows).
+fn compute_columnar_smoother(
+    table: &ColumnarTable,
+    x_idx: usize,
+    y_idx: usize,
+    wrap_idx: Option<usize>,
+    wrap_filter: Option<&str>,
+    row_states: &CompactRowStates,
+    bin_count: usize,
+) -> Vec<(f64, f64)> {
+    let hidden_opt = if row_states.hidden_count() > 0 {
+        Some(row_states.hidden_words())
+    } else {
+        None
+    };
+    let has_excluded = row_states.excluded_count() > 0;
+    let mut x_min = f64::INFINITY;
+    let mut x_max = f64::NEG_INFINITY;
+    table.for_each_finite_xy(x_idx, y_idx, hidden_opt, |row_i, x, _y| {
+        if has_excluded && row_states.is_excluded(row_i) {
+            return;
+        }
+        if let (Some(wi), Some(target)) = (wrap_idx, wrap_filter) {
+            if table.cell_text(row_i, wi).as_deref() != Some(target) {
+                return;
+            }
+        }
+        if x < x_min {
+            x_min = x;
+        }
+        if x > x_max {
+            x_max = x;
+        }
+    });
+    if !x_min.is_finite() || !x_max.is_finite() || x_max <= x_min || bin_count == 0 {
+        return Vec::new();
+    }
+    let bin_w = (x_max - x_min) / bin_count as f64;
+    let inv_w = 1.0 / bin_w;
+    let mut bin_sum = vec![(0.0_f64, 0usize); bin_count];
+    table.for_each_finite_xy(x_idx, y_idx, hidden_opt, |row_i, x, y| {
+        if has_excluded && row_states.is_excluded(row_i) {
+            return;
+        }
+        if let (Some(wi), Some(target)) = (wrap_idx, wrap_filter) {
+            if table.cell_text(row_i, wi).as_deref() != Some(target) {
+                return;
+            }
+        }
+        let idx = (((x - x_min) * inv_w) as usize).min(bin_count - 1);
+        bin_sum[idx].0 += y;
+        bin_sum[idx].1 += 1;
+    });
+    bin_sum
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, n))| *n > 0)
+        .map(|(i, (s, n))| (x_min + (i as f64 + 0.5) * bin_w, s / *n as f64))
+        .collect()
 }
 
 #[cfg(test)]
@@ -685,6 +1436,7 @@ pub enum GraphBuilderAction {
     ExportPng,
     ExportDialog,
     ToggleFullscreen,
+    ToggleDetached,
     SaveScriptToTable,
     Reset,
     Close,
@@ -697,6 +1449,7 @@ impl GraphBuilderAction {
             GraphBuilderAction::ExportPng => "Export PNG",
             GraphBuilderAction::ExportDialog => "Export...",
             GraphBuilderAction::ToggleFullscreen => "Fullscreen",
+            GraphBuilderAction::ToggleDetached => "Dock / Pop Out",
             GraphBuilderAction::SaveScriptToTable => "Save Script to Table",
             GraphBuilderAction::Reset => "Reset",
             GraphBuilderAction::Close => "Close",
@@ -848,6 +1601,18 @@ fn builder_group_colors(points: &[BuilderPoint]) -> Vec<(String, Color32)> {
         .collect()
 }
 
+/// Cached per-category summary for large-dataset Box/Bar layers.
+#[derive(Debug, Clone)]
+struct CachedCatStat {
+    x: f64,
+    min: f64,
+    q1: f64,
+    med: f64,
+    q3: f64,
+    max: f64,
+    mean: f64,
+}
+
 /// State of the dedicated interactive graph builder window.
 #[derive(Debug, Default)]
 pub struct InteractiveGraphBuilder {
@@ -855,16 +1620,62 @@ pub struct InteractiveGraphBuilder {
     pub active_role: BuilderRole,
     pub show_smoother: bool,
     pub is_fullscreen: bool,
+    pub is_detached: bool,
     pub status_message: Option<String>,
     pub last_plot_rect: Option<[f32; 4]>,
     brush_start: Option<(f64, f64)>,
     brush_end: Option<(f64, f64)>,
     pending_actions: Vec<GraphBuilderAction>,
+    /// Primary GPU scatter canvas (used when no wrap facets are active).
+    gpu_canvas: GpuScatterCanvas,
+    /// Per-facet GPU scatter canvases (up to `BUILD_MAX_WRAP_LEVELS`).
+    facet_canvases: Vec<GpuScatterCanvas>,
+    /// Cached smoother overlay line keyed by [`GpuPlotKey`].
+    cached_smoother: Option<(GpuPlotKey, Vec<(f64, f64)>)>,
+    /// Cached M4-decimated line keyed by `(dataset_version, x_col, y_col, state_gen, pixel_width)`.
+    cached_m4_line: Option<((u64, String, String, u64, usize), Vec<[f64; 2]>)>,
+    /// Cached histogram bins keyed by `(dataset_version, y_col, bin_count, state_gen)`.
+    cached_hist: Option<((u64, String, usize, u64), Vec<HistogramBin>)>,
+    /// Cached grouped Box/Bar stats keyed by `(dataset_version, x_col, y_col, state_gen)`.
+    cached_cat_stats: Option<((u64, String, String, u64), Vec<CachedCatStat>)>,
 }
 
 impl InteractiveGraphBuilder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Access the primary GPU scatter canvas.
+    pub fn gpu_canvas(&self) -> &GpuScatterCanvas {
+        &self.gpu_canvas
+    }
+
+    /// Mutable access to the primary GPU scatter canvas.
+    pub fn gpu_canvas_mut(&mut self) -> &mut GpuScatterCanvas {
+        &mut self.gpu_canvas
+    }
+
+    /// Snapshot of the primary GPU scatter canvas telemetry.
+    pub fn gpu_telemetry(&self) -> GpuPlotTelemetry {
+        let primary = self.gpu_canvas.telemetry();
+        if primary.vertex_count > 0 || primary.gpu_active {
+            return primary;
+        }
+        for c in &self.facet_canvases {
+            let t = c.telemetry();
+            if t.vertex_count > 0 || t.gpu_active {
+                return t;
+            }
+        }
+        primary
+    }
+
+    /// Release OpenGL resources cleanly on app exit.
+    pub fn destroy_gpu(&mut self, gl: &eframe::glow::Context) {
+        self.gpu_canvas.destroy(gl);
+        for c in &mut self.facet_canvases {
+            c.destroy(gl);
+        }
     }
 
     /// Drain the queue of actions emitted since the last call.
@@ -906,8 +1717,1264 @@ impl InteractiveGraphBuilder {
         self.emit(GraphBuilderAction::ToggleFullscreen, "Toggling fullscreen focus.");
     }
 
+    fn on_toggle_detached(&mut self) {
+        self.emit(GraphBuilderAction::ToggleDetached, "Toggling window detach mode.");
+    }
+
     fn on_close(&mut self) {
         self.emit(GraphBuilderAction::Close, "Close requested.");
+    }
+
+    /// Zero-copy `Arc` wrapper around [`Self::render_window_contents_columnar`]
+    /// that avoids `Arc::make_mut` cloning on read-only pan/zoom/repaint frames.
+    ///
+    /// Returns `true` if the user performed a brush selection or click-clear
+    /// that mutated `row_states` / `selection`.
+    pub fn render_window_contents_columnar_arc(
+        &mut self,
+        ui: &mut egui::Ui,
+        panel: &mut crate::report::GraphBuilderPanel,
+        table: &ColumnarTable,
+        dataset_version: u64,
+        row_states: &mut std::sync::Arc<CompactRowStates>,
+        selection: &mut leap_core::SelectionSet,
+    ) -> bool {
+        self.render_toolbar(ui, panel);
+        ui.separator();
+
+        let total_w = ui.available_width();
+        let total_h = ui.available_height();
+        let left_w = 178.0_f32;
+        let right_zones_w = 165.0_f32;
+        let canvas_w = (total_w - left_w - right_zones_w - 32.0).max(280.0);
+        let canvas_h = (total_h - 68.0).max(240.0);
+        let columns = table.columns();
+        let mut mutated = false;
+
+        ui.horizontal_top(|ui| {
+            self.render_columns_palette(ui, panel, columns, left_w, total_h);
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.set_min_width(canvas_w);
+                ui.set_max_width(canvas_w);
+                ui.horizontal(|ui| {
+                    self.drop_zone(ui, panel, BuilderRole::Y);
+                });
+                mutated = self.render_canvas_columnar_inner(
+                    ui,
+                    panel,
+                    table,
+                    dataset_version,
+                    row_states,
+                    selection,
+                    canvas_w,
+                    canvas_h,
+                );
+                ui.horizontal(|ui| {
+                    self.drop_zone(ui, panel, BuilderRole::X);
+                });
+                if let Some(msg) = self.status_message.clone() {
+                    ui.weak(msg);
+                }
+            });
+            ui.separator();
+            self.render_right_roles(ui, panel, right_zones_w);
+        });
+        mutated
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_canvas_columnar_inner(
+        &mut self,
+        ui: &mut egui::Ui,
+        panel: &mut crate::report::GraphBuilderPanel,
+        table: &ColumnarTable,
+        dataset_version: u64,
+        row_states: &mut std::sync::Arc<CompactRowStates>,
+        selection: &mut leap_core::SelectionSet,
+        canvas_w: f32,
+        canvas_h: f32,
+    ) -> bool {
+        let spec = panel.build_spec();
+        if !spec.is_valid() {
+            ui.weak("Assign X and Y columns to complete the spec");
+            return false;
+        }
+        let Some(x_name) = spec.x_col.clone() else { return false };
+        let Some(y_name) = spec.y_col.clone() else { return false };
+        let Some(x_idx) = table.column_index(&x_name) else {
+            ui.weak(format!("Column {x_name:?} not found in table"));
+            return false;
+        };
+        let Some(y_idx) = table.column_index(&y_name) else {
+            ui.weak(format!("Column {y_name:?} not found in table"));
+            return false;
+        };
+
+        // Small datasets (< 5,000 rows): keep exact existing egui_plot path.
+        if table.row_count() < leap_plot::lod::GPU_SCATTER_THRESHOLD {
+            let prev_sel = selection.clone();
+            let points = builder_prep_columnar(panel, table, row_states);
+            let wrap_levels = builder_distinct_wrap_levels(&points);
+            let dark = ui.visuals().dark_mode;
+            let line_color = if dark {
+                Color32::from_rgb(0xe0, 0xe4, 0xea)
+            } else {
+                Color32::from_rgb(0x3c, 0x42, 0x4b)
+            };
+            let faint_color = if dark {
+                Color32::from_rgb(0x6b, 0x74, 0x80)
+            } else {
+                Color32::from_rgb(0x9a, 0xa3, 0xaf)
+            };
+            let group_colors = builder_group_colors(&points);
+            let color_keys: Vec<String> = group_colors.iter().map(|(k, _)| k.clone()).collect();
+
+            if wrap_levels.len() <= 1 {
+                self.render_one_plot(
+                    ui,
+                    panel,
+                    &points,
+                    0,
+                    dark,
+                    line_color,
+                    faint_color,
+                    selection,
+                    spec.layer,
+                    &color_keys,
+                    &group_colors,
+                    canvas_w,
+                    canvas_h,
+                );
+            } else {
+                let facet_w = ((canvas_w - 12.0) * 0.5).max(180.0);
+                let row_count = wrap_levels.len().div_ceil(2);
+                let facet_h = ((canvas_h / row_count.max(1) as f32) - 24.0).max(170.0);
+                for r in 0..row_count {
+                    ui.horizontal(|ui| {
+                        for c in 0..2 {
+                            let idx = r * 2 + c;
+                            if idx < wrap_levels.len() {
+                                let level = wrap_levels[idx].clone();
+                                ui.vertical(|ui| {
+                                    ui.weak(format!(
+                                        "Wrap: {}",
+                                        level.clone().unwrap_or_else(|| "(all)".into())
+                                    ));
+                                    let facet: Vec<BuilderPoint> = points
+                                        .iter()
+                                        .filter(|p| p.wrap_key == level)
+                                        .cloned()
+                                        .collect();
+                                    self.render_one_plot(
+                                        ui,
+                                        panel,
+                                        &facet,
+                                        idx,
+                                        dark,
+                                        line_color,
+                                        faint_color,
+                                        selection,
+                                        spec.layer,
+                                        &color_keys,
+                                        &group_colors,
+                                        facet_w,
+                                        facet_h,
+                                    );
+                                });
+                            }
+                        }
+                    });
+                }
+            }
+            if *selection != prev_sel {
+                std::sync::Arc::make_mut(row_states).apply_selection_set(selection, table.ids());
+                return true;
+            }
+            return false;
+        }
+
+        // Large datasets (>= 5,000 rows): GPU scatter / M4 line / cached columnar binning.
+        let dark = ui.visuals().dark_mode;
+        let color_idx = spec.color_col.as_deref().and_then(|n| table.column_index(n));
+        let wrap_idx = spec.wrap_col.as_deref().and_then(|n| table.column_index(n));
+        let line_color = if dark {
+            Color32::from_rgb(0xe0, 0xe4, 0xea)
+        } else {
+            Color32::from_rgb(0x3c, 0x42, 0x4b)
+        };
+
+        match spec.layer {
+            crate::report::GraphLayer::Scatter | crate::report::GraphLayer::Smooth => {
+                let want_smoother =
+                    spec.layer == crate::report::GraphLayer::Smooth || self.show_smoother;
+                let base_color = if spec.layer == crate::report::GraphLayer::Smooth {
+                    if dark {
+                        Color32::from_rgb(0x6b, 0x74, 0x80)
+                    } else {
+                        Color32::from_rgb(0x9a, 0xa3, 0xaf)
+                    }
+                } else {
+                    Color32::from_rgb(0x5b, 0x7d, 0x9e)
+                };
+                let base_rgb = [base_color.r(), base_color.g(), base_color.b()];
+                let sel_rgb = [SELECT_COLOR.r(), SELECT_COLOR.g(), SELECT_COLOR.b()];
+
+                let wrap_levels: Vec<Option<String>> = if let Some(wi) = wrap_idx {
+                    let mut levels: Vec<String> = Vec::new();
+                    let sample_stride = (table.row_count() / 20_000).max(1);
+                    let mut row_i = 0usize;
+                    while row_i < table.row_count() && levels.len() < BUILD_MAX_WRAP_LEVELS {
+                        if let Some(lbl) = table.cell_text(row_i, wi) {
+                            if !levels.contains(&lbl) {
+                                levels.push(lbl);
+                            }
+                        }
+                        row_i += sample_stride;
+                    }
+                    if levels.len() <= 1 {
+                        vec![None]
+                    } else {
+                        levels.into_iter().map(Some).collect()
+                    }
+                } else {
+                    vec![None]
+                };
+
+                let overlay_labels = collect_labeled_overlays(table, x_idx, y_idx, row_states, 200);
+
+                if wrap_levels.len() <= 1 {
+                    let key = GpuPlotKey {
+                        dataset_version,
+                        x_col: x_name.clone(),
+                        y_col: y_name.clone(),
+                        color_col: spec.color_col.clone(),
+                        wrap_level: None,
+                        state_gen: row_states.generation(),
+                    };
+                    if self.gpu_canvas.needs_upload(&key) {
+                        let need_preview = !self.gpu_canvas.telemetry().gpu_active;
+                        let payload = build_columnar_gpu_payload(
+                            table,
+                            x_idx,
+                            y_idx,
+                            color_idx,
+                            None,
+                            None,
+                            row_states,
+                            base_rgb,
+                            sel_rgb,
+                            dark,
+                            need_preview,
+                        );
+                        self.gpu_canvas.stage_payload(key.clone(), payload);
+                        if want_smoother {
+                            let sm = compute_columnar_smoother(
+                                table, x_idx, y_idx, None, None, row_states, 24,
+                            );
+                            self.cached_smoother = Some((key.clone(), sm));
+                        }
+                    } else if want_smoother
+                        && self
+                            .cached_smoother
+                            .as_ref()
+                            .map(|(k, _)| k != &key)
+                            .unwrap_or(true)
+                    {
+                        let sm = compute_columnar_smoother(
+                            table, x_idx, y_idx, None, None, row_states, 24,
+                        );
+                        self.cached_smoother = Some((key.clone(), sm));
+                    }
+
+                    let smoother_pts: &[(f64, f64)] = if want_smoother {
+                        self.cached_smoother
+                            .as_ref()
+                            .filter(|(k, _)| k == &key)
+                            .map(|(_, pts)| pts.as_slice())
+                            .unwrap_or(&[])
+                    } else {
+                        &[]
+                    };
+                    let mut overlays: Vec<crate::gpu_plot::OverlayLine<'_>> = Vec::new();
+                    if smoother_pts.len() >= 2 {
+                        let width = if spec.layer == crate::report::GraphLayer::Smooth {
+                            2.5
+                        } else {
+                            2.0
+                        };
+                        overlays.push((smoother_pts, SELECT_COLOR, width));
+                    }
+
+                    let resp = self.gpu_canvas.show(
+                        ui,
+                        ui.id().with("gb_gpu_scatter_primary"),
+                        egui::vec2(canvas_w, canvas_h.max(170.0)),
+                        &x_name,
+                        &y_name,
+                        &overlays,
+                        &overlay_labels,
+                    );
+                    let r = resp.plot_rect;
+                    self.last_plot_rect = Some([r.min.x, r.min.y, r.width(), r.height()]);
+                    if let Some(rect) = resp.brushed_rect {
+                        let rs = std::sync::Arc::make_mut(row_states);
+                        apply_columnar_brush(table, x_idx, y_idx, None, None, &rect, rs);
+                        *selection = rs.to_selection_set(table.ids());
+                        return true;
+                    } else if resp.cleared_selection {
+                        std::sync::Arc::make_mut(row_states).clear_selected();
+                        *selection = SelectionSet::new();
+                        return true;
+                    }
+                    false
+                } else {
+                    while self.facet_canvases.len() < wrap_levels.len() {
+                        self.facet_canvases.push(GpuScatterCanvas::new());
+                    }
+                    let facet_w = ((canvas_w - 12.0) * 0.5).max(180.0);
+                    let n_rows = wrap_levels.len().div_ceil(2);
+                    let facet_h = ((canvas_h / n_rows.max(1) as f32) - 24.0).max(170.0);
+                    let mut pending_brush: Option<(Option<String>, BrushRect)> = None;
+                    let mut pending_clear = false;
+
+                    for r in 0..n_rows {
+                        ui.horizontal(|ui| {
+                            for c in 0..2 {
+                                let idx = r * 2 + c;
+                                if idx >= wrap_levels.len() {
+                                    continue;
+                                }
+                                let level = wrap_levels[idx].clone();
+                                ui.vertical(|ui| {
+                                    ui.weak(format!(
+                                        "Wrap: {}",
+                                        level.as_deref().unwrap_or("(all)")
+                                    ));
+                                    let key = GpuPlotKey {
+                                        dataset_version,
+                                        x_col: x_name.clone(),
+                                        y_col: y_name.clone(),
+                                        color_col: spec.color_col.clone(),
+                                        wrap_level: level.clone(),
+                                        state_gen: row_states.generation(),
+                                    };
+                                    let canvas = &mut self.facet_canvases[idx];
+                                    if canvas.needs_upload(&key) {
+                                        let need_preview = !canvas.telemetry().gpu_active;
+                                        let payload = build_columnar_gpu_payload(
+                                            table,
+                                            x_idx,
+                                            y_idx,
+                                            color_idx,
+                                            wrap_idx,
+                                            level.as_deref(),
+                                            row_states,
+                                            base_rgb,
+                                            sel_rgb,
+                                            dark,
+                                            need_preview,
+                                        );
+                                        canvas.stage_payload(key, payload);
+                                    }
+                                    let resp = canvas.show(
+                                        ui,
+                                        ui.id().with(("gb_gpu_scatter_facet", idx)),
+                                        egui::vec2(facet_w, facet_h),
+                                        &x_name,
+                                        &y_name,
+                                        &[],
+                                        &[],
+                                    );
+                                    if idx == 0 {
+                                        let r = resp.plot_rect;
+                                        self.last_plot_rect =
+                                            Some([r.min.x, r.min.y, r.width(), r.height()]);
+                                    }
+                                    if let Some(rect) = resp.brushed_rect {
+                                        pending_brush = Some((level, rect));
+                                    } else if resp.cleared_selection {
+                                        pending_clear = true;
+                                    }
+                                });
+                            }
+                        });
+                    }
+                    if let Some((lvl, rect)) = pending_brush {
+                        let rs = std::sync::Arc::make_mut(row_states);
+                        apply_columnar_brush(
+                            table,
+                            x_idx,
+                            y_idx,
+                            wrap_idx,
+                            lvl.as_deref(),
+                            &rect,
+                            rs,
+                        );
+                        *selection = rs.to_selection_set(table.ids());
+                        return true;
+                    } else if pending_clear {
+                        std::sync::Arc::make_mut(row_states).clear_selected();
+                        *selection = SelectionSet::new();
+                        return true;
+                    }
+                    false
+                }
+            }
+            crate::report::GraphLayer::Line => {
+                let pixel_w = (canvas_w.round() as usize).clamp(64, 4096);
+                let cache_key = (
+                    dataset_version,
+                    x_name.clone(),
+                    y_name.clone(),
+                    row_states.generation(),
+                    pixel_w,
+                );
+                let needs_recompute = self
+                    .cached_m4_line
+                    .as_ref()
+                    .map(|(k, _)| k != &cache_key)
+                    .unwrap_or(true);
+                if needs_recompute {
+                    let decimated = if row_states.hidden_count() == 0
+                        && let (Some(xs), Some(ys)) = (
+                            table.f64_slice_if_dense(x_idx),
+                            table.f64_slice_if_dense(y_idx),
+                        )
+                    {
+                        leap_plot::lod::decimate_line_m4_slices(xs, ys, pixel_w)
+                    } else {
+                        let hidden_opt = if row_states.hidden_count() > 0 {
+                            Some(row_states.hidden_words())
+                        } else {
+                            None
+                        };
+                        let mut pts = Vec::new();
+                        table.for_each_finite_xy(x_idx, y_idx, hidden_opt, |_, x, y| {
+                            pts.push([x, y]);
+                        });
+                        leap_plot::lod::decimate_line_m4(&pts, pixel_w)
+                    };
+                    self.cached_m4_line = Some((cache_key, decimated));
+                }
+                let series = self
+                    .cached_m4_line
+                    .as_ref()
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                let resp = Plot::new("builder_canvas_m4_line")
+                    .width(canvas_w)
+                    .height(canvas_h.max(170.0))
+                    .x_axis_label(x_name)
+                    .y_axis_label(y_name)
+                    .show(ui, |plot_ui| {
+                        if !series.is_empty() {
+                            plot_ui.line(Line::new(series).stroke(Stroke::new(2.0_f32, line_color)));
+                        }
+                    });
+                let r = resp.response.rect;
+                self.last_plot_rect = Some([r.min.x, r.min.y, r.width(), r.height()]);
+                false
+            }
+            crate::report::GraphLayer::Histogram => {
+                let hist_key = (dataset_version, y_name.clone(), 12usize, row_states.generation());
+                let needs_rebin = self
+                    .cached_hist
+                    .as_ref()
+                    .map(|(k, _)| k != &hist_key)
+                    .unwrap_or(true);
+                if needs_rebin {
+                    let bins = histogram_bins_columnar(table, y_idx, row_states, 12, true);
+                    self.cached_hist = Some((hist_key, bins));
+                }
+                let bins = self
+                    .cached_hist
+                    .as_ref()
+                    .map(|(_, b)| b.as_slice())
+                    .unwrap_or(&[]);
+                let width = if bins.len() > 1 {
+                    bins.iter().map(|b| b.width()).fold(f64::INFINITY, f64::min) * 0.9
+                } else {
+                    1.0
+                };
+                let resp = Plot::new("builder_canvas_hist_columnar")
+                    .width(canvas_w)
+                    .height(canvas_h.max(170.0))
+                    .x_axis_label(y_name)
+                    .y_axis_label("Count")
+                    .show(ui, |plot_ui| {
+                        let bg: Vec<Bar> = bins
+                            .iter()
+                            .filter(|b| b.total > 0)
+                            .map(|b| {
+                                Bar::new((b.x_start + b.x_end) / 2.0, b.total as f64)
+                                    .width(width)
+                                    .fill(HISTOGRAM_COLOR)
+                                    .stroke(egui::Stroke::NONE)
+                                    .name("all")
+                            })
+                            .collect();
+                        let sel_bars: Vec<Bar> = bins
+                            .iter()
+                            .filter(|b| b.selected > 0)
+                            .map(|b| {
+                                Bar::new((b.x_start + b.x_end) / 2.0, b.selected as f64)
+                                    .width(width)
+                                    .fill(HISTOGRAM_SELECT_COLOR)
+                                    .stroke(egui::Stroke::NONE)
+                                    .name("selected")
+                            })
+                            .collect();
+                        if !bg.is_empty() {
+                            plot_ui.bar_chart(BarChart::new(bg).name("Background histogram"));
+                        }
+                        if !sel_bars.is_empty() {
+                            plot_ui.bar_chart(BarChart::new(sel_bars).name("Selected records"));
+                        }
+                    });
+                let r = resp.response.rect;
+                self.last_plot_rect = Some([r.min.x, r.min.y, r.width(), r.height()]);
+                false
+            }
+            crate::report::GraphLayer::Box | crate::report::GraphLayer::Bar => {
+                let cat_key = (
+                    dataset_version,
+                    x_name.clone(),
+                    y_name.clone(),
+                    row_states.generation(),
+                );
+                let needs_recompute = self
+                    .cached_cat_stats
+                    .as_ref()
+                    .map(|(k, _)| k != &cat_key)
+                    .unwrap_or(true);
+                if needs_recompute {
+                    let stats = compute_columnar_cat_stats(table, x_idx, y_idx, row_states, 64);
+                    self.cached_cat_stats = Some((cat_key, stats));
+                }
+                let stats = self
+                    .cached_cat_stats
+                    .as_ref()
+                    .map(|(_, s)| s.as_slice())
+                    .unwrap_or(&[]);
+                let cat_fill = if dark {
+                    Color32::from_rgb(0x8f, 0x6f, 0xd8)
+                } else {
+                    Color32::from_rgb(0x7b, 0x61, 0xff)
+                };
+                let bar_fill = Color32::from_rgb(0x5b, 0x7d, 0x9e);
+                let resp = Plot::new("builder_canvas_cat_columnar")
+                    .width(canvas_w)
+                    .height(canvas_h.max(170.0))
+                    .x_axis_label(x_name)
+                    .y_axis_label(y_name)
+                    .show(ui, |plot_ui| {
+                        if spec.layer == crate::report::GraphLayer::Box {
+                            let elems: Vec<BoxElem> = stats
+                                .iter()
+                                .map(|s| {
+                                    BoxElem::new(s.x, BoxSpread::new(s.min, s.q1, s.med, s.q3, s.max))
+                                        .vertical()
+                                        .fill(cat_fill.linear_multiply(0.35))
+                                        .stroke(Stroke::new(1.5_f32, cat_fill))
+                                })
+                                .collect();
+                            if !elems.is_empty() {
+                                plot_ui.box_plot(BoxPlot::new(elems).name("Box"));
+                            }
+                        } else {
+                            let bars: Vec<Bar> = stats
+                                .iter()
+                                .map(|s| bar_chart_bar(s.x, s.mean, bar_fill, "Mean"))
+                                .collect();
+                            if !bars.is_empty() {
+                                plot_ui.bar_chart(BarChart::new(bars).name("Mean"));
+                            }
+                        }
+                    });
+                let r = resp.response.rect;
+                self.last_plot_rect = Some([r.min.x, r.min.y, r.width(), r.height()]);
+                false
+            }
+        }
+    }
+
+    /// Zero-copy columnar render path for the Interactive Graph Builder.
+    ///
+    /// Uses [`GpuScatterCanvas`] with persistent VBO caching for scatter/smooth
+    /// plots when `table.row_count() >= GPU_SCATTER_THRESHOLD`, M4 line decimation
+    /// for large line plots, and cached columnar histograms/box/bar summaries.
+    /// Small datasets (`< GPU_SCATTER_THRESHOLD`) run the classic `egui_plot` path.
+    pub fn render_window_contents_columnar(
+        &mut self,
+        ui: &mut egui::Ui,
+        panel: &mut crate::report::GraphBuilderPanel,
+        table: &ColumnarTable,
+        dataset_version: u64,
+        row_states: &mut CompactRowStates,
+        selection: &mut leap_core::SelectionSet,
+    ) {
+        self.render_toolbar(ui, panel);
+        ui.separator();
+
+        let total_w = ui.available_width();
+        let total_h = ui.available_height();
+        let left_w = 178.0_f32;
+        let right_zones_w = 165.0_f32;
+        let canvas_w = (total_w - left_w - right_zones_w - 32.0).max(280.0);
+        let canvas_h = (total_h - 68.0).max(240.0);
+        let columns = table.columns();
+
+        ui.horizontal_top(|ui| {
+            self.render_columns_palette(ui, panel, columns, left_w, total_h);
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.set_min_width(canvas_w);
+                ui.set_max_width(canvas_w);
+                ui.horizontal(|ui| {
+                    self.drop_zone(ui, panel, BuilderRole::Y);
+                });
+                self.render_canvas_columnar(
+                    ui,
+                    panel,
+                    table,
+                    dataset_version,
+                    row_states,
+                    selection,
+                    canvas_w,
+                    canvas_h,
+                );
+                ui.horizontal(|ui| {
+                    self.drop_zone(ui, panel, BuilderRole::X);
+                });
+                if let Some(msg) = self.status_message.clone() {
+                    ui.weak(msg);
+                }
+            });
+            ui.separator();
+            self.render_right_roles(ui, panel, right_zones_w);
+        });
+    }
+
+    fn render_toolbar(&mut self, ui: &mut egui::Ui, panel: &mut crate::report::GraphBuilderPanel) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Layers");
+            for layer in crate::report::GraphLayer::ALL {
+                if ui.selectable_label(panel.layer == layer, layer.label()).clicked() {
+                    panel.set_layer(layer);
+                }
+            }
+            ui.separator();
+            ui.checkbox(&mut self.show_smoother, "Smoother");
+            if ui.button("Reset").clicked() {
+                self.on_reset(panel);
+            }
+            if ui.button("Save Script to Table").clicked() {
+                self.on_save_script();
+            }
+            if ui.button("Export SVG").clicked() {
+                self.on_export_svg();
+            }
+            if ui.button("Export PNG").clicked() {
+                self.on_export_png();
+            }
+            if ui.button("Export...").clicked() {
+                self.on_export_dialog();
+            }
+            if !self.is_fullscreen {
+                let dock_label = if self.is_detached { "Dock" } else { "Pop Out" };
+                if ui
+                    .button(dock_label)
+                    .on_hover_text("Toggle between movable native OS window and docked window")
+                    .clicked()
+                {
+                    self.on_toggle_detached();
+                }
+            }
+            let fs_label = if self.is_fullscreen {
+                "Restore (Esc)"
+            } else {
+                "Fullscreen (F11)"
+            };
+            if ui.button(fs_label).clicked() {
+                self.on_toggle_fullscreen();
+            }
+            if !self.is_fullscreen && ui.button("Close").clicked() {
+                self.on_close();
+            }
+        });
+    }
+
+    fn render_columns_palette(
+        &mut self,
+        ui: &mut egui::Ui,
+        panel: &mut crate::report::GraphBuilderPanel,
+        columns: &[leap_core::ColumnMeta],
+        left_w: f32,
+        total_h: f32,
+    ) {
+        ui.vertical(|ui| {
+            ui.set_min_width(left_w);
+            ui.set_max_width(left_w);
+            ui.strong("Columns");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .desired_width(left_w - 8.0)
+                    .hint_text("Search"),
+            );
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_salt("gb_columns_scroll")
+                .auto_shrink([false, false])
+                .max_height((total_h - 56.0).max(260.0))
+                .show(ui, |ui| {
+                    let query = self.search.to_lowercase();
+                    for col in columns {
+                        if !query.is_empty() && !col.name.to_lowercase().contains(&query) {
+                            continue;
+                        }
+                        let swatch_color = match col.modeling_type {
+                            leap_core::ModelingType::Continuous => Color32::from_rgb(0x2a, 0x9d, 0x8f),
+                            leap_core::ModelingType::Ordinal => Color32::from_rgb(0xe9, 0xa1, 0x3b),
+                            leap_core::ModelingType::Nominal => Color32::from_rgb(0x7b, 0x61, 0xff),
+                        };
+                        ui.horizontal(|ui| {
+                            let (rect, _r) =
+                                ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 4.5, swatch_color);
+                            if ui.button(&col.name).clicked() {
+                                self.assign_column(panel, col.name.clone());
+                            }
+                        });
+                    }
+                });
+        });
+    }
+
+    fn render_right_roles(
+        &mut self,
+        ui: &mut egui::Ui,
+        panel: &mut crate::report::GraphBuilderPanel,
+        right_zones_w: f32,
+    ) {
+        ui.vertical(|ui| {
+            ui.set_min_width(right_zones_w);
+            ui.strong("Roles");
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                self.drop_zone(ui, panel, BuilderRole::Color);
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                self.drop_zone(ui, panel, BuilderRole::Wrap);
+            });
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_canvas_columnar(
+        &mut self,
+        ui: &mut egui::Ui,
+        panel: &mut crate::report::GraphBuilderPanel,
+        table: &ColumnarTable,
+        dataset_version: u64,
+        row_states: &mut CompactRowStates,
+        selection: &mut leap_core::SelectionSet,
+        canvas_w: f32,
+        canvas_h: f32,
+    ) {
+        let spec = panel.build_spec();
+        if !spec.is_valid() {
+            ui.weak("Assign X and Y columns to complete the spec");
+            return;
+        }
+        let Some(x_name) = spec.x_col.clone() else { return };
+        let Some(y_name) = spec.y_col.clone() else { return };
+        let Some(x_idx) = table.column_index(&x_name) else {
+            ui.weak(format!("Column {x_name:?} not found in table"));
+            return;
+        };
+        let Some(y_idx) = table.column_index(&y_name) else {
+            ui.weak(format!("Column {y_name:?} not found in table"));
+            return;
+        };
+
+        // Small datasets (< 5,000 rows): keep exact existing egui_plot path.
+        if table.row_count() < leap_plot::lod::GPU_SCATTER_THRESHOLD {
+            let points = builder_prep_columnar(panel, table, row_states);
+            let wrap_levels = builder_distinct_wrap_levels(&points);
+            let dark = ui.visuals().dark_mode;
+            let line_color = if dark {
+                Color32::from_rgb(0xe0, 0xe4, 0xea)
+            } else {
+                Color32::from_rgb(0x3c, 0x42, 0x4b)
+            };
+            let faint_color = if dark {
+                Color32::from_rgb(0x6b, 0x74, 0x80)
+            } else {
+                Color32::from_rgb(0x9a, 0xa3, 0xaf)
+            };
+            let group_colors = builder_group_colors(&points);
+            let color_keys: Vec<String> = group_colors.iter().map(|(k, _)| k.clone()).collect();
+            let prev_sel = selection.clone();
+
+            if wrap_levels.len() <= 1 {
+                self.render_one_plot(
+                    ui,
+                    panel,
+                    &points,
+                    0,
+                    dark,
+                    line_color,
+                    faint_color,
+                    selection,
+                    spec.layer,
+                    &color_keys,
+                    &group_colors,
+                    canvas_w,
+                    canvas_h,
+                );
+            } else {
+                let facet_w = ((canvas_w - 12.0) * 0.5).max(180.0);
+                let row_count = wrap_levels.len().div_ceil(2);
+                let facet_h = ((canvas_h / row_count.max(1) as f32) - 24.0).max(170.0);
+                for r in 0..row_count {
+                    ui.horizontal(|ui| {
+                        for c in 0..2 {
+                            let idx = r * 2 + c;
+                            if idx < wrap_levels.len() {
+                                let level = wrap_levels[idx].clone();
+                                ui.vertical(|ui| {
+                                    ui.weak(format!(
+                                        "Wrap: {}",
+                                        level.clone().unwrap_or_else(|| "(all)".into())
+                                    ));
+                                    let facet: Vec<BuilderPoint> = points
+                                        .iter()
+                                        .filter(|p| p.wrap_key == level)
+                                        .cloned()
+                                        .collect();
+                                    self.render_one_plot(
+                                        ui,
+                                        panel,
+                                        &facet,
+                                        idx,
+                                        dark,
+                                        line_color,
+                                        faint_color,
+                                        selection,
+                                        spec.layer,
+                                        &color_keys,
+                                        &group_colors,
+                                        facet_w,
+                                        facet_h,
+                                    );
+                                });
+                            }
+                        }
+                    });
+                }
+            }
+            if *selection != prev_sel {
+                row_states.apply_selection_set(selection, table.ids());
+            }
+            return;
+        }
+
+        // Large datasets (>= 5,000 rows): GPU scatter / M4 line / cached columnar binning.
+        let dark = ui.visuals().dark_mode;
+        let color_idx = spec.color_col.as_deref().and_then(|n| table.column_index(n));
+        let wrap_idx = spec.wrap_col.as_deref().and_then(|n| table.column_index(n));
+        let line_color = if dark {
+            Color32::from_rgb(0xe0, 0xe4, 0xea)
+        } else {
+            Color32::from_rgb(0x3c, 0x42, 0x4b)
+        };
+
+        match spec.layer {
+            crate::report::GraphLayer::Scatter | crate::report::GraphLayer::Smooth => {
+                let want_smoother =
+                    spec.layer == crate::report::GraphLayer::Smooth || self.show_smoother;
+                let base_color = if spec.layer == crate::report::GraphLayer::Smooth {
+                    if dark {
+                        Color32::from_rgb(0x6b, 0x74, 0x80)
+                    } else {
+                        Color32::from_rgb(0x9a, 0xa3, 0xaf)
+                    }
+                } else {
+                    Color32::from_rgb(0x5b, 0x7d, 0x9e)
+                };
+                let base_rgb = [base_color.r(), base_color.g(), base_color.b()];
+                let sel_rgb = [SELECT_COLOR.r(), SELECT_COLOR.g(), SELECT_COLOR.b()];
+
+                // Collect distinct wrap levels (up to BUILD_MAX_WRAP_LEVELS) if Wrap is assigned.
+                let wrap_levels: Vec<Option<String>> = if let Some(wi) = wrap_idx {
+                    let mut levels: Vec<String> = Vec::new();
+                    let sample_stride = (table.row_count() / 20_000).max(1);
+                    let mut row_i = 0usize;
+                    while row_i < table.row_count() && levels.len() < BUILD_MAX_WRAP_LEVELS {
+                        if let Some(lbl) = table.cell_text(row_i, wi) {
+                            if !levels.contains(&lbl) {
+                                levels.push(lbl);
+                            }
+                        }
+                        row_i += sample_stride;
+                    }
+                    if levels.len() <= 1 {
+                        vec![None]
+                    } else {
+                        levels.into_iter().map(Some).collect()
+                    }
+                } else {
+                    vec![None]
+                };
+
+                // Collect up to 200 labeled point overlays in O(N/64 + |labeled|).
+                let overlay_labels = collect_labeled_overlays(table, x_idx, y_idx, row_states, 200);
+
+                if wrap_levels.len() <= 1 {
+                    let key = GpuPlotKey {
+                        dataset_version,
+                        x_col: x_name.clone(),
+                        y_col: y_name.clone(),
+                        color_col: spec.color_col.clone(),
+                        wrap_level: None,
+                        state_gen: row_states.generation(),
+                    };
+                    if self.gpu_canvas.needs_upload(&key) {
+                        let need_preview = !self.gpu_canvas.telemetry().gpu_active;
+                        let payload = build_columnar_gpu_payload(
+                            table,
+                            x_idx,
+                            y_idx,
+                            color_idx,
+                            None,
+                            None,
+                            row_states,
+                            base_rgb,
+                            sel_rgb,
+                            dark,
+                            need_preview,
+                        );
+                        self.gpu_canvas.stage_payload(key.clone(), payload);
+                        if want_smoother {
+                            let sm = compute_columnar_smoother(
+                                table, x_idx, y_idx, None, None, row_states, 24,
+                            );
+                            self.cached_smoother = Some((key.clone(), sm));
+                        }
+                    } else if want_smoother
+                        && self
+                            .cached_smoother
+                            .as_ref()
+                            .map(|(k, _)| k != &key)
+                            .unwrap_or(true)
+                    {
+                        let sm = compute_columnar_smoother(
+                            table, x_idx, y_idx, None, None, row_states, 24,
+                        );
+                        self.cached_smoother = Some((key.clone(), sm));
+                    }
+
+                    let smoother_pts: &[(f64, f64)] = if want_smoother {
+                        self.cached_smoother
+                            .as_ref()
+                            .filter(|(k, _)| k == &key)
+                            .map(|(_, pts)| pts.as_slice())
+                            .unwrap_or(&[])
+                    } else {
+                        &[]
+                    };
+                    let mut overlays: Vec<crate::gpu_plot::OverlayLine<'_>> = Vec::new();
+                    if smoother_pts.len() >= 2 {
+                        let width = if spec.layer == crate::report::GraphLayer::Smooth {
+                            2.5
+                        } else {
+                            2.0
+                        };
+                        overlays.push((smoother_pts, SELECT_COLOR, width));
+                    }
+
+                    let resp = self.gpu_canvas.show(
+                        ui,
+                        ui.id().with("gb_gpu_scatter_primary"),
+                        egui::vec2(canvas_w, canvas_h.max(170.0)),
+                        &x_name,
+                        &y_name,
+                        &overlays,
+                        &overlay_labels,
+                    );
+                    let r = resp.plot_rect;
+                    self.last_plot_rect = Some([r.min.x, r.min.y, r.width(), r.height()]);
+                    if let Some(rect) = resp.brushed_rect {
+                        apply_columnar_brush(table, x_idx, y_idx, None, None, &rect, row_states);
+                        *selection = row_states.to_selection_set(table.ids());
+                    } else if resp.cleared_selection {
+                        row_states.clear_selected();
+                        *selection = SelectionSet::new();
+                    }
+                } else {
+                    while self.facet_canvases.len() < wrap_levels.len() {
+                        self.facet_canvases.push(GpuScatterCanvas::new());
+                    }
+                    let facet_w = ((canvas_w - 12.0) * 0.5).max(180.0);
+                    let n_rows = wrap_levels.len().div_ceil(2);
+                    let facet_h = ((canvas_h / n_rows.max(1) as f32) - 24.0).max(170.0);
+                    let mut pending_brush: Option<(Option<String>, BrushRect)> = None;
+                    let mut pending_clear = false;
+
+                    for r in 0..n_rows {
+                        ui.horizontal(|ui| {
+                            for c in 0..2 {
+                                let idx = r * 2 + c;
+                                if idx >= wrap_levels.len() {
+                                    continue;
+                                }
+                                let level = wrap_levels[idx].clone();
+                                ui.vertical(|ui| {
+                                    ui.weak(format!(
+                                        "Wrap: {}",
+                                        level.as_deref().unwrap_or("(all)")
+                                    ));
+                                    let key = GpuPlotKey {
+                                        dataset_version,
+                                        x_col: x_name.clone(),
+                                        y_col: y_name.clone(),
+                                        color_col: spec.color_col.clone(),
+                                        wrap_level: level.clone(),
+                                        state_gen: row_states.generation(),
+                                    };
+                                    let canvas = &mut self.facet_canvases[idx];
+                                    if canvas.needs_upload(&key) {
+                                        let need_preview = !canvas.telemetry().gpu_active;
+                                        let payload = build_columnar_gpu_payload(
+                                            table,
+                                            x_idx,
+                                            y_idx,
+                                            color_idx,
+                                            wrap_idx,
+                                            level.as_deref(),
+                                            row_states,
+                                            base_rgb,
+                                            sel_rgb,
+                                            dark,
+                                            need_preview,
+                                        );
+                                        canvas.stage_payload(key, payload);
+                                    }
+                                    let resp = canvas.show(
+                                        ui,
+                                        ui.id().with(("gb_gpu_scatter_facet", idx)),
+                                        egui::vec2(facet_w, facet_h),
+                                        &x_name,
+                                        &y_name,
+                                        &[],
+                                        &[],
+                                    );
+                                    if idx == 0 {
+                                        let r = resp.plot_rect;
+                                        self.last_plot_rect =
+                                            Some([r.min.x, r.min.y, r.width(), r.height()]);
+                                    }
+                                    if let Some(rect) = resp.brushed_rect {
+                                        pending_brush = Some((level, rect));
+                                    } else if resp.cleared_selection {
+                                        pending_clear = true;
+                                    }
+                                });
+                            }
+                        });
+                    }
+                    if let Some((lvl, rect)) = pending_brush {
+                        apply_columnar_brush(
+                            table,
+                            x_idx,
+                            y_idx,
+                            wrap_idx,
+                            lvl.as_deref(),
+                            &rect,
+                            row_states,
+                        );
+                        *selection = row_states.to_selection_set(table.ids());
+                    } else if pending_clear {
+                        row_states.clear_selected();
+                        *selection = SelectionSet::new();
+                    }
+                }
+            }
+            crate::report::GraphLayer::Line => {
+                let pixel_w = (canvas_w.round() as usize).clamp(64, 4096);
+                let cache_key = (
+                    dataset_version,
+                    x_name.clone(),
+                    y_name.clone(),
+                    row_states.generation(),
+                    pixel_w,
+                );
+                let needs_recompute = self
+                    .cached_m4_line
+                    .as_ref()
+                    .map(|(k, _)| k != &cache_key)
+                    .unwrap_or(true);
+                if needs_recompute {
+                    let decimated = if row_states.hidden_count() == 0
+                        && let (Some(xs), Some(ys)) = (
+                            table.f64_slice_if_dense(x_idx),
+                            table.f64_slice_if_dense(y_idx),
+                        )
+                    {
+                        leap_plot::lod::decimate_line_m4_slices(xs, ys, pixel_w)
+                    } else {
+                        let hidden_opt = if row_states.hidden_count() > 0 {
+                            Some(row_states.hidden_words())
+                        } else {
+                            None
+                        };
+                        let mut pts = Vec::new();
+                        table.for_each_finite_xy(x_idx, y_idx, hidden_opt, |_, x, y| {
+                            pts.push([x, y]);
+                        });
+                        leap_plot::lod::decimate_line_m4(&pts, pixel_w)
+                    };
+                    self.cached_m4_line = Some((cache_key, decimated));
+                }
+                let series = self
+                    .cached_m4_line
+                    .as_ref()
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                let resp = Plot::new("builder_canvas_m4_line")
+                    .width(canvas_w)
+                    .height(canvas_h.max(170.0))
+                    .x_axis_label(x_name)
+                    .y_axis_label(y_name)
+                    .show(ui, |plot_ui| {
+                        if !series.is_empty() {
+                            plot_ui.line(Line::new(series).stroke(Stroke::new(2.0_f32, line_color)));
+                        }
+                    });
+                let r = resp.response.rect;
+                self.last_plot_rect = Some([r.min.x, r.min.y, r.width(), r.height()]);
+            }
+            crate::report::GraphLayer::Histogram => {
+                let hist_key = (dataset_version, y_name.clone(), 12usize, row_states.generation());
+                let needs_rebin = self
+                    .cached_hist
+                    .as_ref()
+                    .map(|(k, _)| k != &hist_key)
+                    .unwrap_or(true);
+                if needs_rebin {
+                    let bins = histogram_bins_columnar(table, y_idx, row_states, 12, true);
+                    self.cached_hist = Some((hist_key, bins));
+                }
+                let bins = self
+                    .cached_hist
+                    .as_ref()
+                    .map(|(_, b)| b.as_slice())
+                    .unwrap_or(&[]);
+                let width = if bins.len() > 1 {
+                    bins.iter().map(|b| b.width()).fold(f64::INFINITY, f64::min) * 0.9
+                } else {
+                    1.0
+                };
+                let resp = Plot::new("builder_canvas_hist_columnar")
+                    .width(canvas_w)
+                    .height(canvas_h.max(170.0))
+                    .x_axis_label(y_name)
+                    .y_axis_label("Count")
+                    .show(ui, |plot_ui| {
+                        let bg: Vec<Bar> = bins
+                            .iter()
+                            .filter(|b| b.total > 0)
+                            .map(|b| {
+                                Bar::new((b.x_start + b.x_end) / 2.0, b.total as f64)
+                                    .width(width)
+                                    .fill(HISTOGRAM_COLOR)
+                                    .stroke(egui::Stroke::NONE)
+                                    .name("all")
+                            })
+                            .collect();
+                        let sel_bars: Vec<Bar> = bins
+                            .iter()
+                            .filter(|b| b.selected > 0)
+                            .map(|b| {
+                                Bar::new((b.x_start + b.x_end) / 2.0, b.selected as f64)
+                                    .width(width)
+                                    .fill(HISTOGRAM_SELECT_COLOR)
+                                    .stroke(egui::Stroke::NONE)
+                                    .name("selected")
+                            })
+                            .collect();
+                        if !bg.is_empty() {
+                            plot_ui.bar_chart(BarChart::new(bg).name("Background histogram"));
+                        }
+                        if !sel_bars.is_empty() {
+                            plot_ui.bar_chart(BarChart::new(sel_bars).name("Selected records"));
+                        }
+                    });
+                let r = resp.response.rect;
+                self.last_plot_rect = Some([r.min.x, r.min.y, r.width(), r.height()]);
+            }
+            crate::report::GraphLayer::Box | crate::report::GraphLayer::Bar => {
+                let cat_key = (
+                    dataset_version,
+                    x_name.clone(),
+                    y_name.clone(),
+                    row_states.generation(),
+                );
+                let needs_recompute = self
+                    .cached_cat_stats
+                    .as_ref()
+                    .map(|(k, _)| k != &cat_key)
+                    .unwrap_or(true);
+                if needs_recompute {
+                    let stats = compute_columnar_cat_stats(table, x_idx, y_idx, row_states, 64);
+                    self.cached_cat_stats = Some((cat_key, stats));
+                }
+                let stats = self
+                    .cached_cat_stats
+                    .as_ref()
+                    .map(|(_, s)| s.as_slice())
+                    .unwrap_or(&[]);
+                let cat_fill = if dark {
+                    Color32::from_rgb(0x8f, 0x6f, 0xd8)
+                } else {
+                    Color32::from_rgb(0x7b, 0x61, 0xff)
+                };
+                let bar_fill = Color32::from_rgb(0x5b, 0x7d, 0x9e);
+                let resp = Plot::new("builder_canvas_cat_columnar")
+                    .width(canvas_w)
+                    .height(canvas_h.max(170.0))
+                    .x_axis_label(x_name)
+                    .y_axis_label(y_name)
+                    .show(ui, |plot_ui| {
+                        if spec.layer == crate::report::GraphLayer::Box {
+                            let elems: Vec<BoxElem> = stats
+                                .iter()
+                                .map(|s| {
+                                    BoxElem::new(s.x, BoxSpread::new(s.min, s.q1, s.med, s.q3, s.max))
+                                        .vertical()
+                                        .fill(cat_fill.linear_multiply(0.35))
+                                        .stroke(Stroke::new(1.5_f32, cat_fill))
+                                })
+                                .collect();
+                            if !elems.is_empty() {
+                                plot_ui.box_plot(BoxPlot::new(elems).name("Box"));
+                            }
+                        } else {
+                            let bars: Vec<Bar> = stats
+                                .iter()
+                                .map(|s| bar_chart_bar(s.x, s.mean, bar_fill, "Mean"))
+                                .collect();
+                            if !bars.is_empty() {
+                                plot_ui.bar_chart(BarChart::new(bars).name("Mean"));
+                            }
+                        }
+                    });
+                let r = resp.response.rect;
+                self.last_plot_rect = Some([r.min.x, r.min.y, r.width(), r.height()]);
+            }
+        }
     }
 
     pub fn render_window_contents(
@@ -1489,6 +3556,163 @@ fn bar_chart_bar(x: f64, height: f64, fill: Color32, name: &str) -> egui_plot::B
         .fill(fill)
         .stroke(egui::Stroke::NONE)
         .name(name)
+}
+
+/// Extract render-ready [`BuilderPoint`]s directly from a [`ColumnarTable`] +
+/// [`CompactRowStates`] (intended for small tables `< GPU_SCATTER_THRESHOLD`).
+pub(crate) fn builder_prep_columnar(
+    panel: &crate::report::GraphBuilderPanel,
+    table: &ColumnarTable,
+    row_states: &CompactRowStates,
+) -> Vec<BuilderPoint> {
+    let Some(x_name) = panel.x_col.as_deref() else { return Vec::new() };
+    let Some(y_name) = panel.y_col.as_deref() else { return Vec::new() };
+    let Some(x_idx) = table.column_index(x_name) else { return Vec::new() };
+    let Some(y_idx) = table.column_index(y_name) else { return Vec::new() };
+    let color_idx = panel.color_col.as_deref().and_then(|n| table.column_index(n));
+    let wrap_idx = panel.wrap_col.as_deref().and_then(|n| table.column_index(n));
+    let ids = table.ids();
+    let hidden_opt = if row_states.hidden_count() > 0 {
+        Some(row_states.hidden_words())
+    } else {
+        None
+    };
+
+    let mut out = Vec::new();
+    table.for_each_finite_xy(x_idx, y_idx, hidden_opt, |row_i, x, y| {
+        let row_id = RowId(ids.get(row_i).copied().unwrap_or(row_i as u64));
+        let color_key = color_idx.and_then(|ci| table.cell_text(row_i, ci));
+        let wrap_key = wrap_idx.and_then(|wi| table.cell_text(row_i, wi));
+        let excluded = row_states.is_excluded(row_i);
+        let labeled = row_states.is_labeled(row_i);
+        out.push(BuilderPoint {
+            row_id,
+            x,
+            y,
+            color_key,
+            wrap_key,
+            excluded,
+            labeled,
+        });
+    });
+    out
+}
+
+/// Collect up to `max_labels` labeled point overlays via bitset `trailing_zeros()`.
+fn collect_labeled_overlays(
+    table: &ColumnarTable,
+    x_idx: usize,
+    y_idx: usize,
+    row_states: &CompactRowStates,
+    max_labels: usize,
+) -> Vec<((f64, f64), String)> {
+    let mut out = Vec::new();
+    if row_states.labeled_count() == 0 || max_labels == 0 {
+        return out;
+    }
+    let n = table.row_count().min(row_states.len());
+    let ids = table.ids();
+    for (w_idx, &word) in row_states.labeled_words().iter().enumerate() {
+        let mut w = word;
+        let base = w_idx << 6;
+        if base >= n || out.len() >= max_labels {
+            break;
+        }
+        while w != 0 && out.len() < max_labels {
+            let tz = w.trailing_zeros() as usize;
+            let row_i = base + tz;
+            w &= w - 1;
+            if row_i >= n || row_states.is_hidden(row_i) {
+                continue;
+            }
+            if let (Some(x), Some(y)) = (table.cell_f64(row_i, x_idx), table.cell_f64(row_i, y_idx))
+                && x.is_finite()
+                && y.is_finite()
+            {
+                let rid = ids.get(row_i).copied().unwrap_or(row_i as u64);
+                out.push(((x, y), RowId(rid).to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// Compute grouped per-category box/bar statistics directly from a [`ColumnarTable`].
+fn compute_columnar_cat_stats(
+    table: &ColumnarTable,
+    x_idx: usize,
+    y_idx: usize,
+    row_states: &CompactRowStates,
+    max_groups: usize,
+) -> Vec<CachedCatStat> {
+    let hidden_opt = if row_states.hidden_count() > 0 {
+        Some(row_states.hidden_words())
+    } else {
+        None
+    };
+    let has_excluded = row_states.excluded_count() > 0;
+    // Bucket continuous X into quantized keys (or exact discrete levels if <= max_groups).
+    let mut groups: std::collections::BTreeMap<i64, (f64, Vec<f64>)> = std::collections::BTreeMap::new();
+    let mut x_min = f64::INFINITY;
+    let mut x_max = f64::NEG_INFINITY;
+    table.for_each_finite_xy(x_idx, y_idx, hidden_opt, |row_i, x, _| {
+        if has_excluded && row_states.is_excluded(row_i) {
+            return;
+        }
+        if x < x_min {
+            x_min = x;
+        }
+        if x > x_max {
+            x_max = x;
+        }
+    });
+    if !x_min.is_finite() || !x_max.is_finite() {
+        return Vec::new();
+    }
+    let bin_w = if x_max > x_min {
+        (x_max - x_min) / (max_groups.max(1) as f64)
+    } else {
+        1.0
+    };
+    table.for_each_finite_xy(x_idx, y_idx, hidden_opt, |row_i, x, y| {
+        if has_excluded && row_states.is_excluded(row_i) {
+            return;
+        }
+        let bin = if x_max > x_min {
+            (((x - x_min) / bin_w).floor() as i64).clamp(0, (max_groups - 1) as i64)
+        } else {
+            0
+        };
+        let center = if x_max > x_min {
+            x_min + (bin as f64 + 0.5) * bin_w
+        } else {
+            x_min
+        };
+        groups.entry(bin).or_insert_with(|| (center, Vec::new())).1.push(y);
+    });
+    let mut out = Vec::with_capacity(groups.len());
+    for (_, (center, mut ys)) in groups {
+        if ys.is_empty() {
+            continue;
+        }
+        ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let min = ys[0];
+        let max = *ys.last().unwrap_or(&min);
+        let q1 = builder_percentile(&mut ys, 0.25);
+        let med = builder_percentile(&mut ys, 0.50);
+        let q3 = builder_percentile(&mut ys, 0.75);
+        let mean = ys.iter().sum::<f64>() / ys.len() as f64;
+        out.push(CachedCatStat {
+            x: center,
+            min,
+            q1,
+            med,
+            q3,
+            max,
+            mean,
+        });
+    }
+    out
 }
 
 #[cfg(test)]

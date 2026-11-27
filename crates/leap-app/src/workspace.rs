@@ -81,6 +81,7 @@ pub enum MenuAction {
     ColsCycleModelingType,
     ToggleSidebar,
     ToggleToolbar,
+    ToggleDetachedWindows,
     WindowTileReports,
     WindowToggleFullscreen,
     WindowCloseActive,
@@ -143,6 +144,7 @@ impl MenuAction {
             MenuAction::ColsCycleModelingType => "",
             MenuAction::ToggleSidebar => "Ctrl+B",
             MenuAction::ToggleToolbar => "",
+            MenuAction::ToggleDetachedWindows => "",
             MenuAction::WindowTileReports => "Ctrl+2",
             MenuAction::WindowToggleFullscreen => "F11",
             MenuAction::WindowCloseActive => "Ctrl+W",
@@ -209,6 +211,7 @@ impl MenuAction {
             | MenuAction::RowsClearLabels
             | MenuAction::ColsCycleModelingType
             | MenuAction::ToggleToolbar
+            | MenuAction::ToggleDetachedWindows
             // Undo/Redo are wired explicitly below so Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y
             // stay distinct and respect text-editor focus.
             | MenuAction::Undo
@@ -264,6 +267,7 @@ impl MenuAction {
             MenuAction::ColsCycleModelingType => "Cycle Modeling Type",
             MenuAction::ToggleSidebar => "Toggle Sidebar",
             MenuAction::ToggleToolbar => "Toggle Toolbar",
+            MenuAction::ToggleDetachedWindows => "Detach Child Windows (Native OS)",
             MenuAction::WindowTileReports => "Tile Open Windows",
             MenuAction::WindowToggleFullscreen => "Fullscreen Focus",
             MenuAction::WindowCloseActive => "Close Active Window",
@@ -296,6 +300,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_true_detached() -> bool {
+    true
+}
+
 /// Workspace-level configuration persisted in user preferences.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorkspaceConfig {
@@ -307,6 +315,8 @@ pub struct WorkspaceConfig {
     pub show_sidebar: bool,
     #[serde(default = "default_true")]
     pub show_toolbar: bool,
+    #[serde(default = "default_true_detached")]
+    pub detached_windows: bool,
 }
 
 impl WorkspaceConfig {
@@ -318,6 +328,7 @@ impl WorkspaceConfig {
             font_scale: 1.0,
             show_sidebar: true,
             show_toolbar: true,
+            detached_windows: true,
         }
     }
 
@@ -363,6 +374,10 @@ impl WorkspaceConfig {
 
     pub fn set_show_toolbar(&mut self, show: bool) {
         self.show_toolbar = show;
+    }
+
+    pub fn set_detached_windows(&mut self, detached: bool) {
+        self.detached_windows = detached;
     }
 
     /// Apply visuals for this config to an egui context (headless-safe).
@@ -680,6 +695,7 @@ pub const QUICK_SEARCH_ACTIONS: &[MenuAction] = &[
     MenuAction::WindowCloseAllReports,
     MenuAction::ToggleSidebar,
     MenuAction::ToggleToolbar,
+    MenuAction::ToggleDetachedWindows,
     MenuAction::SwitchProfile,
     MenuAction::CycleTheme,
     MenuAction::KeyboardShortcuts,
@@ -821,6 +837,17 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
 
         ui.menu_button("View", |ui| {
             render_menu_entries(ui, VIEW_MENU, config, &mut events);
+            ui.separator();
+            let mut detached = config.detached_windows;
+            if ui
+                .checkbox(&mut detached, "Detach Child Windows (Native OS)")
+                .on_hover_text("Open reports, Graph Builder, and engineering windows as movable native OS windows")
+                .changed()
+            {
+                config.set_detached_windows(detached);
+                events.push(MenuAction::ToggleDetachedWindows);
+                ui.close_menu();
+            }
             ui.separator();
             ui.menu_button(format!("Theme: {}", config.theme.label()), |ui| {
                 for mode in [
@@ -1003,6 +1030,7 @@ pub fn apply_event(config: &mut WorkspaceConfig, action: MenuAction) {
         MenuAction::ToggleHighContrast => config.toggle_high_contrast(),
         MenuAction::ToggleSidebar => config.set_show_sidebar(!config.show_sidebar),
         MenuAction::ToggleToolbar => config.set_show_toolbar(!config.show_toolbar),
+        MenuAction::ToggleDetachedWindows => config.set_detached_windows(!config.detached_windows),
         _ => {}
     }
 }

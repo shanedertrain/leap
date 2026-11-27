@@ -383,6 +383,11 @@ pub fn execute_ipc_command(
                     "profile": snap.profile,
                     "theme": app.workspace().theme,
                     "fullscreen": app.fullscreen_target(),
+                    "table_heap_bytes": snap.table_heap_bytes,
+                    "row_states_heap_bytes": snap.row_states_heap_bytes,
+                    "gpu_active": snap.gpu_active,
+                    "gpu_vram_bytes": snap.gpu_vram_bytes,
+                    "gpu_upload_ms": snap.gpu_upload_ms,
                 }),
             ));
             None
@@ -451,7 +456,7 @@ pub fn execute_ipc_command(
                     id,
                     json!({
                         "dataset_name": app.sidebar().dataset_name,
-                        "rows": app.rows().len(),
+                        "rows": app.row_count(),
                         "columns": app.columns().len(),
                     }),
                 ),
@@ -472,7 +477,7 @@ pub fn execute_ipc_command(
                     id,
                     json!({
                         "path": path,
-                        "rows": app.rows().len(),
+                        "rows": app.row_count(),
                         "columns": app.columns().len(),
                     }),
                 ),
@@ -488,7 +493,7 @@ pub fn execute_ipc_command(
                     id,
                     json!({
                         "path": path,
-                        "rows": app.rows().len(),
+                        "rows": app.row_count(),
                         "open_reports": app.open_report_count(),
                     }),
                 ),
@@ -875,13 +880,13 @@ pub fn execute_ipc_command(
 }
 
 fn row_state_counts_json(app: &LeapApp) -> Value {
-    let counts = app.sidebar().counts();
+    let rs = app.compact_row_states();
     json!({
-        "rows": app.rows().len(),
-        "selected": counts.selected.max(app.selection().len()),
-        "excluded": counts.excluded,
-        "hidden": app.row_states().iter().filter(|f| f.is_hidden()).count(),
-        "labeled": app.row_states().iter().filter(|f| f.is_labeled()).count(),
+        "rows": app.row_count(),
+        "selected": rs.selected_count().max(app.selection().len()),
+        "excluded": rs.excluded_count(),
+        "hidden": rs.hidden_count(),
+        "labeled": rs.labeled_count(),
     })
 }
 

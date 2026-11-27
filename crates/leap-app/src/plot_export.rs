@@ -23,7 +23,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::analysis::prediction_bands;
 use crate::bayes_panel::ConjugateMethod;
-use crate::plots::{builder_distinct_wrap_levels, builder_prep_rows, histogram_bins, BuilderPoint, ScatterPoint};
+use crate::plots::{
+    builder_distinct_wrap_levels, builder_prep_columnar, histogram_bins, histogram_bins_columnar,
+    BuilderPoint, ScatterPoint,
+};
 use crate::reliability_panel::{alt_predict, fit_life_test, km_curve, life_log_at_p_se, SurvivalObs};
 use crate::report::{GraphLayer, ReportVisual, ReportWindow};
 use crate::timeseries_panel::{acf, butterworth_lowpass, compute_forecast, pacf, spectral_summary};
@@ -272,12 +275,29 @@ fn axis_with_units(app: &LeapApp, col: &str) -> String {
 }
 
 fn hidden_row_ids(app: &LeapApp) -> HashSet<RowId> {
-    app.ids()
-        .iter()
-        .zip(app.row_states().iter())
-        .filter(|(_, st)| st.is_hidden())
-        .map(|(&rid, _)| RowId(rid))
-        .collect()
+    let mut hidden = HashSet::new();
+    let row_states = app.compact_row_states();
+    if row_states.hidden_count() == 0 {
+        return hidden;
+    }
+    let ids = app.ids();
+    let n = ids.len().min(row_states.len());
+    for (w_idx, &word) in row_states.hidden_words().iter().enumerate() {
+        let mut w = word;
+        let base = w_idx << 6;
+        if base >= n {
+            break;
+        }
+        while w != 0 {
+            let tz = w.trailing_zeros() as usize;
+            let idx = base + tz;
+            if idx < n {
+                hidden.insert(RowId(ids[idx]));
+            }
+            w &= w - 1;
+        }
+    }
+    hidden
 }
 
 fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
@@ -874,7 +894,24 @@ fn build_graph_builder_scene(app: &LeapApp, options: ExportOptions) -> Result<Pl
             "Graph Builder requires both X and Y columns assigned".into(),
         ));
     }
-    let points = builder_prep_rows(panel, app.columns(), app.rows(), app.ids(), app.row_states());
+    let table = app.table();
+    let row_states = app.compact_row_states();
+    let x_name = spec.x_col.as_deref().unwrap_or("x");
+    let y_name = spec.y_col.as_deref().unwrap_or("y");
+
+    // Fast columnar streaming path for large datasets (> DENSE_SCATTER_THRESHOLD)
+    // avoiding materializing millions of `BuilderPoint` structs.
+    if table.row_count() > leap_plot::lod::DENSE_SCATTER_THRESHOLD
+        && spec.wrap_col.is_none()
+        && matches!(
+            spec.layer,
+            GraphLayer::Scatter | GraphLayer::Smooth | GraphLayer::Line | GraphLayer::Histogram
+        )
+    {
+        return build_graph_builder_scene_dense(app, &spec, options);
+    }
+
+    let points = builder_prep_columnar(panel, table, row_states);
     if points.is_empty() {
         return Err(LeapError::InsufficientData(
             "no visible finite points for Graph Builder".into(),
@@ -894,8 +931,6 @@ fn build_graph_builder_scene(app: &LeapApp, options: ExportOptions) -> Result<Pl
     let pal = scene.palette;
     let w = f64::from(options.width);
     let h = f64::from(options.height);
-    let x_name = spec.x_col.as_deref().unwrap_or("x");
-    let y_name = spec.y_col.as_deref().unwrap_or("y");
     let x_label = axis_with_units(app, x_name);
     let y_label = axis_with_units(app, y_name);
     let selection = app.selection();
@@ -962,6 +997,215 @@ fn build_graph_builder_scene(app: &LeapApp, options: ExportOptions) -> Result<Pl
         );
     }
 
+    Ok(scene)
+}
+
+/// Columnar zero-copy export path for Graph Builder scenes with `N > DENSE_SCATTER_THRESHOLD`.
+fn build_graph_builder_scene_dense(
+    app: &LeapApp,
+    spec: &crate::report::GraphSpec,
+    options: ExportOptions,
+) -> Result<PlotScene, LeapError> {
+    let table = app.table();
+    let row_states = app.compact_row_states();
+    let x_name = spec.x_col.as_deref().unwrap_or("x");
+    let y_name = spec.y_col.as_deref().unwrap_or("y");
+    let x_idx = table
+        .column_index(x_name)
+        .ok_or_else(|| LeapError::InvalidInput(format!("unknown X column {x_name:?}")))?;
+    let y_idx = table
+        .column_index(y_name)
+        .ok_or_else(|| LeapError::InvalidInput(format!("unknown Y column {y_name:?}")))?;
+    let hidden_opt = if row_states.hidden_count() > 0 {
+        Some(row_states.hidden_words())
+    } else {
+        None
+    };
+
+    let mut scene = PlotScene::new(options.width, options.height, options.theme);
+    let pal = scene.palette;
+    let w = f64::from(options.width);
+    let h = f64::from(options.height);
+    let x_label = axis_with_units(app, x_name);
+    let y_label = axis_with_units(app, y_name);
+    let title = format!("{} — {} vs {}", spec.layer.label(), y_name, x_name);
+
+    if spec.layer == GraphLayer::Histogram {
+        let bins = histogram_bins_columnar(table, y_idx, row_states, 12, true);
+        if bins.is_empty() {
+            return Err(LeapError::InsufficientData("no visible finite values for histogram".into()));
+        }
+        let x_lo = bins.first().map(|b| b.x_start).unwrap_or(0.0);
+        let x_hi = bins.last().map(|b| b.x_end).unwrap_or(1.0);
+        let max_c = bins.iter().map(|b| b.total).max().unwrap_or(1).max(1) as f64;
+        let frame = ChartFrame::begin(
+            &mut scene,
+            &FrameConfig {
+                x: 0.0,
+                y: 0.0,
+                w,
+                h,
+                title,
+                x_label: y_label,
+                y_label: "Count".to_string(),
+                x_range: (x_lo, x_hi),
+                y_range: (0.0, max_c * 1.12),
+                x_categories: None,
+                y_categories: None,
+                compact: false,
+            },
+        );
+        frame.push_clip(&mut scene);
+        for b in &bins {
+            if b.total == 0 {
+                continue;
+            }
+            let gap = (b.x_end - b.x_start) * 0.06;
+            frame.draw_bar(&mut scene, b.x_start + gap, b.x_end - gap, 0.0, b.total as f64, pal.primary, Some((pal.bg, 0.6)));
+            if b.selected > 0 {
+                frame.draw_bar(&mut scene, b.x_start + gap, b.x_end - gap, 0.0, b.selected as f64, pal.accent, None);
+            }
+        }
+        frame.pop_clip(&mut scene);
+        return Ok(scene);
+    }
+
+    let mut x_min = f64::INFINITY;
+    let mut x_max = f64::NEG_INFINITY;
+    let mut y_min = f64::INFINITY;
+    let mut y_max = f64::NEG_INFINITY;
+    let mut count = 0usize;
+    table.for_each_finite_xy(x_idx, y_idx, hidden_opt, |_, x, y| {
+        if x < x_min { x_min = x; }
+        if x > x_max { x_max = x; }
+        if y < y_min { y_min = y; }
+        if y > y_max { y_max = y; }
+        count += 1;
+    });
+    if count == 0 || !x_min.is_finite() || !y_min.is_finite() {
+        return Err(LeapError::InsufficientData("no visible finite points for Graph Builder".into()));
+    }
+    let x_range = padded_bounds([x_min, x_max], 0.06);
+    let y_range = padded_bounds([y_min, y_max], 0.08);
+    let frame = ChartFrame::begin(
+        &mut scene,
+        &FrameConfig {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h,
+            title,
+            x_label,
+            y_label,
+            x_range,
+            y_range,
+            x_categories: None,
+            y_categories: None,
+            compact: false,
+        },
+    );
+    frame.push_clip(&mut scene);
+
+    if spec.layer == GraphLayer::Line {
+        let px_w = (options.width as usize).clamp(128, 3840);
+        let decimated = if row_states.hidden_count() == 0
+            && let (Some(xs), Some(ys)) = (table.f64_slice_if_dense(x_idx), table.f64_slice_if_dense(y_idx))
+        {
+            leap_plot::lod::decimate_line_m4_slices(xs, ys, px_w)
+        } else {
+            let mut pts = Vec::new();
+            table.for_each_finite_xy(x_idx, y_idx, hidden_opt, |_, x, y| pts.push([x, y]));
+            leap_plot::lod::decimate_line_m4(&pts, px_w)
+        };
+        let poly: Vec<(f64, f64)> = decimated.into_iter().map(|[x, y]| (x, y)).collect();
+        frame.draw_polyline(&mut scene, &poly, pal.primary, 2.0, false);
+    } else {
+        let base_col = if spec.layer == GraphLayer::Smooth { pal.muted } else { pal.primary };
+        let img_w = (frame.plot_w.round() as usize).clamp(1, 2048);
+        let img_h = (frame.plot_h.round() as usize).clamp(1, 2048);
+        let x_span = (frame.x_max - frame.x_min).max(1e-12);
+        let y_span = (frame.y_max - frame.y_min).max(1e-12);
+        let x_scale = img_w as f64 / x_span;
+        let y_scale = img_h as f64 / y_span;
+        let mut counts = vec![0u32; img_w * img_h];
+        let mut sel_counts = vec![0u32; img_w * img_h];
+        let mut max_count = 0u32;
+        let mut total_pts = 0u64;
+        let mut sel_pts = 0u64;
+        let has_sel = row_states.selected_count() > 0;
+        table.for_each_finite_xy(x_idx, y_idx, hidden_opt, |row_i, x, y| {
+            if x < frame.x_min || x > frame.x_max || y < frame.y_min || y > frame.y_max {
+                return;
+            }
+            let c = (((x - frame.x_min) * x_scale).floor().max(0.0) as usize).min(img_w - 1);
+            let r = (((frame.y_max - y) * y_scale).floor().max(0.0) as usize).min(img_h - 1);
+            let idx = r * img_w + c;
+            let next = counts[idx].saturating_add(1);
+            counts[idx] = next;
+            if next > max_count { max_count = next; }
+            total_pts += 1;
+            if has_sel && row_states.is_selected(row_i) {
+                sel_counts[idx] = sel_counts[idx].saturating_add(1);
+                sel_pts += 1;
+            }
+        });
+        if max_count > 0 {
+            let grid = leap_plot::lod::DensityGrid2D {
+                width: img_w,
+                height: img_h,
+                x_min: frame.x_min,
+                x_max: frame.x_max,
+                y_min: frame.y_min,
+                y_max: frame.y_max,
+                counts,
+                selected_counts: sel_counts,
+                max_count,
+                total_points: total_pts,
+                selected_points: sel_pts,
+            };
+            let rgba = leap_plot::lod::render_density_rgba(
+                &grid,
+                options.theme == PlotTheme::Dark,
+                [base_col.r, base_col.g, base_col.b],
+                [pal.accent.r, pal.accent.g, pal.accent.b],
+            );
+            scene.push_raster_image(
+                frame.plot_x,
+                frame.plot_y,
+                frame.plot_w,
+                frame.plot_h,
+                img_w as u32,
+                img_h as u32,
+                rgba,
+            );
+        }
+        if spec.layer == GraphLayer::Smooth || app.interactive_graph_builder().show_smoother {
+            let bin_count = 20usize;
+            if x_max > x_min {
+                let bw = (x_max - x_min) / bin_count as f64;
+                let inv_bw = 1.0 / bw;
+                let has_ex = row_states.excluded_count() > 0;
+                let mut sums = vec![(0.0_f64, 0usize); bin_count];
+                table.for_each_finite_xy(x_idx, y_idx, hidden_opt, |row_i, x, y| {
+                    if has_ex && row_states.is_excluded(row_i) {
+                        return;
+                    }
+                    let idx = (((x - x_min) * inv_bw) as usize).min(bin_count - 1);
+                    sums[idx].0 += y;
+                    sums[idx].1 += 1;
+                });
+                let sm: Vec<(f64, f64)> = sums
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, n))| *n > 0)
+                    .map(|(i, (s, n))| (x_min + (i as f64 + 0.5) * bw, s / *n as f64))
+                    .collect();
+                frame.draw_polyline(&mut scene, &sm, pal.accent, 2.4, false);
+            }
+        }
+    }
+
+    frame.pop_clip(&mut scene);
     Ok(scene)
 }
 
@@ -2045,13 +2289,23 @@ fn build_bayes_lmm_scene(app: &mut LeapApp, options: ExportOptions) -> Result<Pl
 // ── Modern Docked Linked Plots & Prediction Profiler ────────────────────────
 
 fn build_linked_scatter_scene(app: &LeapApp, options: ExportOptions) -> Result<PlotScene, LeapError> {
+    let x_col = app.x_col().unwrap_or("x");
+    let y_col = app.y_col().unwrap_or("y");
+    if app.row_count() > leap_plot::lod::DENSE_SCATTER_THRESHOLD {
+        let spec = crate::report::GraphSpec {
+            x_col: Some(x_col.to_string()),
+            y_col: Some(y_col.to_string()),
+            color_col: None,
+            wrap_col: None,
+            layer: GraphLayer::Scatter,
+        };
+        return build_graph_builder_scene_dense(app, &spec, options);
+    }
     let pts = app.plot_points();
     if pts.is_empty() {
         return Err(LeapError::InsufficientData("no linked scatter points".into()));
     }
     let sel = app.selection();
-    let x_col = app.x_col().unwrap_or("x");
-    let y_col = app.y_col().unwrap_or("y");
     let mut scene = PlotScene::new(options.width, options.height, options.theme);
     let pal = scene.palette;
     let frame = ChartFrame::begin(
@@ -2081,13 +2335,25 @@ fn build_linked_scatter_scene(app: &LeapApp, options: ExportOptions) -> Result<P
 }
 
 fn build_linked_histogram_scene(app: &LeapApp, options: ExportOptions) -> Result<PlotScene, LeapError> {
-    let pts = app.plot_points();
-    if pts.is_empty() {
-        return Err(LeapError::InsufficientData("no linked histogram points".into()));
-    }
-    let sel = app.selection();
-    let bins = histogram_bins(&pts, &sel, 12);
     let y_col = app.y_col().unwrap_or("y");
+    let bins = if app.row_count() > leap_plot::lod::DENSE_SCATTER_THRESHOLD {
+        let table = app.table();
+        let y_idx = table
+            .column_index(y_col)
+            .ok_or_else(|| LeapError::InsufficientData("no linked histogram points".into()))?;
+        let b = histogram_bins_columnar(table, y_idx, app.compact_row_states(), 12, false);
+        if b.is_empty() {
+            return Err(LeapError::InsufficientData("no linked histogram points".into()));
+        }
+        b
+    } else {
+        let pts = app.plot_points();
+        if pts.is_empty() {
+            return Err(LeapError::InsufficientData("no linked histogram points".into()));
+        }
+        let sel = app.selection();
+        histogram_bins(&pts, &sel, 12)
+    };
     let x_lo = bins.first().map(|b| b.x_start).unwrap_or(0.0);
     let x_hi = bins.last().map(|b| b.x_end).unwrap_or(1.0);
     let max_c = bins.iter().map(|b| b.total).max().unwrap_or(1).max(1) as f64;
@@ -2206,76 +2472,90 @@ pub fn render_export_dialog(
         .default_width(500.0)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Format:");
-                if ui.selectable_label(dlg.format == ExportFormat::Svg, "SVG (Vector)").clicked() {
-                    dlg.format = ExportFormat::Svg;
-                    dlg.sync_extension();
-                }
-                if ui.selectable_label(dlg.format == ExportFormat::Png, "PNG (Raster)").clicked() {
-                    dlg.format = ExportFormat::Png;
-                    dlg.sync_extension();
-                }
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label("Theme:");
-                ui.selectable_value(&mut dlg.theme, ExportThemeChoice::Light, "Light (Print)");
-                ui.selectable_value(&mut dlg.theme, ExportThemeChoice::Dark, "Dark");
-                ui.selectable_value(&mut dlg.theme, ExportThemeChoice::FollowUi, "Follow UI");
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label("Width:");
-                ui.add(egui::DragValue::new(&mut dlg.width).range(320..=3840).speed(10.0).suffix(" px"));
-                ui.label("Height:");
-                ui.add(egui::DragValue::new(&mut dlg.height).range(240..=2160).speed(10.0).suffix(" px"));
-                if dlg.format == ExportFormat::Png {
-                    ui.label("Scale:");
-                    for s in [1u32, 2, 3] {
-                        ui.selectable_value(&mut dlg.scale, s, format!("{s}x"));
-                    }
-                }
-            });
-            if dlg.format == ExportFormat::Png {
-                ui.weak(format!(
-                    "Output resolution: {} x {} px",
-                    dlg.width * dlg.scale,
-                    dlg.height * dlg.scale
-                ));
-            }
-            ui.add_space(6.0);
-            ui.label("Destination file path:");
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut dlg.path_input)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("/path/to/plot.svg or plot.png"),
-            );
-            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if let Some(ref err) = dlg.error {
-                ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Export").clicked() || enter {
-                    let trimmed = dlg.path_input.trim();
-                    if trimmed.is_empty() {
-                        dlg.error = Some("Destination path cannot be empty.".to_string());
-                    } else {
-                        submit = Some((
-                            dlg.target.clone(),
-                            PathBuf::from(trimmed),
-                            dlg.format,
-                            dlg.resolve_options(ui_dark),
-                        ));
-                    }
-                }
-                if ui.button("Cancel (Esc)").clicked() {
-                    close_now = true;
-                }
-            });
+            let (s, c) = render_export_dialog_contents(ui, dlg, ui_dark);
+            submit = s;
+            close_now = c;
         });
 
     dlg.open = open && !close_now;
     submit
+}
+
+/// Render the inner contents of the Export Plot dialog (reused for detachable native viewports).
+pub fn render_export_dialog_contents(
+    ui: &mut egui::Ui,
+    dlg: &mut ExportPlotDialogState,
+    ui_dark: bool,
+) -> (Option<(PlotExportTarget, PathBuf, ExportFormat, ExportOptions)>, bool) {
+    let mut submit = None;
+    let mut close_now = false;
+    ui.horizontal(|ui| {
+        ui.label("Format:");
+        if ui.selectable_label(dlg.format == ExportFormat::Svg, "SVG (Vector)").clicked() {
+            dlg.format = ExportFormat::Svg;
+            dlg.sync_extension();
+        }
+        if ui.selectable_label(dlg.format == ExportFormat::Png, "PNG (Raster)").clicked() {
+            dlg.format = ExportFormat::Png;
+            dlg.sync_extension();
+        }
+    });
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label("Theme:");
+        ui.selectable_value(&mut dlg.theme, ExportThemeChoice::Light, "Light (Print)");
+        ui.selectable_value(&mut dlg.theme, ExportThemeChoice::Dark, "Dark");
+        ui.selectable_value(&mut dlg.theme, ExportThemeChoice::FollowUi, "Follow UI");
+    });
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label("Width:");
+        ui.add(egui::DragValue::new(&mut dlg.width).range(320..=3840).speed(10.0).suffix(" px"));
+        ui.label("Height:");
+        ui.add(egui::DragValue::new(&mut dlg.height).range(240..=2160).speed(10.0).suffix(" px"));
+        if dlg.format == ExportFormat::Png {
+            ui.label("Scale:");
+            for s in [1u32, 2, 3] {
+                ui.selectable_value(&mut dlg.scale, s, format!("{s}x"));
+            }
+        }
+    });
+    if dlg.format == ExportFormat::Png {
+        ui.weak(format!(
+            "Output resolution: {} x {} px",
+            dlg.width * dlg.scale,
+            dlg.height * dlg.scale
+        ));
+    }
+    ui.add_space(6.0);
+    ui.label("Destination file path:");
+    let edit = ui.add(
+        egui::TextEdit::singleline(&mut dlg.path_input)
+            .desired_width(f32::INFINITY)
+            .hint_text("/path/to/plot.svg or plot.png"),
+    );
+    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if let Some(ref err) = dlg.error {
+        ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+    }
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        if ui.button("Export").clicked() || enter {
+            let trimmed = dlg.path_input.trim();
+            if trimmed.is_empty() {
+                dlg.error = Some("Destination path cannot be empty.".to_string());
+            } else {
+                submit = Some((
+                    dlg.target.clone(),
+                    PathBuf::from(trimmed),
+                    dlg.format,
+                    dlg.resolve_options(ui_dark),
+                ));
+            }
+        }
+        if ui.button("Cancel (Esc)").clicked() {
+            close_now = true;
+        }
+    });
+    (submit, close_now)
 }

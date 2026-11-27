@@ -25,6 +25,7 @@ struct CliArgs {
     height: f32,
     enable_control_ipc: bool,
     control_socket: Option<PathBuf>,
+    no_vsync: bool,
 }
 
 fn print_help() {
@@ -40,6 +41,7 @@ fn print_help() {
            --size <W>x<H>            Initial window size in points (default: 1440x900)\n  \
            --enable-control-ipc      Enable opt-in local control IPC socket (mode 0600, zero TCP)\n  \
            --control-socket <PATH>   Enable local control IPC at an explicit socket path\n  \
+           --no-vsync                Disable vertical sync (for uncapped GPU frame benchmarks)\n  \
            -h, --help                Print this help message"
     );
 }
@@ -55,6 +57,7 @@ fn parse_args() -> Result<CliArgs, String> {
         height: 900.0,
         enable_control_ipc: false,
         control_socket: None,
+        no_vsync: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -64,6 +67,7 @@ fn parse_args() -> Result<CliArgs, String> {
                 std::process::exit(0);
             }
             "--demo" => args.demo = true,
+            "--no-vsync" => args.no_vsync = true,
             "--enable-control-ipc" => args.enable_control_ipc = true,
             "--control-socket" => {
                 let v = it.next().ok_or("--control-socket requires a socket path")?;
@@ -181,6 +185,7 @@ fn main() -> eframe::Result<()> {
     };
 
     let options = eframe::NativeOptions {
+        vsync: !args.no_vsync,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([args.width, args.height])
             .with_min_inner_size([960.0, 640.0])

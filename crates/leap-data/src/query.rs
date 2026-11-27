@@ -17,7 +17,10 @@
 //! (i.e. after all finite values, before nulls). Comparisons involving NaN
 //! cells never match a predicate.
 
-use arrow::array::{Array, Float64Array, Int64Array, StringArray, UInt64Array};
+use std::cmp::Ordering;
+use std::collections::HashSet;
+
+use arrow::array::{Array, ArrayRef, Float64Array, Int64Array, StringArray, UInt32Array, UInt64Array};
 use arrow::compute::take;
 use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch as ArrowBatch;
@@ -102,130 +105,117 @@ pub struct FilteredBatch {
 }
 
 // ---------------------------------------------------------------------------
-// Key/value extraction
+// Typed Arrow helpers (zero per-row Key allocation)
 // ---------------------------------------------------------------------------
 
-/// Normalized value used for comparisons and sorting. Nulls are tracked separately.
-#[derive(Debug, Clone)]
-enum Key {
-    Null,
-    Num(f64),
-    Text(String),
-}
-
-impl Key {
-    fn from_scalar(v: &ScalarValue) -> Result<Key> {
-        match v {
-            ScalarValue::Float(f) => Ok(Key::Num(*f)),
-            ScalarValue::Int(i) => Ok(Key::Num(*i as f64)),
-            ScalarValue::Text(s) => Ok(Key::Text(s.clone())),
-            ScalarValue::Null => Ok(Key::Null),
-        }
-    }
-}
-
-fn column_index<'a>(batch: &'a ArrowBatch, column: &str) -> Result<usize> {
+fn column_index(batch: &ArrowBatch, column: &str) -> Result<usize> {
     batch
         .schema()
         .index_of(column)
         .map_err(|_| QueryError::UnknownColumn(column.to_string()))
 }
 
-fn keys_for(batch: &ArrowBatch, column: &str) -> Result<Vec<Key>> {
-    let idx = column_index(batch, column)?;
-    let arr = batch.column(idx);
-    let n = batch.num_rows();
-    let mut keys = Vec::with_capacity(n);
+/// Total ordering for non-null `f64` values where NaN maps to `+infinity`
+/// (sorts after all finite values, before nulls).
+#[inline]
+pub(crate) fn cmp_f64_nan_inf(a: f64, b: f64) -> Ordering {
+    let x = if a.is_nan() { f64::INFINITY } else { a };
+    let y = if b.is_nan() { f64::INFINITY } else { b };
+    x.partial_cmp(&y).unwrap_or(Ordering::Equal)
+}
+
+fn partition_non_null_and_null(arr: &ArrayRef) -> (Vec<usize>, Vec<usize>) {
+    let n = arr.len();
+    if arr.null_count() == 0 {
+        return ((0..n).collect(), Vec::new());
+    }
+    let mut non_null = Vec::with_capacity(n - arr.null_count());
+    let mut nulls = Vec::with_capacity(arr.null_count());
+    for i in 0..n {
+        if arr.is_null(i) {
+            nulls.push(i);
+        } else {
+            non_null.push(i);
+        }
+    }
+    (non_null, nulls)
+}
+
+/// Stably sort row indices directly on a typed Arrow array without materializing
+/// intermediate `Key` buffers or cloning strings. Nulls always sort last.
+pub(crate) fn sort_array_indices(arr: &ArrayRef, order: SortOrder) -> Result<Vec<usize>> {
     match arr.data_type() {
         DataType::Float64 => {
             let s = arr
                 .as_any()
                 .downcast_ref::<Float64Array>()
-                .ok_or(QueryError::UnsupportedType {
+                .ok_or_else(|| QueryError::UnsupportedType {
                     what: "sort/filter",
                     dtype: arr.data_type().clone(),
                 })?;
-            for i in 0..n {
-                keys.push(if s.is_null(i) {
-                    Key::Null
-                } else {
-                    Key::Num(s.value(i))
-                });
+            let vals = s.values();
+            let (mut idx, nulls) = partition_non_null_and_null(arr);
+            match order {
+                SortOrder::Ascending => idx.sort_by(|&a, &b| cmp_f64_nan_inf(vals[a], vals[b])),
+                SortOrder::Descending => idx.sort_by(|&a, &b| cmp_f64_nan_inf(vals[b], vals[a])),
             }
+            idx.extend_from_slice(&nulls);
+            Ok(idx)
         }
         DataType::Int64 => {
             let s = arr
                 .as_any()
                 .downcast_ref::<Int64Array>()
-                .ok_or(QueryError::UnsupportedType {
+                .ok_or_else(|| QueryError::UnsupportedType {
                     what: "sort/filter",
                     dtype: arr.data_type().clone(),
                 })?;
-            for i in 0..n {
-                keys.push(if s.is_null(i) {
-                    Key::Null
-                } else {
-                    Key::Num(s.value(i) as f64)
-                });
+            let vals = s.values();
+            let (mut idx, nulls) = partition_non_null_and_null(arr);
+            match order {
+                SortOrder::Ascending => idx.sort_by(|&a, &b| vals[a].cmp(&vals[b])),
+                SortOrder::Descending => idx.sort_by(|&a, &b| vals[b].cmp(&vals[a])),
             }
+            idx.extend_from_slice(&nulls);
+            Ok(idx)
         }
         DataType::UInt64 => {
             let s = arr
                 .as_any()
                 .downcast_ref::<UInt64Array>()
-                .ok_or(QueryError::UnsupportedType {
+                .ok_or_else(|| QueryError::UnsupportedType {
                     what: "sort/filter",
                     dtype: arr.data_type().clone(),
                 })?;
-            for i in 0..n {
-                keys.push(if s.is_null(i) {
-                    Key::Null
-                } else {
-                    Key::Num(s.value(i) as f64)
-                });
+            let vals = s.values();
+            let (mut idx, nulls) = partition_non_null_and_null(arr);
+            match order {
+                SortOrder::Ascending => idx.sort_by(|&a, &b| vals[a].cmp(&vals[b])),
+                SortOrder::Descending => idx.sort_by(|&a, &b| vals[b].cmp(&vals[a])),
             }
+            idx.extend_from_slice(&nulls);
+            Ok(idx)
         }
         DataType::Utf8 => {
             let s = arr
                 .as_any()
                 .downcast_ref::<StringArray>()
-                .ok_or(QueryError::UnsupportedType {
+                .ok_or_else(|| QueryError::UnsupportedType {
                     what: "sort/filter",
                     dtype: arr.data_type().clone(),
                 })?;
-            for i in 0..n {
-                keys.push(if s.is_null(i) {
-                    Key::Null
-                } else {
-                    Key::Text(s.value(i).to_string())
-                });
+            let (mut idx, nulls) = partition_non_null_and_null(arr);
+            match order {
+                SortOrder::Ascending => idx.sort_by(|&a, &b| s.value(a).cmp(s.value(b))),
+                SortOrder::Descending => idx.sort_by(|&a, &b| s.value(b).cmp(s.value(a))),
             }
+            idx.extend_from_slice(&nulls);
+            Ok(idx)
         }
-        other => {
-            return Err(QueryError::UnsupportedType {
-                what: "sort/filter",
-                dtype: other.clone(),
-            })
-        }
-    }
-    Ok(keys)
-}
-
-/// Total ordering for non-null keys: NaN maps to +inf so it sorts after all
-/// finite values (but before nulls). Nulls are handled separately and always last.
-fn cmp_keys(a: &Key, b: &Key) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    match (a, b) {
-        (Key::Null, Key::Null) => Ordering::Equal,
-        (Key::Null, _) => Ordering::Greater, // nulls sort last
-        (_, Key::Null) => Ordering::Less,
-        (Key::Num(x), Key::Num(y)) => {
-            let x = if x.is_nan() { f64::INFINITY } else { *x };
-            let y = if y.is_nan() { f64::INFINITY } else { *y };
-            x.partial_cmp(&y).unwrap_or(Ordering::Equal)
-        }
-        (Key::Text(x), Key::Text(y)) => x.cmp(y),
-        (Key::Num(_), Key::Text(_)) | (Key::Text(_), Key::Num(_)) => Ordering::Equal,
+        other => Err(QueryError::UnsupportedType {
+            what: "sort/filter",
+            dtype: other.clone(),
+        }),
     }
 }
 
@@ -238,34 +228,28 @@ fn id_column<'a>(batch: &'a ArrowBatch, id_col: &str) -> Result<&'a UInt64Array>
     let s = arr
         .as_any()
         .downcast_ref::<UInt64Array>()
-        .ok_or(QueryError::IdColumnNotUInt64(id_col.to_string()))?;
+        .ok_or_else(|| QueryError::IdColumnNotUInt64(id_col.to_string()))?;
     if s.len() != batch.num_rows() {
         return Err(QueryError::IdLengthMismatch {
             column: id_col.to_string(),
             row_count: batch.num_rows(),
         });
     }
+    if s.null_count() > 0 {
+        for i in 0..s.len() {
+            if s.is_null(i) {
+                return Err(QueryError::NullId {
+                    column: id_col.to_string(),
+                    row: i,
+                });
+            }
+        }
+    }
     Ok(s)
 }
 
-fn row_ids(batch: &ArrowBatch, id_col: &str) -> Result<Vec<RowId>> {
-    let ids = id_column(batch, id_col)?;
-    let n = batch.num_rows();
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        if ids.is_null(i) {
-            return Err(QueryError::NullId {
-                column: id_col.to_string(),
-                row: i,
-            });
-        }
-        out.push(RowId(ids.value(i)));
-    }
-    Ok(out)
-}
-
 fn take_batch(batch: &ArrowBatch, positions: &[usize]) -> Result<ArrowBatch> {
-    let idx_arr = arrow::array::UInt32Array::from(positions.iter().map(|&i| i as u32).collect::<Vec<u32>>());
+    let idx_arr = UInt32Array::from_iter_values(positions.iter().map(|&i| i as u32));
     let mut cols = Vec::with_capacity(batch.num_columns());
     for col in batch.columns() {
         cols.push(take(col, &idx_arr, None)?);
@@ -280,30 +264,8 @@ fn take_batch(batch: &ArrowBatch, positions: &[usize]) -> Result<ArrowBatch> {
 
 /// Return the sorted row positions (stable; nulls last) for `batch` by `column`.
 pub fn sorted_positions(batch: &ArrowBatch, column: &str, order: SortOrder) -> Result<Vec<usize>> {
-    let keys = keys_for(batch, column)?;
-    let mut idx: Vec<usize> = (0..batch.num_rows()).collect();
-    idx.sort_by(|&a, &b| {
-        let ord = cmp_keys(&keys[a], &keys[b]);
-        match order {
-            SortOrder::Ascending => ord,
-            // Reverse the non-null ordering, but keep nulls last.
-            SortOrder::Descending => {
-                let null_a = matches!(keys[a], Key::Null);
-                let null_b = matches!(keys[b], Key::Null);
-                if null_a && null_b {
-                    return std::cmp::Ordering::Equal;
-                }
-                if null_a {
-                    return std::cmp::Ordering::Greater;
-                }
-                if null_b {
-                    return std::cmp::Ordering::Less;
-                }
-                ord.reverse()
-            }
-        }
-    });
-    Ok(idx)
+    let col_idx = column_index(batch, column)?;
+    sort_array_indices(batch.column(col_idx), order)
 }
 
 /// Stable-sorted view of `batch`. Returns the new batch plus the ordered RowIds.
@@ -311,13 +273,14 @@ pub fn sort_batch(
     batch: &ArrowBatch,
     column: &str,
     order: SortOrder,
-    id_column: &str,
+    id_col: &str,
 ) -> Result<SortedBatch> {
     let positions = sorted_positions(batch, column, order)?;
-    let ids = row_ids(batch, id_column)?;
+    let ids = id_column(batch, id_col)?;
+    let id_vals = ids.values();
     let mut out_order = Vec::with_capacity(positions.len());
     for &p in &positions {
-        out_order.push(ids[p]);
+        out_order.push(RowId(id_vals[p]));
     }
     let sorted = take_batch(batch, &positions)?;
     Ok(SortedBatch {
@@ -327,82 +290,251 @@ pub fn sort_batch(
 }
 
 // ---------------------------------------------------------------------------
-// Filter
+// Filter (compiled typed predicates — zero per-row Key/String allocations)
 // ---------------------------------------------------------------------------
 
-/// Evaluate a single predicate against one cell.
-///
-/// Null-cell semantics: comparisons (and in-set) never match null cells;
-/// `NotNull` matches only non-null cells. `Eq(Null)` matches null cells and
-/// `Ne(Null)` matches non-null cells.
-fn matches_predicate(cell: &Key, pred: &Predicate) -> bool {
+enum TypedCol<'a> {
+    Float64(&'a Float64Array),
+    Int64(&'a Int64Array),
+    UInt64(&'a UInt64Array),
+    Utf8(&'a StringArray),
+}
+
+impl<'a> TypedCol<'a> {
+    fn from_array(arr: &'a ArrayRef) -> Result<Self> {
+        match arr.data_type() {
+            DataType::Float64 => arr
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .map(Self::Float64)
+                .ok_or_else(|| QueryError::UnsupportedType {
+                    what: "sort/filter",
+                    dtype: arr.data_type().clone(),
+                }),
+            DataType::Int64 => arr
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .map(Self::Int64)
+                .ok_or_else(|| QueryError::UnsupportedType {
+                    what: "sort/filter",
+                    dtype: arr.data_type().clone(),
+                }),
+            DataType::UInt64 => arr
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .map(Self::UInt64)
+                .ok_or_else(|| QueryError::UnsupportedType {
+                    what: "sort/filter",
+                    dtype: arr.data_type().clone(),
+                }),
+            DataType::Utf8 => arr
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .map(Self::Utf8)
+                .ok_or_else(|| QueryError::UnsupportedType {
+                    what: "sort/filter",
+                    dtype: arr.data_type().clone(),
+                }),
+            other => Err(QueryError::UnsupportedType {
+                what: "sort/filter",
+                dtype: other.clone(),
+            }),
+        }
+    }
+
+    #[inline]
+    fn is_null(&self, row: usize) -> bool {
+        match self {
+            Self::Float64(a) => a.is_null(row),
+            Self::Int64(a) => a.is_null(row),
+            Self::UInt64(a) => a.is_null(row),
+            Self::Utf8(a) => a.is_null(row),
+        }
+    }
+}
+
+enum NumOp {
+    Eq(f64),
+    Ne(f64),
+    Lt(f64),
+    Lte(f64),
+    Gt(f64),
+    Gte(f64),
+    InSet(Vec<f64>),
+}
+
+enum StrOp<'a> {
+    Eq(&'a str),
+    Ne(&'a str),
+    Lt(&'a str),
+    Lte(&'a str),
+    Gt(&'a str),
+    Gte(&'a str),
+    InSet(HashSet<&'a str>),
+}
+
+enum CompiledPred<'a> {
+    IsNull(TypedCol<'a>),
+    NotNull(TypedCol<'a>),
+    AlwaysFalse,
+    Float64(&'a Float64Array, NumOp),
+    Int64(&'a Int64Array, NumOp),
+    UInt64(&'a UInt64Array, NumOp),
+    Utf8(&'a StringArray, StrOp<'a>),
+}
+
+fn scalar_as_f64(v: &ScalarValue) -> Option<f64> {
+    match v {
+        ScalarValue::Float(f) => Some(*f),
+        ScalarValue::Int(i) => Some(*i as f64),
+        ScalarValue::Text(_) | ScalarValue::Null => None,
+    }
+}
+
+#[inline]
+fn eval_num_op(val: f64, op: &NumOp) -> bool {
+    if val.is_nan() {
+        return false;
+    }
+    match op {
+        NumOp::Eq(t) => !t.is_nan() && val == *t,
+        NumOp::Ne(t) => !t.is_nan() && val != *t,
+        NumOp::Lt(t) => val < *t,
+        NumOp::Lte(t) => val <= *t,
+        NumOp::Gt(t) => val > *t,
+        NumOp::Gte(t) => val >= *t,
+        NumOp::InSet(set) => set.contains(&val),
+    }
+}
+
+#[inline]
+fn eval_str_op(val: &str, op: &StrOp<'_>) -> bool {
+    match op {
+        StrOp::Eq(t) => val == *t,
+        StrOp::Ne(t) => val != *t,
+        StrOp::Lt(t) => val < *t,
+        StrOp::Lte(t) => val <= *t,
+        StrOp::Gt(t) => val > *t,
+        StrOp::Gte(t) => val >= *t,
+        StrOp::InSet(set) => set.contains(val),
+    }
+}
+
+fn compile_predicate<'a>(batch: &'a ArrowBatch, pred: &'a Predicate) -> Result<CompiledPred<'a>> {
+    let idx = column_index(batch, pred.column())?;
+    let col = TypedCol::from_array(batch.column(idx))?;
+
     match pred {
-        Predicate::NotNull { .. } => !matches!(cell, Key::Null),
-        Predicate::Eq { value, .. } => {
-            let sv = match Key::from_scalar(value) {
-                Ok(k) => k,
-                Err(_) => return false,
-            };
-            if matches!(cell, Key::Null) {
-                return matches!(sv, Key::Null);
-            }
-            if matches!(sv, Key::Null) {
-                return false;
-            }
-            cmp_keys(cell, &sv) == std::cmp::Ordering::Equal
-        }
-        Predicate::Ne { value, .. } => {
-            let sv = match Key::from_scalar(value) {
-                Ok(k) => k,
-                Err(_) => return false,
-            };
-            if matches!(cell, Key::Null) {
-                return false; // nulls never match comparison predicates
-            }
-            if matches!(sv, Key::Null) {
-                return true; // non-null cell vs null scalar: not equal
-            }
-            cmp_keys(cell, &sv) != std::cmp::Ordering::Equal
-        }
-        Predicate::Lt { value, .. } => {
-            let sv = match Key::from_scalar(value) {
-                Ok(k) => k,
-                Err(_) => return false,
-            };
-            !matches!(cell, Key::Null) && cmp_keys(cell, &sv) == std::cmp::Ordering::Less
-        }
-        Predicate::Lte { value, .. } => {
-            let sv = match Key::from_scalar(value) {
-                Ok(k) => k,
-                Err(_) => return false,
-            };
-            !matches!(cell, Key::Null) && matches!(cmp_keys(cell, &sv), std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-        }
-        Predicate::Gt { value, .. } => {
-            let sv = match Key::from_scalar(value) {
-                Ok(k) => k,
-                Err(_) => return false,
-            };
-            !matches!(cell, Key::Null) && cmp_keys(cell, &sv) == std::cmp::Ordering::Greater
-        }
-        Predicate::Gte { value, .. } => {
-            let sv = match Key::from_scalar(value) {
-                Ok(k) => k,
-                Err(_) => return false,
-            };
-            !matches!(cell, Key::Null) && matches!(cmp_keys(cell, &sv), std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
-        }
-        Predicate::InSet { values, .. } => {
-            if matches!(cell, Key::Null) {
-                return false;
-            }
-            values.iter().any(|v| {
-                let sv = match Key::from_scalar(v) {
-                    Ok(k) => k,
-                    Err(_) => return false,
+        Predicate::NotNull { .. } => Ok(CompiledPred::NotNull(col)),
+        Predicate::Eq {
+            value: ScalarValue::Null,
+            ..
+        } => Ok(CompiledPred::IsNull(col)),
+        Predicate::Ne {
+            value: ScalarValue::Null,
+            ..
+        } => Ok(CompiledPred::NotNull(col)),
+        _ => match col {
+            TypedCol::Utf8(arr) => {
+                let op = match pred {
+                    Predicate::Eq {
+                        value: ScalarValue::Text(s),
+                        ..
+                    } => StrOp::Eq(s.as_str()),
+                    Predicate::Ne {
+                        value: ScalarValue::Text(s),
+                        ..
+                    } => StrOp::Ne(s.as_str()),
+                    Predicate::Lt {
+                        value: ScalarValue::Text(s),
+                        ..
+                    } => StrOp::Lt(s.as_str()),
+                    Predicate::Lte {
+                        value: ScalarValue::Text(s),
+                        ..
+                    } => StrOp::Lte(s.as_str()),
+                    Predicate::Gt {
+                        value: ScalarValue::Text(s),
+                        ..
+                    } => StrOp::Gt(s.as_str()),
+                    Predicate::Gte {
+                        value: ScalarValue::Text(s),
+                        ..
+                    } => StrOp::Gte(s.as_str()),
+                    Predicate::InSet { values, .. } => {
+                        let set: HashSet<&str> = values
+                            .iter()
+                            .filter_map(|v| match v {
+                                ScalarValue::Text(s) => Some(s.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        if set.is_empty() {
+                            return Ok(CompiledPred::AlwaysFalse);
+                        }
+                        StrOp::InSet(set)
+                    }
+                    _ => return Ok(CompiledPred::AlwaysFalse),
                 };
-                !matches!(sv, Key::Null) && cmp_keys(cell, &sv) == std::cmp::Ordering::Equal
-            })
+                Ok(CompiledPred::Utf8(arr, op))
+            }
+            TypedCol::Float64(arr) => {
+                let Some(op) = compile_num_op(pred) else {
+                    return Ok(CompiledPred::AlwaysFalse);
+                };
+                Ok(CompiledPred::Float64(arr, op))
+            }
+            TypedCol::Int64(arr) => {
+                let Some(op) = compile_num_op(pred) else {
+                    return Ok(CompiledPred::AlwaysFalse);
+                };
+                Ok(CompiledPred::Int64(arr, op))
+            }
+            TypedCol::UInt64(arr) => {
+                let Some(op) = compile_num_op(pred) else {
+                    return Ok(CompiledPred::AlwaysFalse);
+                };
+                Ok(CompiledPred::UInt64(arr, op))
+            }
+        },
+    }
+}
+
+fn compile_num_op(pred: &Predicate) -> Option<NumOp> {
+    match pred {
+        Predicate::Eq { value, .. } => scalar_as_f64(value).map(NumOp::Eq),
+        Predicate::Ne { value, .. } => scalar_as_f64(value).map(NumOp::Ne),
+        Predicate::Lt { value, .. } => scalar_as_f64(value).map(NumOp::Lt),
+        Predicate::Lte { value, .. } => scalar_as_f64(value).map(NumOp::Lte),
+        Predicate::Gt { value, .. } => scalar_as_f64(value).map(NumOp::Gt),
+        Predicate::Gte { value, .. } => scalar_as_f64(value).map(NumOp::Gte),
+        Predicate::InSet { values, .. } => {
+            let nums: Vec<f64> = values
+                .iter()
+                .filter_map(scalar_as_f64)
+                .filter(|v| !v.is_nan())
+                .collect();
+            if nums.is_empty() {
+                None
+            } else {
+                Some(NumOp::InSet(nums))
+            }
+        }
+        Predicate::NotNull { .. } => None,
+    }
+}
+
+impl CompiledPred<'_> {
+    #[inline]
+    fn matches(&self, row: usize) -> bool {
+        match self {
+            Self::IsNull(col) => col.is_null(row),
+            Self::NotNull(col) => !col.is_null(row),
+            Self::AlwaysFalse => false,
+            Self::Float64(a, op) => !a.is_null(row) && eval_num_op(a.value(row), op),
+            Self::Int64(a, op) => !a.is_null(row) && eval_num_op(a.value(row) as f64, op),
+            Self::UInt64(a, op) => !a.is_null(row) && eval_num_op(a.value(row) as f64, op),
+            Self::Utf8(a, op) => !a.is_null(row) && eval_str_op(a.value(row), op),
         }
     }
 }
@@ -412,47 +544,39 @@ fn matches_predicate(cell: &Key, pred: &Predicate) -> bool {
 pub fn filter_batch(
     batch: &ArrowBatch,
     predicates: &[Predicate],
-    id_column: &str,
+    id_col: &str,
 ) -> Result<FilteredBatch> {
     if predicates.is_empty() {
         // No filter: keep everything, explicit selection of all RowIds.
-        let ids = row_ids(batch, id_column)?;
-        let selection = SelectionSet::from_ids(ids.iter().copied());
+        let ids = id_column(batch, id_col)?;
+        let selection = SelectionSet::from_ids(ids.values().iter().copied().map(RowId));
         return Ok(FilteredBatch {
             batch: batch.clone(),
             selection,
         });
     }
 
-    // Pre-extract keys once per predicate column (fail-fast on unknown columns).
-    let mut col_keys: Vec<Option<Vec<Key>>> = Vec::with_capacity(predicates.len());
+    // Validate and compile predicates up front (fail-fast on unknown columns or types).
+    let mut compiled = Vec::with_capacity(predicates.len());
     for pred in predicates {
-        col_keys.push(Some(keys_for(batch, pred.column())?));
+        compiled.push(compile_predicate(batch, pred)?);
     }
 
-    let mut indices = Vec::with_capacity(batch.num_rows());
-    for i in 0..batch.num_rows() {
-        let keep = predicates
-            .iter()
-            .zip(col_keys.iter())
-            .all(|(pred, keys)| {
-                let keys = keys.as_ref().unwrap();
-                matches_predicate(&keys[i], pred)
-            });
-        if keep {
+    let ids = id_column(batch, id_col)?;
+    let id_vals = ids.values();
+    let n = batch.num_rows();
+    let mut indices = Vec::new();
+    for i in 0..n {
+        if compiled.iter().all(|p| p.matches(i)) {
             indices.push(i);
         }
     }
 
-    let ids = row_ids(batch, id_column)?;
-    let mut selection_ids = Vec::with_capacity(indices.len());
-    for &i in &indices {
-        selection_ids.push(ids[i]);
-    }
+    let selection = SelectionSet::from_ids(indices.iter().map(|&i| RowId(id_vals[i])));
     let filtered = take_batch(batch, &indices)?;
     Ok(FilteredBatch {
         batch: filtered,
-        selection: SelectionSet::from_ids(selection_ids),
+        selection,
     })
 }
 
@@ -739,5 +863,98 @@ mod tests {
             sort_batch(&batch, "score", SortOrder::Ascending, "id"),
             Err(QueryError::NullId { .. })
         ));
+    }
+
+    #[test]
+    fn sort_and_filter_nan_semantics() {
+        let b = make_batch(
+            &[1, 2, 3, 4],
+            &[Some(2.0), Some(f64::NAN), None, Some(1.0)],
+            &[Some("a"), Some("b"), Some("c"), Some("d")],
+        );
+
+        // Ascending: 1.0 (id 4), 2.0 (id 1), NaN (id 2), null (id 3)
+        let asc = sort_batch(&b, "score", SortOrder::Ascending, "id").unwrap();
+        let asc_ids: Vec<u64> = asc.order.iter().map(|r| r.0).collect();
+        assert_eq!(asc_ids, vec![4, 1, 2, 3]);
+
+        // Descending: NaN (id 2), 2.0 (id 1), 1.0 (id 4), null (id 3)
+        let desc = sort_batch(&b, "score", SortOrder::Descending, "id").unwrap();
+        let desc_ids: Vec<u64> = desc.order.iter().map(|r| r.0).collect();
+        assert_eq!(desc_ids, vec![2, 1, 4, 3]);
+
+        // NaN never matches comparison predicates (including Ne and InSet),
+        // but is non-null for NotNull.
+        let ne = filter_batch(
+            &b,
+            &[Predicate::Ne { column: "score".into(), value: ScalarValue::Float(1.0) }],
+            "id",
+        )
+        .unwrap();
+        let ne_ids: Vec<u64> = ne.selection.iter().map(|r| r.0).collect();
+        assert_eq!(ne_ids, vec![1]);
+
+        let nn = filter_batch(&b, &[Predicate::NotNull { column: "score".into() }], "id").unwrap();
+        let nn_ids: Vec<u64> = nn.selection.iter().map(|r| r.0).collect();
+        assert_eq!(nn_ids, vec![1, 2, 4]);
+    }
+
+    #[test]
+    fn sort_and_filter_int64_uint64_and_utf8_predicates() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::UInt64, false),
+            Field::new("n", DataType::Int64, true),
+            Field::new("u", DataType::UInt64, true),
+            Field::new("g", DataType::Utf8, true),
+        ]));
+        let ids = UInt64Array::from(vec![100u64, 200, 300, 400]);
+        let ns = Int64Array::from(vec![Some(5), None, Some(-2), Some(5)]);
+        let us = UInt64Array::from(vec![Some(50u64), Some(10), None, Some(30)]);
+        let gs = StringArray::from(vec![Some("beta"), Some("alpha"), None, Some("gamma")]);
+        let batch = ArrowBatch::try_new(
+            schema,
+            vec![Arc::new(ids), Arc::new(ns), Arc::new(us), Arc::new(gs)],
+        )
+        .unwrap();
+
+        let s_int = sort_batch(&batch, "n", SortOrder::Ascending, "id").unwrap();
+        let s_int_ids: Vec<u64> = s_int.order.iter().map(|r| r.0).collect();
+        assert_eq!(s_int_ids, vec![300, 100, 400, 200]);
+
+        let s_u64 = sort_batch(&batch, "u", SortOrder::Descending, "id").unwrap();
+        let s_u64_ids: Vec<u64> = s_u64.order.iter().map(|r| r.0).collect();
+        assert_eq!(s_u64_ids, vec![100, 400, 200, 300]);
+
+        // Cross-type numeric filter: Float scalar against Int64 column.
+        let f_int = filter_batch(
+            &batch,
+            &[Predicate::Gt { column: "n".into(), value: ScalarValue::Float(0.5) }],
+            "id",
+        )
+        .unwrap();
+        let f_int_ids: Vec<u64> = f_int.selection.iter().map(|r| r.0).collect();
+        assert_eq!(f_int_ids, vec![100, 400]);
+
+        // Utf8 InSet & ordering predicates (zero-clone &str comparisons).
+        let f_str = filter_batch(
+            &batch,
+            &[Predicate::InSet {
+                column: "g".into(),
+                values: vec![ScalarValue::Text("alpha".into()), ScalarValue::Text("gamma".into())],
+            }],
+            "id",
+        )
+        .unwrap();
+        let f_str_ids: Vec<u64> = f_str.selection.iter().map(|r| r.0).collect();
+        assert_eq!(f_str_ids, vec![200, 400]);
+
+        let f_gt = filter_batch(
+            &batch,
+            &[Predicate::Gt { column: "g".into(), value: ScalarValue::Text("alpha".into()) }],
+            "id",
+        )
+        .unwrap();
+        let f_gt_ids: Vec<u64> = f_gt.selection.iter().map(|r| r.0).collect();
+        assert_eq!(f_gt_ids, vec![100, 400]);
     }
 }

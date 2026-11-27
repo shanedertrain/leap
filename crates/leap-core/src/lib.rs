@@ -12,6 +12,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 pub mod ipc;
+pub mod row_bitmap;
+
+pub use row_bitmap::CompactRowStates;
 
 // ---------------------------------------------------------------------------
 // Identity newtypes

@@ -13,6 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use egui::{ColorImage, Context, Event, UserData, ViewportCommand};
 use leap_core::{AnalysisPlatform, RowId, SelectionSet};
@@ -55,6 +56,16 @@ pub struct LiveStateSnapshot {
     pub labeled_count: usize,
     #[serde(default)]
     pub table_script_count: usize,
+    #[serde(default)]
+    pub table_heap_bytes: usize,
+    #[serde(default)]
+    pub row_states_heap_bytes: usize,
+    #[serde(default)]
+    pub gpu_active: bool,
+    #[serde(default)]
+    pub gpu_vram_bytes: usize,
+    #[serde(default)]
+    pub gpu_upload_ms: f64,
 }
 
 /// Top-level JSON scenario file passed via `--script <path>`.
@@ -177,6 +188,14 @@ pub enum HarnessStep {
     DumpState {
         path: String,
     },
+    /// Benchmark `count` consecutive live frames (with optional interactive pan/zoom)
+    /// and write structured FPS, latency percentiles, GPU telemetry, and RSS JSON to `out_path`.
+    BenchPlotFrames {
+        count: u32,
+        #[serde(default)]
+        pan_zoom: bool,
+        out_path: String,
+    },
     Quit,
 }
 
@@ -196,6 +215,16 @@ struct StabilityWatch {
     baseline_h: f32,
 }
 
+struct BenchWatch {
+    target_frames: u32,
+    warmup_remaining: u8,
+    pan_zoom: bool,
+    out_path: PathBuf,
+    last_tick: Option<Instant>,
+    frame_ms: Vec<f64>,
+    uploads_at_start: u64,
+}
+
 /// `eframe::App` driver wrapping [`LeapApp`] with scripted step execution,
 /// screenshot saving, stability checking, and frame-by-frame recording.
 pub struct HarnessApp {
@@ -204,6 +233,7 @@ pub struct HarnessApp {
     step_idx: usize,
     wait_remaining: u32,
     stability: Option<StabilityWatch>,
+    bench: Option<BenchWatch>,
     pending_screenshot: Option<PathBuf>,
     record_frames_dir: Option<PathBuf>,
     record_every: u32,
@@ -227,6 +257,7 @@ impl HarnessApp {
             step_idx: 0,
             wait_remaining: 0,
             stability: None,
+            bench: None,
             pending_screenshot: None,
             record_frames_dir: opts.record_frames_dir,
             record_every: opts.record_every.max(1),
@@ -286,7 +317,10 @@ impl HarnessApp {
     }
 
     fn advance_script(&mut self, ctx: &Context) {
-        if self.quitting || self.pending_screenshot.is_some() || self.pending_record_frame.is_some()
+        if self.quitting
+            || self.pending_screenshot.is_some()
+            || self.pending_record_frame.is_some()
+            || self.bench.is_some()
         {
             return;
         }
@@ -588,11 +622,169 @@ impl HarnessApp {
                     Err(e) => self.fail(ctx, format!("serialize state failed: {e}")),
                 }
             }
+            HarnessStep::BenchPlotFrames {
+                count,
+                pan_zoom,
+                out_path,
+            } => {
+                let target = count.max(1);
+                let out = PathBuf::from(out_path);
+                if let Some(parent) = out.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                let uploads_at_start = self.app.gpu_telemetry().upload_count;
+                self.bench = Some(BenchWatch {
+                    target_frames: target,
+                    // 2 warmup frames: frame 1 stages + runs the initial GL PaintCallback upload,
+                    // frame 2 snapshots post-upload `upload_count` and starts steady-state timing.
+                    warmup_remaining: 2,
+                    pan_zoom,
+                    out_path: out,
+                    last_tick: None,
+                    frame_ms: Vec::with_capacity(target as usize),
+                    uploads_at_start,
+                });
+            }
             HarnessStep::Quit => {
                 self.quitting = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }
+    }
+
+    fn step_bench_before_render(&mut self) {
+        let Some(ref bench) = self.bench else { return };
+        if bench.warmup_remaining > 0 || !bench.pan_zoom {
+            return;
+        }
+        let step_i = bench.frame_ms.len();
+        let dir = if (step_i / 15) % 2 == 0 { 1.0 } else { -1.0 };
+        let factor = if (step_i / 15) % 2 == 0 { 0.995 } else { 1.0 / 0.995 };
+        let canvas = self.app.interactive_graph_builder_mut().gpu_canvas_mut();
+        let b = canvas.view_bounds();
+        let dx = b.span_x() * 0.005 * dir;
+        let dy = b.span_y() * 0.003 * dir;
+        let cx = 0.5 * (b.x_min + b.x_max);
+        let cy = 0.5 * (b.y_min + b.y_max);
+        canvas.set_view_bounds(b.pan(dx, dy).zoom_about(cx, cy, factor));
+    }
+
+    fn step_bench_after_render(&mut self, ctx: &Context) {
+        let now = Instant::now();
+        let done_bench = if let Some(ref mut bench) = self.bench {
+            if bench.warmup_remaining > 0 {
+                bench.warmup_remaining -= 1;
+                if bench.warmup_remaining == 0 {
+                    bench.uploads_at_start = self.app.gpu_telemetry().upload_count;
+                    bench.last_tick = Some(now);
+                }
+                ctx.request_repaint();
+                return;
+            }
+            if let Some(prev) = bench.last_tick {
+                bench.frame_ms.push(now.duration_since(prev).as_secs_f64() * 1000.0);
+            }
+            bench.last_tick = Some(now);
+            if bench.frame_ms.len() >= bench.target_frames as usize {
+                self.bench.take()
+            } else {
+                ctx.request_repaint();
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(bench) = done_bench {
+            let mut sorted = bench.frame_ms.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let n = sorted.len().max(1);
+            let sum: f64 = sorted.iter().sum();
+            let mean_ms = sum / n as f64;
+            let min_ms = sorted.first().copied().unwrap_or(0.0);
+            let max_ms = sorted.last().copied().unwrap_or(0.0);
+            let p50_ms = percentile_sorted_f64(&sorted, 0.50);
+            let p95_ms = percentile_sorted_f64(&sorted, 0.95);
+            let p99_ms = percentile_sorted_f64(&sorted, 0.99);
+            let fps = if mean_ms > 0.0 { 1000.0 / mean_ms } else { 0.0 };
+            let gpu = self.app.gpu_telemetry();
+            let (vm_rss_mb, vm_hwm_mb) = read_proc_rss_hwm_mb();
+            let report = serde_json::json!({
+                "frames": sorted.len(),
+                "pan_zoom": bench.pan_zoom,
+                "row_count": self.app.row_count(),
+                "column_count": self.app.columns().len(),
+                "mean_ms": mean_ms,
+                "min_ms": min_ms,
+                "max_ms": max_ms,
+                "p50_ms": p50_ms,
+                "p95_ms": p95_ms,
+                "p99_ms": p99_ms,
+                "fps": fps,
+                "uploads_during_bench": gpu.upload_count.saturating_sub(bench.uploads_at_start),
+                "gpu_telemetry": gpu,
+                "table_heap_bytes": self.app.table().estimated_heap_bytes(),
+                "row_states_heap_bytes": self.app.compact_row_states().estimated_heap_bytes(),
+                "vm_rss_mb": vm_rss_mb,
+                "vm_hwm_mb": vm_hwm_mb,
+                "frame_ms": bench.frame_ms,
+            });
+            match serde_json::to_string_pretty(&report) {
+                Ok(json) => {
+                    if let Err(e) = std::fs::write(&bench.out_path, json) {
+                        self.fail(
+                            ctx,
+                            format!("cannot write bench report {}: {e}", bench.out_path.display()),
+                        );
+                    } else {
+                        eprintln!(
+                            "[leap-harness] bench_plot_frames OK ({} frames, mean={mean_ms:.2}ms, p95={p95_ms:.2}ms, fps={fps:.1}, uploads_during={})",
+                            sorted.len(),
+                            gpu.upload_count.saturating_sub(bench.uploads_at_start),
+                        );
+                    }
+                }
+                Err(e) => self.fail(ctx, format!("serialize bench report failed: {e}")),
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn percentile_sorted_f64(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f64 * p.clamp(0.0, 1.0)).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn read_proc_rss_hwm_mb() -> (Option<f64>, Option<f64>) {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(raw) = std::fs::read_to_string("/proc/self/status") else {
+            return (None, None);
+        };
+        let mut rss_kb: Option<f64> = None;
+        let mut hwm_kb: Option<f64> = None;
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                if let Some(val) = rest.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
+                    rss_kb = Some(val);
+                }
+            } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+                if let Some(val) = rest.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
+                    hwm_kb = Some(val);
+                }
+            }
+        }
+        (rss_kb.map(|k| k / 1024.0), hwm_kb.map(|k| k / 1024.0))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (None, None)
     }
 }
 
@@ -601,8 +793,14 @@ impl eframe::App for HarnessApp {
         self.frame_count += 1;
         self.handle_screenshot_events(ctx);
 
+        // Apply optional deterministic pan/zoom delta before rendering the frame.
+        self.step_bench_before_render();
+
         // Render the application UI.
         self.app.render(ctx);
+
+        // Record benchmark frame timings if a BenchPlotFrames step is active.
+        self.step_bench_after_render(ctx);
 
         // Advance scripted steps after the first warm-up frame so viewport size
         // and native DPI have settled.
@@ -633,11 +831,16 @@ impl eframe::App for HarnessApp {
             && (self.pending_screenshot.is_some()
                 || self.pending_record_frame.is_some()
                 || self.stability.is_some()
+                || self.bench.is_some()
                 || self.wait_remaining > 0
                 || self.step_idx < self.steps.len());
         if active {
             ctx.request_repaint();
         }
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.app.on_exit(gl);
     }
 }
 
@@ -691,12 +894,13 @@ mod tests {
                 {"action": "switch_profile", "profile": "modern"},
                 {"action": "screenshot", "path": "out.png"},
                 {"action": "dump_state", "path": "state.json"},
+                {"action": "bench_plot_frames", "count": 30, "pan_zoom": true, "out_path": "bench.json"},
                 {"action": "quit"}
             ]
         }"#;
         let parsed: Scenario = serde_json::from_str(json).expect("parse scenario");
         assert_eq!(parsed.name, "smoke");
-        assert_eq!(parsed.steps.len(), 7);
+        assert_eq!(parsed.steps.len(), 8);
     }
 
     #[test]

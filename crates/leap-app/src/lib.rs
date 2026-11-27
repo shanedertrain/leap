@@ -27,23 +27,26 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::collections::HashMap;
 
 use egui::Context;
 use leap_core::{
-    AnalysisPlatform, CellValue, ColumnMeta, DatasetVersion, EditOp, LeapError, ModelingType,
-    RowId, SelectionSet, Units,
+    AnalysisPlatform, CellValue, ColumnMeta, CompactRowStates, DatasetVersion, EditOp, LeapError,
+    ModelingType, RowId, SelectionSet, Units,
 };
 use leap_data::formula::{FormulaSet, Value as FormulaValue};
 use leap_data::history::History;
 use leap_data::project::{AnalysisRecord, CrashPoint, Project, ProjectStore, SelectionRecord};
 use leap_data::query::SortOrder;
+use leap_data::table::ColumnarTable;
 
 pub mod analysis;
 pub mod bayes_panel;
 pub mod doe_panel;
+pub mod gpu_plot;
 pub mod grid;
 pub mod harness;
 pub mod ipc;
@@ -124,31 +127,165 @@ fn spawn_browser_opener(target: &str) {
     let _ = cmd.spawn();
 }
 
-/// Full application state snapshot used by undo/redo.
+/// O(1) delta undo/redo entry (never clones multi-million-row datasets).
 #[derive(Debug, Clone)]
-struct StateSnapshot {
-    rows: Vec<Vec<CellValue>>,
-    ids: Vec<u64>,
-    columns: Vec<ColumnMeta>,
-    history: History,
+enum UndoEntry {
+    SetCell {
+        row: usize,
+        col: usize,
+        prev_value: CellValue,
+        prev_history: History,
+    },
+    SetColumnMeta {
+        col: usize,
+        prev_meta: ColumnMeta,
+        prev_history: History,
+    },
+    AddColumn {
+        prev_history: History,
+    },
+    ReplaceTable {
+        table: Arc<ColumnarTable>,
+        history: History,
+    },
 }
 
-impl StateSnapshot {
-    fn capture(app: &LeapApp) -> Self {
-        Self {
-            rows: app.rows.clone(),
-            ids: app.ids.clone(),
-            columns: app.columns.clone(),
-            history: app.history.clone(),
+impl UndoEntry {
+    /// Apply this entry to `app` and return the inverse entry for the opposite stack.
+    fn apply_and_invert(self, app: &mut LeapApp) -> Self {
+        match self {
+            UndoEntry::SetCell {
+                row,
+                col,
+                prev_value,
+                prev_history,
+            } => {
+                let current_val = Arc::make_mut(&mut app.table)
+                    .set_cell(row, col, prev_value)
+                    .unwrap_or(CellValue::Null);
+                let old_history = std::mem::replace(&mut app.history, prev_history);
+                UndoEntry::SetCell {
+                    row,
+                    col,
+                    prev_value: current_val,
+                    prev_history: old_history,
+                }
+            }
+            UndoEntry::SetColumnMeta {
+                col,
+                prev_meta,
+                prev_history,
+            } => {
+                let current_meta = Arc::make_mut(&mut app.table)
+                    .set_column_meta(col, prev_meta.clone())
+                    .unwrap_or(prev_meta);
+                let old_history = std::mem::replace(&mut app.history, prev_history);
+                UndoEntry::SetColumnMeta {
+                    col,
+                    prev_meta: current_meta,
+                    prev_history: old_history,
+                }
+            }
+            UndoEntry::AddColumn { prev_history } => {
+                let old_table = Arc::clone(&app.table);
+                let old_history = std::mem::replace(&mut app.history, prev_history);
+                let _ = Arc::make_mut(&mut app.table).remove_last_column();
+                UndoEntry::ReplaceTable {
+                    table: old_table,
+                    history: old_history,
+                }
+            }
+            UndoEntry::ReplaceTable { table, history } => {
+                let old_table = std::mem::replace(&mut app.table, table);
+                let old_history = std::mem::replace(&mut app.history, history);
+                UndoEntry::ReplaceTable {
+                    table: old_table,
+                    history: old_history,
+                }
+            }
         }
     }
+}
 
-    fn apply(&self, app: &mut LeapApp) {
-        app.rows = self.rows.clone();
-        app.ids = self.ids.clone();
-        app.columns = self.columns.clone();
-        app.history = self.history.clone();
+/// Render a child window as either a true movable native OS viewport
+/// (`ctx.show_viewport_immediate`) or an embedded `egui::Window`.
+///
+/// Automatically falls back to `egui::Window` when `detached == false` or when
+/// running under a headless/embedded backend (`ViewportClass::Embedded`).
+#[allow(clippy::too_many_arguments)]
+fn show_detachable_window<R>(
+    ctx: &egui::Context,
+    viewport_id: egui::ViewportId,
+    window_id: egui::Id,
+    title: &str,
+    default_size: egui::Vec2,
+    default_pos: Option<egui::Pos2>,
+    force_pos: bool,
+    min_size: egui::Vec2,
+    detached: bool,
+    open: &mut bool,
+    mut add_contents: impl FnMut(&mut egui::Ui, bool) -> R,
+) -> Option<R> {
+    if !*open {
+        return None;
     }
+    let mut result: Option<R> = None;
+    if detached {
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size(default_size)
+            .with_min_inner_size(min_size);
+        if let Some(pos) = default_pos {
+            builder = builder.with_position(pos);
+        }
+        ctx.show_viewport_immediate(viewport_id, builder, |vp_ctx, class| {
+            if class == egui::ViewportClass::Embedded {
+                let mut win = egui::Window::new(title)
+                    .id(window_id)
+                    .open(open)
+                    .collapsible(false)
+                    .resizable(true)
+                    .min_size(min_size)
+                    .default_size(default_size);
+                if let Some(pos) = default_pos {
+                    win = if force_pos {
+                        win.current_pos(pos)
+                    } else {
+                        win.default_pos(pos)
+                    };
+                }
+                win.show(vp_ctx, |ui| {
+                    result = Some(add_contents(ui, false));
+                });
+            } else {
+                egui::CentralPanel::default().show(vp_ctx, |ui| {
+                    result = Some(add_contents(ui, true));
+                });
+                if vp_ctx.input(|i| i.viewport().close_requested()) {
+                    *open = false;
+                }
+            }
+        });
+    } else {
+        let mut win = egui::Window::new(title)
+            .id(window_id)
+            .open(open)
+            .collapsible(false)
+            .resizable(true)
+            .min_size(min_size)
+            .default_size(default_size);
+        if let Some(pos) = default_pos {
+            win = if force_pos {
+                win.current_pos(pos)
+            } else {
+                win.default_pos(pos)
+            };
+        }
+        win.show(ctx, |ui| {
+            result = Some(add_contents(ui, false));
+        });
+    }
+    result
 }
 
 /// Outcome of one role-based launch: title, summary lines and the collapsible
@@ -258,12 +395,13 @@ static PLUGIN_MOUNT_SEQ: AtomicU32 = AtomicU32::new(0);
 pub struct LeapApp {
     dataset_id: String,
     source_path: Option<PathBuf>,
-    rows: Vec<Vec<CellValue>>,
-    ids: Vec<u64>,
-    columns: Vec<ColumnMeta>,
+    table: Arc<ColumnarTable>,
+    /// Lazy compatibility cache for legacy external tests calling `app.rows() -> &[Vec<CellValue>]`.
+    /// Never populated by internal `leap-app` code; cleared on every table mutation (`sync_grid`).
+    legacy_rows_cache: std::sync::OnceLock<Vec<Vec<CellValue>>>,
     history: History,
-    undo_stack: Vec<StateSnapshot>,
-    redo_stack: Vec<StateSnapshot>,
+    undo_stack: Vec<UndoEntry>,
+    redo_stack: Vec<UndoEntry>,
     selection: SelectionSet,
     grid: Grid,
     linked: LinkedPlots,
@@ -306,9 +444,9 @@ pub struct LeapApp {
     /// Last demo-registry mount failure (if any), surfaced to tests/users.
     last_engineering_mount_error: Option<String>,
     // -- WS1-WS5 upgrades --
-    /// Canonical per-row state flags, kept in lockstep with `sidebar.flags()`,
-    /// `grid.selection`, `linked.selection` and `self.selection`.
-    row_states: Vec<leap_core::RowStateFlags>,
+    /// Canonical bitset-backed per-row state flags, shared zero-copy via `Arc`
+    /// with `sidebar` and `grid`.
+    row_states: Arc<CompactRowStates>,
     /// Floating, independently-rendered multi-window reports.
     report_windows: Vec<report::ReportWindow>,
     /// Next report-window id (monotonic, avoids reuse).
@@ -449,9 +587,8 @@ impl LeapApp {
         Self {
             dataset_id: format!("dataset-{}", random_hex()),
             source_path: None,
-            rows: Vec::new(),
-            ids: Vec::new(),
-            columns: Vec::new(),
+            table: Arc::new(ColumnarTable::empty()),
+            legacy_rows_cache: std::sync::OnceLock::new(),
             history: History::new(DatasetVersion(1)),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -491,7 +628,7 @@ impl LeapApp {
             plugin_panel: plugin_panel::PluginPanel::new(),
             plugins_mount_tag: PLUGIN_MOUNT_SEQ.fetch_add(1, Ordering::Relaxed),
             last_engineering_mount_error: None,
-            row_states: Vec::new(),
+            row_states: Arc::new(CompactRowStates::new(0)),
             report_windows: Vec::new(),
             next_report_window_id: 1,
             interactive_gb: plots::InteractiveGraphBuilder::new(),
@@ -535,17 +672,45 @@ impl LeapApp {
         self.history.current_version()
     }
 
+    /// Shared handle to the zero-copy Arrow-backed table.
+    pub fn table(&self) -> &Arc<ColumnarTable> {
+        &self.table
+    }
+
+    /// Shared handle to the compact bitset-backed row states.
+    pub fn compact_row_states(&self) -> &Arc<CompactRowStates> {
+        &self.row_states
+    }
+
+    /// Number of rows in the active dataset (O(1)).
+    pub fn row_count(&self) -> usize {
+        self.table.row_count()
+    }
+
+    /// Latest GPU plot renderer telemetry (Graph Builder or Linked Scatter).
+    pub fn gpu_telemetry(&self) -> gpu_plot::GpuPlotTelemetry {
+        let gb = self.interactive_gb.gpu_telemetry();
+        if gb.gpu_active || gb.vertex_count > 0 {
+            return gb;
+        }
+        self.linked.gpu_telemetry()
+    }
+
     pub fn columns(&self) -> &[ColumnMeta] {
-        &self.columns
+        self.table.columns()
     }
 
+    /// Materialize row-major `CellValue` rows lazily (compatibility helper for legacy tests;
+    /// internal `leap-app` paths always read `self.table` directly so this stays empty in production).
     pub fn rows(&self) -> &[Vec<CellValue>] {
-        &self.rows
+        self.legacy_rows_cache
+            .get_or_init(|| self.table.to_rows())
+            .as_slice()
     }
 
-    /// Stable row identity (import-time row order), parallel to `rows`.
+    /// Stable row identity (import-time row order), parallel to `table` rows.
     pub fn ids(&self) -> &[u64] {
-        &self.ids
+        self.table.ids()
     }
 
     pub fn source_path(&self) -> Option<&Path> {
@@ -604,45 +769,53 @@ impl LeapApp {
 
     /// True once an import has populated the application.
     pub fn is_ready(&self) -> bool {
-        !self.rows.is_empty()
+        self.table.row_count() > 0
     }
 
     /// Row indices after view sort+filter (never mutates underlying data).
     pub fn visible_rows(&self) -> Vec<usize> {
-        let mut order: Vec<usize> = (0..self.rows.len()).collect();
-        if let Some((col, order_dir)) = &self.sort_view {
-            if let Some(col_idx) = self.column_index(col) {
-                order.sort_by(|&a, &b| {
-                    let ord = compare_cells(self.rows[a].get(col_idx), self.rows[b].get(col_idx));
-                    match order_dir {
-                        SortOrder::Ascending => ord,
-                        SortOrder::Descending => ord.reverse(),
-                    }
-                });
+        match (&self.sort_view, &self.filter_view) {
+            (None, None) => (0..self.table.row_count()).collect(),
+            (Some((col, order_dir)), None) => {
+                if let Some(col_idx) = self.column_index(col) {
+                    self.table.sorted_row_indices(col_idx, *order_dir)
+                } else {
+                    (0..self.table.row_count()).collect()
+                }
+            }
+            (None, Some((col, op, value))) => {
+                if let Some(col_idx) = self.column_index(col) {
+                    let limit = *value;
+                    let op = *op;
+                    self.table
+                        .filter_row_indices_numeric(col_idx, |v| op.eval(v, limit))
+                } else {
+                    (0..self.table.row_count()).collect()
+                }
+            }
+            (Some((sort_col, order_dir)), Some((filter_col, op, value))) => {
+                let mut order = if let Some(col_idx) = self.column_index(sort_col) {
+                    self.table.sorted_row_indices(col_idx, *order_dir)
+                } else {
+                    (0..self.table.row_count()).collect()
+                };
+                if let Some(f_idx) = self.column_index(filter_col) {
+                    let limit = *value;
+                    let op = *op;
+                    order.retain(|&i| {
+                        self.table
+                            .cell_f64(i, f_idx)
+                            .is_some_and(|v| !v.is_nan() && op.eval(v, limit))
+                    });
+                }
+                order
             }
         }
-        if let Some((col, op, value)) = &self.filter_view {
-            if let Some(col_idx) = self.column_index(col) {
-                let limit = Some(*value);
-                order.retain(|&i| {
-                    limit.map(|l| {
-                        self.rows[i]
-                            .get(col_idx)
-                            .map(|c| c.clone())
-                            .and_then(cell_as_f64)
-                            .map(|v| op.eval(v, l))
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(false)
-                });
-            }
-        }
-        order
     }
 
     // ── data operations ───────────────────────────────────────────────────
 
-    /// Import a CSV or Parquet file into the application.
+    /// Import a CSV or Parquet file directly into a zero-copy Arrow [`ColumnarTable`].
     ///
     /// On success the application is fresh at the given version with
     /// undo/redo cleared, the analysis reset and the selection cleared.
@@ -663,85 +836,13 @@ impl LeapApp {
             }
         };
 
-        // Cell materialization. The batch is never named in this crate; the
-        // grid is built by re-parsing CSV text, which never alters values.
-        // CSV imports read the file text directly (preserving the original
-        // cell values); Parquet imports go through the engine's canonical CSV
-        // export (integer-vs-float cell distinction may drift for `1`/`1.0`).
-        let text = if ext == "csv" {
-            std::fs::read_to_string(&path).map_err(|e| {
-                LeapError::Storage(format!("cannot read CSV {}: {e}", path.display()))
-            })?
-        } else {
-            let csv_tmp = temp_file("leap-import");
-            leap_data::io::export_csv(&outcome.batch, &csv_tmp)?;
-            let t = std::fs::read_to_string(&csv_tmp).map_err(|e| {
-                LeapError::Storage(format!("cannot read staged CSV {}: {e}", csv_tmp.display()))
-            })?;
-            let _ = std::fs::remove_file(&csv_tmp);
-            t
-        };
-
-        let raw = parse_csv_text(&text)?;
-
-        // Stable ids: prefer the engine-appended `row_id` column.
-        let row_id_idx = raw.headers.iter().position(|h| h == leap_data::io::ROW_ID_COLUMN);
-        let ids: Vec<u64> = match row_id_idx {
-            Some(idx) => raw
-                .rows
-                .iter()
-                .map(|r| parse_id_cell(&r[idx]))
-                .collect::<Result<Vec<u64>, _>>()?,
-            None => (0..raw.rows.len() as u64).collect(),
-        };
-
-        // Columns visible in the grid (row_id excluded — it lives in `ids`).
-        let grid_names: Vec<String> = raw
-            .headers
-            .iter()
-            .enumerate()
-            .filter(|(i, h)| *i != row_id_idx.unwrap_or(usize::MAX) && *h != STABLE_ID_COLUMN)
-            .map(|(_, h)| h.clone())
-            .collect();
-
-        let mut columns: Vec<ColumnMeta> = Vec::new();
-        for name in &grid_names {
-            let meta = outcome
-                .columns
-                .iter()
-                .find(|c| &c.name == name)
-                .map(|c| ColumnMeta {
-                    name: c.name.clone(),
-                    modeling_type: c.modeling_type,
-                    units: Units::none(),
-                    nullable: c.nullable,
-                })
-                .unwrap_or(ColumnMeta {
-                    name: name.clone(),
-                    modeling_type: ModelingType::Continuous,
-                    units: Units::none(),
-                    nullable: true,
-                });
-            columns.push(meta);
-        }
-
-        let mut rows: Vec<Vec<CellValue>> = Vec::with_capacity(raw.rows.len());
-        for raw_row in &raw.rows {
-            let mut cells: Vec<CellValue> = Vec::with_capacity(grid_names.len());
-            for name in &grid_names {
-                let idx = raw.headers.iter().position(|h| h == name).expect("grid column present");
-                let text = raw_row[idx].as_deref().unwrap_or("");
-                cells.push(parse_cell_text(text));
-            }
-            rows.push(cells);
-        }
+        let table = ColumnarTable::from_import_outcome(outcome)?;
+        let n_rows = table.row_count();
 
         self.dataset_id = format!("dataset-{}", &random_hex()[..8]);
         self.source_path = Some(path);
         self.is_demo_dataset = false;
-        self.rows = rows;
-        self.ids = ids;
-        self.columns = columns;
+        self.table = Arc::new(table);
         self.history = History::new(DatasetVersion(1));
         self.undo_stack.clear();
         self.redo_stack.clear();
@@ -754,7 +855,7 @@ impl LeapApp {
         self.sort_view = None;
         self.filter_view = None;
         self.dataset_label = None;
-        self.row_states = vec![leap_core::RowStateFlags::default(); self.rows.len()];
+        self.row_states = Arc::new(CompactRowStates::new(n_rows));
         self.report_windows.clear();
         self.focused_report = None;
         self.report_layout = ReportLayout::default();
@@ -775,7 +876,7 @@ impl LeapApp {
         let idx = self.column_index(column).ok_or_else(|| {
             LeapError::InvalidInput(format!("unknown column {column:?}"))
         })?;
-        let old = self.columns[idx].clone();
+        let old = self.table.columns()[idx].clone();
         if old == new_meta {
             return Err(LeapError::InvalidInput("column metadata unchanged".to_string()));
         }
@@ -784,7 +885,12 @@ impl LeapApp {
             old: old.clone(),
             new: new_meta.clone(),
         };
-        self.undo_stack.push(StateSnapshot::capture(self));
+        let undo_entry = UndoEntry::SetColumnMeta {
+            col: idx,
+            prev_meta: old,
+            prev_history: self.history.clone(),
+        };
+        self.undo_stack.push(undo_entry);
         self.redo_stack.clear();
         self.history
             .apply(vec![op])
@@ -792,7 +898,7 @@ impl LeapApp {
         if self.undo_stack.len() > MAX_UNDO_DEPTH {
             self.undo_stack.remove(0);
         }
-        self.columns[idx] = new_meta;
+        Arc::make_mut(&mut self.table).set_column_meta(idx, new_meta);
         self.sync_grid();
         Ok(())
     }
@@ -804,25 +910,31 @@ impl LeapApp {
         let col_idx = self.column_index(column).ok_or_else(|| {
             LeapError::InvalidInput(format!("unknown column {column:?}"))
         })?;
-        if row_idx >= self.rows.len() {
+        if row_idx >= self.table.row_count() {
             return Err(LeapError::InvalidInput(format!(
                 "row index {row_idx} out of range ({} rows)",
-                self.rows.len()
+                self.table.row_count()
             )));
         }
-        let old_value = self.rows[row_idx][col_idx].clone();
+        let old_value = self.table.cell(row_idx, col_idx);
         let new_value = parse_cell_text(raw);
         if old_value == new_value {
             return Ok(false);
         }
 
         let op = EditOp::SetCell {
-            row_id: RowId(self.ids[row_idx]),
+            row_id: RowId(self.table.ids()[row_idx]),
             col: column.to_string(),
             old: Some(old_value.clone()),
             new: new_value.clone(),
         };
-        self.undo_stack.push(StateSnapshot::capture(self));
+        let undo_entry = UndoEntry::SetCell {
+            row: row_idx,
+            col: col_idx,
+            prev_value: old_value,
+            prev_history: self.history.clone(),
+        };
+        self.undo_stack.push(undo_entry);
         self.redo_stack.clear();
         self.history
             .apply(vec![op])
@@ -830,7 +942,7 @@ impl LeapApp {
         if self.undo_stack.len() > MAX_UNDO_DEPTH {
             self.undo_stack.remove(0);
         }
-        self.rows[row_idx][col_idx] = new_value.clone();
+        Arc::make_mut(&mut self.table).set_cell(row_idx, col_idx, new_value)?;
 
         // If the edited column is the one the current analysis fitted against,
         // staleness is already derived from the version bump in `history`.
@@ -860,13 +972,20 @@ impl LeapApp {
         let (Some(x_idx), Some(y_idx)) = (x_idx, y_idx) else {
             return out;
         };
+        let ids = self.table.ids();
+        if self.sort_view.is_none() && self.filter_view.is_none() {
+            out.reserve(self.table.row_count());
+            self.table.for_each_finite_xy(x_idx, y_idx, None, |i, x, y| {
+                out.push(ScatterPoint::new(RowId(ids[i]), x, y));
+            });
+            return out;
+        }
         for i in self.visible_rows() {
-            let x = self.rows[i].get(x_idx).map(|c| c.clone()).and_then(cell_as_f64);
-            let y = self.rows[i].get(y_idx).map(|c| c.clone()).and_then(cell_as_f64);
-            if let (Some(x), Some(y)) = (x, y) {
-                if x.is_finite() && y.is_finite() {
-                    out.push(ScatterPoint::new(RowId(self.ids[i]), x, y));
-                }
+            if let (Some(x), Some(y)) = (self.table.cell_f64(i, x_idx), self.table.cell_f64(i, y_idx))
+                && x.is_finite()
+                && y.is_finite()
+            {
+                out.push(ScatterPoint::new(RowId(ids[i]), x, y));
             }
         }
         out
@@ -876,7 +995,7 @@ impl LeapApp {
     pub fn set_selection(&mut self, sel: SelectionSet) {
         self.selection = sel.clone();
         self.linked.selection = sel.clone();
-        self.grid.selection = sel.clone();
+        self.grid.selection = sel;
         // Mirror selection flags into the row-state canonical set + sidebar
         // (preserving excluded/hidden/labeled flags; excluded rows never selected).
         self.sync_flags_from_selection();
@@ -889,28 +1008,28 @@ impl LeapApp {
     /// Invert selection (excluding rows stay excluded).
     pub fn invert_selection(&mut self) {
         self.sidebar.invert_selection();
-        self.row_states = self.sidebar.flags().to_vec();
+        self.row_states = Arc::clone(self.sidebar.compact_flags());
         self.commit_row_states();
     }
 
     /// Exclude the selected rows.
     pub fn exclude_selected(&mut self) {
         self.sidebar.exclude_selected();
-        self.row_states = self.sidebar.flags().to_vec();
+        self.row_states = Arc::clone(self.sidebar.compact_flags());
         self.commit_row_states();
     }
 
     /// Clear all exclusion flags.
     pub fn clear_exclusions(&mut self) {
         self.sidebar.clear_exclusions();
-        self.row_states = self.sidebar.flags().to_vec();
+        self.row_states = Arc::clone(self.sidebar.compact_flags());
         self.commit_row_states();
     }
 
     /// Clear all labeled flags.
     pub fn clear_labels(&mut self) {
         self.sidebar.clear_labels();
-        self.row_states = self.sidebar.flags().to_vec();
+        self.row_states = Arc::clone(self.sidebar.compact_flags());
         self.commit_row_states();
     }
 
@@ -936,24 +1055,24 @@ impl LeapApp {
         self.filter_view = None;
     }
 
-    /// Undo the most recent edit batch. Returns false when nothing is undoable.
+    /// Undo the most recent edit batch in O(1). Returns false when nothing is undoable.
     pub fn undo(&mut self) -> bool {
-        let Some(state) = self.undo_stack.pop() else {
+        let Some(entry) = self.undo_stack.pop() else {
             return false;
         };
-        self.redo_stack.push(StateSnapshot::capture(self));
-        state.apply(self);
+        let inverse = entry.apply_and_invert(self);
+        self.redo_stack.push(inverse);
         self.sync_grid();
         true
     }
 
-    /// Redo the most recently undone edit batch. Returns false when nothing is redoable.
+    /// Redo the most recently undone edit batch in O(1). Returns false when nothing is redoable.
     pub fn redo(&mut self) -> bool {
-        let Some(state) = self.redo_stack.pop() else {
+        let Some(entry) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack.push(StateSnapshot::capture(self));
-        state.apply(self);
+        let inverse = entry.apply_and_invert(self);
+        self.undo_stack.push(inverse);
         self.sync_grid();
         true
     }
@@ -961,14 +1080,15 @@ impl LeapApp {
     // ── derived state ─────────────────────────────────────────────────────
 
     fn column_index(&self, column: &str) -> Option<usize> {
-        self.columns.iter().position(|c| c.name == column)
+        self.table.column_index(column)
     }
 
     fn sync_grid(&mut self) {
-        let data = grid::GridData::new(self.columns.clone(), self.rows.clone());
+        self.legacy_rows_cache = std::sync::OnceLock::new();
+        let data = grid::GridData::from_table(Arc::clone(&self.table));
         let mut g = Grid::new(data);
         g.selection = self.selection.clone();
-        g.set_row_states(self.row_states.clone());
+        g.set_compact_row_states(Arc::clone(&self.row_states));
         // cells' raw form is what the editor shows; cursor is always reset on
         // structural change.
         g.cursor = grid::GridCursor::default();
@@ -979,20 +1099,25 @@ impl LeapApp {
     /// Eligible rows for analysis and plots: visible (sort/filter) rows that
     /// are explicitly selected when a selection exists.
     pub fn eligible_rows(&self) -> Eligibility {
-        let visible: Vec<usize> = self
-            .visible_rows()
-            .into_iter()
-            .filter(|&i| !self.row_states.get(i).is_some_and(|f| f.is_excluded()))
-            .collect();
+        let ids = self.table.ids();
+        let has_excluded = self.row_states.excluded_count() > 0;
+        let visible: Vec<usize> = if has_excluded {
+            self.visible_rows()
+                .into_iter()
+                .filter(|&i| !self.row_states.is_excluded(i))
+                .collect()
+        } else {
+            self.visible_rows()
+        };
         if self.selection.is_empty() {
-            let row_ids = visible.iter().map(|&i| RowId(self.ids[i])).collect();
+            let row_ids = visible.iter().map(|&i| RowId(ids[i])).collect();
             Eligibility { indices: visible, row_ids, selected_only: false }
         } else {
             let filtered: Vec<usize> = visible
                 .into_iter()
-                .filter(|&i| self.selection.contains(RowId(self.ids[i])))
+                .filter(|&i| self.selection.contains(RowId(ids[i])))
                 .collect();
-            let row_ids = filtered.iter().map(|&i| RowId(self.ids[i])).collect();
+            let row_ids = filtered.iter().map(|&i| RowId(ids[i])).collect();
             Eligibility { indices: filtered, row_ids, selected_only: true }
         }
     }
@@ -1002,15 +1127,8 @@ impl LeapApp {
     pub fn active_numeric_columns(&self) -> Vec<(String, Vec<f64>)> {
         let eligible = self.eligible_rows().indices;
         let mut out = Vec::new();
-        for (ci, col) in self.columns.iter().enumerate() {
-            let mut vals = Vec::new();
-            for &i in &eligible {
-                if let Some(v) = self.rows[i].get(ci).map(|c| c.clone()).and_then(|c| cell_as_f64(c)) {
-                    if v.is_finite() {
-                        vals.push(v);
-                    }
-                }
-            }
+        for (ci, col) in self.table.columns().iter().enumerate() {
+            let vals = self.table.extract_f64_column(ci, &eligible);
             if !vals.is_empty() {
                 out.push((col.name.clone(), vals));
             }
@@ -1024,24 +1142,24 @@ impl LeapApp {
         let y_idx = self.column_index(y_col);
         let mut xs = Vec::new();
         let mut ys = Vec::new();
-        let mut ids = Vec::new();
+        let mut ids_out = Vec::new();
         let mut indices = Vec::new();
         let (Some(x_idx), Some(y_idx)) = (x_idx, y_idx) else {
-            return (xs, ys, ids, indices);
+            return (xs, ys, ids_out, indices);
         };
+        let ids = self.table.ids();
         for i in self.eligible_rows().indices {
-            let x = self.rows[i].get(x_idx).map(|c| c.clone()).and_then(|c| cell_as_f64(c));
-            let y = self.rows[i].get(y_idx).map(|c| c.clone()).and_then(|c| cell_as_f64(c));
-            if let (Some(x), Some(y)) = (x, y) {
-                if x.is_finite() && y.is_finite() {
-                    xs.push(x);
-                    ys.push(y);
-                    ids.push(self.ids[i]);
-                    indices.push(i);
-                }
+            if let (Some(x), Some(y)) = (self.table.cell_f64(i, x_idx), self.table.cell_f64(i, y_idx))
+                && x.is_finite()
+                && y.is_finite()
+            {
+                xs.push(x);
+                ys.push(y);
+                ids_out.push(ids[i]);
+                indices.push(i);
             }
         }
-        (xs, ys, ids, indices)
+        (xs, ys, ids_out, indices)
     }
 
     /// Fit OLS on the eligible subset and populate the analysis state.
@@ -1183,77 +1301,43 @@ impl LeapApp {
         let old_note = self.sidebar.note.clone();
         let old_scripts = self.sidebar.scripts.clone();
         let version = self.version().0;
-        let columns = self.columns.clone();
-        let row_count = self.rows.len();
-        let flags = self.row_states.clone();
-        let mut new_sidebar = sidebar::Sidebar::new(name, version, columns, row_count).with_flags(flags);
+        let columns = self.table.columns().to_vec();
+        let row_count = self.table.row_count();
+        let flags = Arc::clone(&self.row_states);
+        let mut new_sidebar =
+            sidebar::Sidebar::new(name, version, columns, row_count).with_compact_flags(flags);
         new_sidebar.note = old_note;
         new_sidebar.scripts = old_scripts;
         self.sidebar = new_sidebar;
     }
 
-    /// Resize the per-row state vector to match the table and normalize the
-    /// strict selected/excluded invariant (no row is both selected and excluded).
+    /// Resize the compact bitset row-state store to match the table length.
     fn ensure_row_states(&mut self) {
-        if self.row_states.len() != self.rows.len() {
-            self.row_states.resize(self.rows.len(), leap_core::RowStateFlags::default());
-        }
-        for i in 0..self.row_states.len() {
-            let f = self.row_states[i].clone();
-            let selected = f.is_selected() && !f.is_excluded();
-            let excluded = f.is_excluded();
-            self.row_states[i] = leap_core::RowStateFlags::new(
-                selected,
-                excluded,
-                f.is_hidden(),
-                f.is_labeled(),
-                f.color(),
-                f.marker(),
-            )
-            .unwrap_or_else(|_| leap_core::RowStateFlags::default());
+        let n = self.table.row_count();
+        if self.row_states.len() != n {
+            Arc::make_mut(&mut self.row_states).resize(n);
         }
     }
 
     /// Mirror the canonical `row_states` into the 3-pane sidebar, the grid
-    /// gutter and the x3 selection sets; derive `selection` from the selected bits.
+    /// gutter and the selection sets in O(1) Arc clones + O(N/64) selection extraction.
     fn commit_row_states(&mut self) {
         self.ensure_row_states();
-        let selected_ids: Vec<RowId> = self
-            .row_states
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.is_selected())
-            .filter_map(|(i, _)| self.ids.get(i).copied().map(RowId))
-            .collect();
-        let set = SelectionSet::from_ids(selected_ids);
+        let set = self.row_states.to_selection_set(self.table.ids());
         self.selection = set.clone();
         self.linked.selection = set.clone();
-        self.grid.selection = set.clone();
-        self.grid.set_row_states(self.row_states.clone());
-        self.sidebar.set_flags(self.row_states.clone());
+        self.grid.selection = set;
+        self.grid.set_compact_row_states(Arc::clone(&self.row_states));
+        self.sidebar.set_compact_flags(Arc::clone(&self.row_states));
     }
 
     /// After an explicit selection change (grid click, brush, harness step),
     /// sync the selected bits of `row_states` (excluded rows never hold selected).
     fn sync_flags_from_selection(&mut self) {
         self.ensure_row_states();
-        let sel = self.selection.clone();
-        for i in 0..self.row_states.len() {
-            let f = self.row_states[i].clone();
-            let id = self.ids.get(i).map(|&raw| RowId(raw));
-            let selected = !f.is_excluded() && id.map(|id| sel.contains(id)).unwrap_or(false);
-            self.row_states[i] = leap_core::RowStateFlags::new(
-                selected,
-                f.is_excluded(),
-                f.is_hidden(),
-                f.is_labeled(),
-                f.color(),
-                f.marker(),
-            )
-            .unwrap_or_else(|_| leap_core::RowStateFlags::default());
-        }
-        self.grid.set_row_states(self.row_states.clone());
-        self.sidebar.set_flags(self.row_states.clone());
+        Arc::make_mut(&mut self.row_states).apply_selection_set(&self.selection, self.table.ids());
+        self.grid.set_compact_row_states(Arc::clone(&self.row_states));
+        self.sidebar.set_compact_flags(Arc::clone(&self.row_states));
     }
 
     // ── workspace profiles ──────────────────────────────────────────────
@@ -1324,7 +1408,7 @@ impl LeapApp {
         res?;
         self.source_path = Some(PathBuf::from("process_yield_demo.csv"));
         self.is_demo_dataset = true;
-        for col in &mut self.columns {
+        for col in Arc::make_mut(&mut self.table).columns_mut() {
             match col.name.as_str() {
                 "temperature_c" => col.units = Units::new("C"),
                 "pressure_bar" => col.units = Units::new("bar"),
@@ -1361,7 +1445,11 @@ impl LeapApp {
         ];
         self.sidebar.set_scripts(scripts);
         self.refresh_sidebar();
-        self.sidebar_synced_key = (self.version().0, self.rows.len(), self.columns.len());
+        self.sidebar_synced_key = (
+            self.version().0,
+            self.table.row_count(),
+            self.table.column_count(),
+        );
         Ok(())
     }
 
@@ -1374,7 +1462,7 @@ impl LeapApp {
         last_error: Option<String>,
     ) -> harness::LiveStateSnapshot {
         let rect = ctx.screen_rect();
-        let counts = self.sidebar.counts();
+        let gpu = self.gpu_telemetry();
         harness::LiveStateSnapshot {
             frame_count,
             pixels_per_point: ctx.pixels_per_point(),
@@ -1387,10 +1475,10 @@ impl LeapApp {
             ready: self.is_ready(),
             dataset_name: self.sidebar.dataset_name.clone(),
             version: self.version().0,
-            row_count: self.rows.len(),
-            column_count: self.columns.len(),
-            selected_count: counts.selected.max(self.selection.len()),
-            excluded_count: counts.excluded,
+            row_count: self.table.row_count(),
+            column_count: self.table.column_count(),
+            selected_count: self.row_states.selected_count().max(self.selection.len()),
+            excluded_count: self.row_states.excluded_count(),
             report_nodes: self.report_tree.iter().map(|n| n.title.clone()).collect(),
             launch_open: self.launch_open,
             graph_builder_open: self.show_graph_builder,
@@ -1398,9 +1486,14 @@ impl LeapApp {
             has_ols_fit: self.analysis.result.is_some(),
             last_error,
             open_report_count: self.report_windows.iter().filter(|w| w.open).count(),
-            hidden_count: self.row_states.iter().filter(|f| f.is_hidden()).count(),
-            labeled_count: self.row_states.iter().filter(|f| f.is_labeled()).count(),
+            hidden_count: self.row_states.hidden_count(),
+            labeled_count: self.row_states.labeled_count(),
             table_script_count: self.sidebar.scripts.len(),
+            table_heap_bytes: self.table.estimated_heap_bytes(),
+            row_states_heap_bytes: self.row_states.estimated_heap_bytes(),
+            gpu_active: gpu.gpu_active,
+            gpu_vram_bytes: gpu.vram_bytes,
+            gpu_upload_ms: gpu.last_upload_ms,
         }
     }
 
@@ -1421,9 +1514,10 @@ impl LeapApp {
         &self.report_windows
     }
 
-    /// Convenience accessor for the canonical row-state flags (same as the sidebar).
-    pub fn row_states(&self) -> &Vec<leap_core::RowStateFlags> {
-        &self.row_states
+    /// Materialize per-row state flags (compatibility helper for tests;
+    /// internal hot paths always use [`Self::compact_row_states`]).
+    pub fn row_states(&self) -> Vec<leap_core::RowStateFlags> {
+        self.row_states.to_vec()
     }
 
     /// Whether the Graph Builder floating window is shown.
@@ -1507,9 +1601,8 @@ impl LeapApp {
     /// Replace the sidebar's per-row state flags (aligned by stable row index).
     /// Sidebar metadata (name, version, columns, note) is preserved.
     pub fn set_sidebar_flags(&mut self, flags: Vec<leap_core::RowStateFlags>) {
-        self.row_states = flags;
+        self.row_states = Arc::new(CompactRowStates::from_vec(&flags));
         self.commit_row_states();
-        self.sidebar.set_flags(self.row_states.clone());
     }
 
     pub fn launch_dialog_mut(&mut self) -> &mut launch::AnalysisLaunchDialog {
@@ -1544,44 +1637,85 @@ impl LeapApp {
         let set = FormulaSet::build(&[(name.to_string(), formula.to_string())]).map_err(|e| {
             LeapError::FormulaError(format!("invalid formula: {e}"))
         })?;
-        for dep in set.required_data_columns() {
-            if self.column_index(dep).is_none() {
-                return Err(LeapError::InvalidInput(format!(
-                    "unknown column {dep:?} in formula"
-                )));
-            }
-        }
-        let mut cells = Vec::with_capacity(self.rows.len());
-        for row in &self.rows {
-            let mut env = HashMap::new();
-            for (i, col) in self.columns.iter().enumerate() {
-                let v = row.get(i).map(|c| c.clone()).and_then(|c| cell_as_f64(c));
-                let value = match v {
+        let dep_cols: Vec<(String, usize)> = set
+            .required_data_columns()
+            .into_iter()
+            .map(|dep| {
+                let idx = self.column_index(dep).ok_or_else(|| {
+                    LeapError::InvalidInput(format!("unknown column {dep:?} in formula"))
+                })?;
+                Ok((dep.to_string(), idx))
+            })
+            .collect::<Result<Vec<_>, LeapError>>()?;
+
+        let n_rows = self.table.row_count();
+        let mut opt_vals: Vec<Option<f64>> = Vec::with_capacity(n_rows);
+        let mut any_bool = false;
+        let mut raw_cells: Vec<CellValue> = Vec::new();
+
+        for r in 0..n_rows {
+            let mut env = HashMap::with_capacity(dep_cols.len());
+            for (dep_name, col_idx) in &dep_cols {
+                let value = match self.table.cell_f64(r, *col_idx) {
                     Some(n) if n.is_finite() => FormulaValue::Number(n),
                     _ => FormulaValue::Missing,
                 };
-                env.insert(col.name.clone(), value);
+                env.insert(dep_name.clone(), value);
             }
             let evaluated = set.evaluate(name, &env).map_err(|e| {
                 LeapError::FormulaError(format!("formula evaluation failed: {e}"))
             })?;
-            cells.push(match evaluated {
-                FormulaValue::Number(n) => CellValue::Float(n),
-                FormulaValue::Bool(b) => CellValue::Text(b.to_string()),
-                FormulaValue::Missing => CellValue::Null,
-            });
+            match evaluated {
+                FormulaValue::Number(n) => {
+                    if any_bool {
+                        raw_cells.push(CellValue::Float(n));
+                    } else {
+                        opt_vals.push(Some(n));
+                    }
+                }
+                FormulaValue::Missing => {
+                    if any_bool {
+                        raw_cells.push(CellValue::Null);
+                    } else {
+                        opt_vals.push(None);
+                    }
+                }
+                FormulaValue::Bool(b) => {
+                    if !any_bool {
+                        any_bool = true;
+                        raw_cells = opt_vals
+                            .drain(..)
+                            .map(|v| v.map(CellValue::Float).unwrap_or(CellValue::Null))
+                            .collect();
+                    }
+                    raw_cells.push(CellValue::Text(b.to_string()));
+                }
+            }
         }
-        self.columns.push(ColumnMeta {
+        let meta = ColumnMeta {
             name: name.to_string(),
-            modeling_type: ModelingType::Continuous,
+            modeling_type: if any_bool {
+                ModelingType::Nominal
+            } else {
+                ModelingType::Continuous
+            },
             units: Units::none(),
             nullable: true,
-        });
-        for (i, row) in self.rows.iter_mut().enumerate() {
-            row.push(cells[i].clone());
+        };
+        if !any_bool {
+            Arc::make_mut(&mut self.table).add_numeric_column(meta, opt_vals)?;
+        } else {
+            let mut cols = self.table.columns().to_vec();
+            cols.push(meta);
+            let mut rows = self.table.to_rows();
+            for (i, row) in rows.iter_mut().enumerate() {
+                row.push(raw_cells[i].clone());
+            }
+            let new_table = ColumnarTable::from_rows(cols, &rows, self.table.ids().to_vec())?;
+            self.table = Arc::new(new_table);
         }
         self.formula_columns.push((name.to_string(), formula.to_string()));
-        self.sidebar.columns = self.columns.clone();
+        self.sidebar.columns = self.table.columns().to_vec();
         self.sync_grid();
         Ok(())
     }
@@ -1631,11 +1765,12 @@ impl LeapApp {
     fn eligible_col_with_ids(&self, col: &str) -> Vec<(RowId, f64)> {
         let mut out = Vec::new();
         let Some(idx) = self.column_index(col) else { return out };
+        let ids = self.table.ids();
         for &i in &self.eligible_rows().indices {
-            if let Some(v) = self.rows[i].get(idx).map(|c| c.clone()).and_then(|c| cell_as_f64(c)) {
-                if v.is_finite() {
-                    out.push((RowId(self.ids[i]), v));
-                }
+            if let Some(v) = self.table.cell_f64(i, idx)
+                && v.is_finite()
+            {
+                out.push((RowId(ids[i]), v));
             }
         }
         out
@@ -1788,12 +1923,13 @@ impl LeapApp {
         let mut ys = Vec::new();
         let mut design: Vec<Vec<f64>> = Vec::new();
         let mut row_ids: Vec<RowId> = Vec::new();
+        let ids = self.table.ids();
         for &i in &self.eligible_rows().indices {
-            let yval = self.rows[i].get(y_idx).map(|c| c.clone()).and_then(|c| cell_as_f64(c));
+            let yval = self.table.cell_f64(i, y_idx);
             let mut xrow = Vec::with_capacity(x_idxs.len());
             let mut ok = true;
             for &xi in &x_idxs {
-                match self.rows[i].get(xi).map(|c| c.clone()).and_then(|c| cell_as_f64(c)) {
+                match self.table.cell_f64(i, xi) {
                     Some(v) if v.is_finite() => xrow.push(v),
                     _ => { ok = false; break; }
                 }
@@ -1803,7 +1939,7 @@ impl LeapApp {
                     if v.is_finite() {
                         ys.push(v);
                         design.push(xrow);
-                        row_ids.push(RowId(self.ids[i]));
+                        row_ids.push(RowId(ids[i]));
                     }
                 }
             }
@@ -1877,12 +2013,13 @@ impl LeapApp {
             return Err(LeapError::InvalidInput("Multivariate (PCA) requires at least two Y columns".to_string()));
         }
         let indices = self.eligible_rows().indices;
+        let ids = self.table.ids();
         let mut cols: Vec<Vec<f64>> = Vec::with_capacity(request.y.len());
         for v in &request.y {
             let idx = self.column_index(v).ok_or_else(|| LeapError::InvalidInput(format!("unknown column {v:?}")))?;
             let mut col = Vec::with_capacity(indices.len());
             for &i in &indices {
-                col.push(self.rows[i].get(idx).map(|c| c.clone()).and_then(|c| cell_as_f64(c)).unwrap_or(f64::NAN));
+                col.push(self.table.cell_f64(i, idx).unwrap_or(f64::NAN));
             }
             cols.push(col);
         }
@@ -1905,7 +2042,7 @@ impl LeapApp {
             let s = res.scores.get(k);
             let p1 = s.map(|v| v.first().copied().unwrap_or(0.0)).unwrap_or(0.0);
             let p2 = s.map(|v| v.get(1).copied().unwrap_or(0.0)).unwrap_or(0.0);
-            scores.push((RowId(self.ids[i]), p1, p2));
+            scores.push((RowId(ids[i]), p1, p2));
         }
         Ok(report::ReportVisual::Multivariate {
             labels: request.y.clone(),
@@ -1920,18 +2057,10 @@ impl LeapApp {
         let x = request.x.first().ok_or_else(|| LeapError::InvalidInput("Contingency launch requires an x column".to_string()))?;
         let y_idx = self.column_index(y).ok_or_else(|| LeapError::InvalidInput(format!("unknown column {y:?}")))?;
         let x_idx = self.column_index(x).ok_or_else(|| LeapError::InvalidInput(format!("unknown column {x:?}")))?;
-        fn label_of(cell: &CellValue) -> String {
-            match cell {
-                CellValue::Text(s) => s.clone(),
-                CellValue::Int(n) => n.to_string(),
-                CellValue::Float(n) => n.to_string(),
-                CellValue::Null => String::new(),
-            }
-        }
         let mut counts: HashMap<(String, String), usize> = HashMap::new();
         for i in self.eligible_rows().indices {
-            let xl = self.rows[i].get(x_idx).map(|c| label_of(c)).unwrap_or_default();
-            let yl = self.rows[i].get(y_idx).map(|c| label_of(c)).unwrap_or_default();
+            let xl = self.table.cell_text(i, x_idx).unwrap_or_default();
+            let yl = self.table.cell_text(i, y_idx).unwrap_or_default();
             if xl.is_empty() || yl.is_empty() { continue; }
             *counts.entry((xl, yl)).or_insert(0) += 1;
         }
@@ -1975,15 +2104,8 @@ impl LeapApp {
         let idx = self.column_index(col).ok_or_else(|| {
             LeapError::InvalidInput(format!("unknown column {col:?}"))
         })?;
-        let mut out = Vec::new();
-        for i in self.eligible_rows().indices {
-            if let Some(v) = self.rows[i].get(idx).map(|c| c.clone()).and_then(|c| cell_as_f64(c)) {
-                if v.is_finite() {
-                    out.push(v);
-                }
-            }
-        }
-        Ok(out)
+        let eligible = self.eligible_rows().indices;
+        Ok(self.table.extract_f64_column(idx, &eligible))
     }
 
     fn execute_launch(&self, request: &LaunchRequest) -> Result<(String, Vec<String>), LeapError> {
@@ -2107,19 +2229,11 @@ impl LeapApp {
         })?;
         let mut groups: HashMap<String, Vec<Option<f64>>> = HashMap::new();
         for i in self.eligible_rows().indices {
-            let label = self.rows[i]
-                .get(by_idx)
-                .map(|c| match c {
-                    CellValue::Text(s) => s.clone(),
-                    CellValue::Int(n) => n.to_string(),
-                    CellValue::Float(n) => n.to_string(),
-                    CellValue::Null => String::new(),
-                })
-                .unwrap_or_default();
+            let label = self.table.cell_text(i, by_idx).unwrap_or_default();
             if label.is_empty() {
                 continue;
             }
-            let yval = self.rows[i].get(y_idx).map(|c| c.clone()).and_then(|c| cell_as_f64(c));
+            let yval = self.table.cell_f64(i, y_idx);
             groups.entry(label).or_default().push(yval);
         }
         if groups.len() != 2 {
@@ -2174,11 +2288,11 @@ impl LeapApp {
         let mut ys = Vec::new();
         let mut design: Vec<Vec<f64>> = Vec::new();
         for i in self.eligible_rows().indices {
-            let yval = self.rows[i].get(y_idx).map(|c| c.clone()).and_then(|c| cell_as_f64(c));
+            let yval = self.table.cell_f64(i, y_idx);
             let mut xrow = Vec::with_capacity(x_idxs.len());
             let mut ok = true;
             for &xi in &x_idxs {
-                match self.rows[i].get(xi).map(|c| c.clone()).and_then(|c| cell_as_f64(c)) {
+                match self.table.cell_f64(i, xi) {
                     Some(v) if v.is_finite() => xrow.push(v),
                     _ => {
                         ok = false;
@@ -2249,13 +2363,7 @@ impl LeapApp {
             })?;
             let mut col = Vec::with_capacity(indices.len());
             for &i in &indices {
-                col.push(
-                    self.rows[i]
-                        .get(idx)
-                        .map(|c| c.clone())
-                        .and_then(|c| cell_as_f64(c))
-                        .unwrap_or(f64::NAN),
-                );
+                col.push(self.table.cell_f64(i, idx).unwrap_or(f64::NAN));
             }
             cols.push(col);
         }
@@ -2295,18 +2403,10 @@ impl LeapApp {
         let x_idx = self.column_index(x).ok_or_else(|| {
             LeapError::InvalidInput(format!("unknown column {x:?}"))
         })?;
-        fn label_of(cell: &CellValue) -> String {
-            match cell {
-                CellValue::Text(s) => s.clone(),
-                CellValue::Int(n) => n.to_string(),
-                CellValue::Float(n) => n.to_string(),
-                CellValue::Null => String::new(),
-            }
-        }
         let mut counts: HashMap<(String, String), f64> = HashMap::new();
         for i in self.eligible_rows().indices {
-            let xl = self.rows[i].get(x_idx).map(|c| label_of(c)).unwrap_or_default();
-            let yl = self.rows[i].get(y_idx).map(|c| label_of(c)).unwrap_or_default();
+            let xl = self.table.cell_text(i, x_idx).unwrap_or_default();
+            let yl = self.table.cell_text(i, y_idx).unwrap_or_default();
             if xl.is_empty() || yl.is_empty() {
                 continue;
             }
@@ -2344,19 +2444,23 @@ impl LeapApp {
     /// Export the active table to a real CSV file.
     pub fn export_csv(&self, path: &Path) -> Result<(), LeapError> {
         let mut out = String::new();
-        out.push_str(&self.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(","));
+        let cols = self.table.columns();
+        out.push_str(&cols.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(","));
         out.push('\n');
-        for row in &self.rows {
-            let cells: Vec<String> = row
-                .iter()
-                .map(|c| match c {
-                    CellValue::Float(n) => format!("{n}"),
-                    CellValue::Int(n) => format!("{n}"),
-                    CellValue::Text(t) => t.clone(),
-                    CellValue::Null => String::new(),
-                })
-                .collect();
-            out.push_str(&cells.join(","));
+        let n_rows = self.table.row_count();
+        let n_cols = cols.len();
+        for r in 0..n_rows {
+            for c in 0..n_cols {
+                if c > 0 {
+                    out.push(',');
+                }
+                match self.table.cell(r, c) {
+                    CellValue::Float(n) => out.push_str(&format!("{n}")),
+                    CellValue::Int(n) => out.push_str(&format!("{n}")),
+                    CellValue::Text(t) => out.push_str(&t),
+                    CellValue::Null => {}
+                }
+            }
             out.push('\n');
         }
         std::fs::write(path, out).map_err(|e| {
@@ -2383,12 +2487,8 @@ impl LeapApp {
         let mut x_vals: Vec<f64> = Vec::with_capacity(eligible.len());
         let mut y_vals: Vec<f64> = Vec::with_capacity(eligible.len());
         for &i in &eligible {
-            x_vals.push(
-                self.rows[i].get(x_idx).map(|c| c.clone()).and_then(|c| cell_as_f64(c)).unwrap_or(f64::NAN),
-            );
-            y_vals.push(
-                self.rows[i].get(y_idx).map(|c| c.clone()).and_then(|c| cell_as_f64(c)).unwrap_or(f64::NAN),
-            );
+            x_vals.push(self.table.cell_f64(i, x_idx).unwrap_or(f64::NAN));
+            y_vals.push(self.table.cell_f64(i, y_idx).unwrap_or(f64::NAN));
         }
         let mut data = leap_plot::builder::GraphData::new()
             .numeric(x_name.clone(), x_vals)
@@ -2399,12 +2499,7 @@ impl LeapApp {
             })?;
             let labels: Vec<String> = eligible
                 .iter()
-                .map(|&i| match self.rows[i].get(ci) {
-                    Some(CellValue::Text(s)) => s.clone(),
-                    Some(CellValue::Int(n)) => n.to_string(),
-                    Some(CellValue::Float(n)) => n.to_string(),
-                    _ => String::new(),
-                })
+                .map(|&i| self.table.cell_text(i, ci).unwrap_or_default())
                 .collect();
             data = data.categorical(color.clone(), labels);
         }
@@ -2414,12 +2509,7 @@ impl LeapApp {
             })?;
             let labels: Vec<String> = eligible
                 .iter()
-                .map(|&i| match self.rows[i].get(wi) {
-                    Some(CellValue::Text(s)) => s.clone(),
-                    Some(CellValue::Int(n)) => n.to_string(),
-                    Some(CellValue::Float(n)) => n.to_string(),
-                    _ => String::new(),
-                })
+                .map(|&i| self.table.cell_text(i, wi).unwrap_or_default())
                 .collect();
             data = data.categorical(wrap.clone(), labels);
         }
@@ -2557,15 +2647,9 @@ impl LeapApp {
     /// SPC / capability value lists (no-op when there is no numeric column).
     fn sync_quality_panel_from_dataset(&mut self) {
         let mut vals: Option<Vec<f64>> = None;
-        for (ci, _col) in self.columns.iter().enumerate() {
-            let mut col = Vec::new();
-            for row in &self.rows {
-                if let Some(cell) = row.get(ci) {
-                    if let Some(v) = cell_as_f64(cell.clone()) {
-                        col.push(v);
-                    }
-                }
-            }
+        let all_idx: Vec<usize> = (0..self.table.row_count()).collect();
+        for ci in 0..self.table.column_count() {
+            let col = self.table.extract_f64_column(ci, &all_idx);
             if col.len() >= 3 {
                 vals = Some(col);
                 break;
@@ -2613,6 +2697,7 @@ impl LeapApp {
             MenuAction::GraphBuilder => self.show_graph_builder = !self.show_graph_builder,
             MenuAction::ToggleSidebar => {} // workspace.apply_event handles it
             MenuAction::ToggleToolbar => {}
+            MenuAction::ToggleDetachedWindows => {}
             MenuAction::RowsSelectAll => self.select_all_rows(),
             MenuAction::RowsClearSelection => self.clear_selection(),
             MenuAction::RowsInvertSelection => self.invert_selection(),
@@ -2626,13 +2711,14 @@ impl LeapApp {
             MenuAction::RowsClearAllStates => self.clear_all_row_states(),
             MenuAction::ColsCycleModelingType => {
                 // Cycle the modeling type of the grid cursor column.
-                let col = self.grid.cursor.col.min(self.columns.len().saturating_sub(1));
-                if self.columns.get(col).is_some() {
-                    let old = self.columns[col].modeling_type;
-                    let new = sidebar::next_type(old);
-                    self.columns[col].modeling_type = new;
+                let n_cols = self.table.column_count();
+                let col = self.grid.cursor.col.min(n_cols.saturating_sub(1));
+                if col < n_cols {
+                    let cols_mut = Arc::make_mut(&mut self.table).columns_mut();
+                    let old = cols_mut[col].modeling_type;
+                    cols_mut[col].modeling_type = sidebar::next_type(old);
                     // Also mirror into the sidebar so the badge repaints.
-                    self.sidebar.columns = self.columns.clone();
+                    self.sidebar.columns = self.table.columns().to_vec();
                     self.sync_grid();
                 }
             }
@@ -2749,18 +2835,16 @@ impl LeapApp {
         path: &Path,
         crash_point: Option<CrashPoint>,
     ) -> Result<DatasetVersion, LeapError> {
-        if self.rows.is_empty() {
+        if self.table.row_count() == 0 {
             return Err(LeapError::InvalidInput(
                 "nothing to save — no data imported".to_string(),
             ));
         }
-        let csv_tmp = temp_file("leap-save");
-        write_current_csv(self, &csv_tmp)?;
-        let outcome = leap_data::io::import_csv(&csv_tmp)?;
-        let _ = std::fs::remove_file(&csv_tmp);
+        let snapshot = self.table.to_record_batch(STABLE_ID_COLUMN)?;
 
         let columns: std::collections::BTreeMap<String, ColumnMeta> = self
-            .columns
+            .table
+            .columns()
             .iter()
             .map(|c| (c.name.clone(), c.clone()))
             .collect();
@@ -2775,7 +2859,7 @@ impl LeapApp {
         let project = Project {
             dataset_id: self.dataset_id.clone(),
             version: self.version(),
-            snapshot: outcome.batch,
+            snapshot,
             columns,
             selections,
             analyses: self.saved_analyses.clone(),
@@ -2787,70 +2871,19 @@ impl LeapApp {
         }
     }
 
-    /// Reopen a `.leap` project, restoring the application state.
+    /// Reopen a `.leap` project directly into a zero-copy [`ColumnarTable`].
     pub fn reopen_project(&mut self, path: &Path) -> Result<(), LeapError> {
         let store = ProjectStore::new(path);
         let project = store
             .open()
             .map_err(|e| LeapError::Storage(format!("cannot open project at {}: {e}", path.display())))?;
 
-        // Rebuild the grid from the persisted batch via the CSV bridge.
-        let csv_tmp = temp_file("leap-reopen");
-        leap_data::io::export_csv(&project.snapshot, &csv_tmp)?;
-        let text = std::fs::read_to_string(&csv_tmp)
-            .map_err(|e| LeapError::Storage(format!("cannot read staged CSV {}: {e}", csv_tmp.display())))?;
-        let _ = std::fs::remove_file(&csv_tmp);
-
-        let raw = parse_csv_text(&text)?;
-
-        let id_idx = raw.headers.iter().position(|h| h == STABLE_ID_COLUMN);
-        let row_id_idx = raw.headers.iter().position(|h| h == leap_data::io::ROW_ID_COLUMN);
-        let ids: Vec<u64> = match id_idx.or(row_id_idx) {
-            Some(idx) => raw
-                .rows
-                .iter()
-                .map(|r| parse_id_cell(&r[idx]))
-                .collect::<Result<Vec<u64>, _>>()?,
-            None => (0..raw.rows.len() as u64).collect(),
+        let outcome = leap_data::io::ImportOutcome {
+            batch: project.snapshot,
+            columns: project.columns.values().cloned().collect(),
         };
-
-        let grid_names: Vec<String> = raw
-            .headers
-            .iter()
-            .enumerate()
-            .filter(|(i, h)| {
-                *i != id_idx.unwrap_or(usize::MAX)
-                    && *i != row_id_idx.unwrap_or(usize::MAX)
-                    && *h != STABLE_ID_COLUMN
-            })
-            .map(|(_, h)| h.clone())
-            .collect();
-
-        let mut columns: Vec<ColumnMeta> = Vec::new();
-        for name in &grid_names {
-            let meta = project
-                .columns
-                .get(name)
-                .cloned()
-                .unwrap_or(ColumnMeta {
-                    name: name.clone(),
-                    modeling_type: ModelingType::Continuous,
-                    units: Units::none(),
-                    nullable: true,
-                });
-            columns.push(meta);
-        }
-
-        let mut rows: Vec<Vec<CellValue>> = Vec::with_capacity(raw.rows.len());
-        for raw_row in &raw.rows {
-            let mut cells: Vec<CellValue> = Vec::with_capacity(grid_names.len());
-            for name in &grid_names {
-                let idx = raw.headers.iter().position(|h| h == name).expect("grid column present");
-                let text_cell = raw_row[idx].as_deref().unwrap_or("");
-                cells.push(parse_cell_text(text_cell));
-            }
-            rows.push(cells);
-        }
+        let table = ColumnarTable::from_import_outcome(outcome)?;
+        let n_rows = table.row_count();
 
         let selection = project
             .selections
@@ -2863,9 +2896,7 @@ impl LeapApp {
         self.dataset_id = project.dataset_id.clone();
         self.source_path = Some(path.to_path_buf());
         self.is_demo_dataset = false;
-        self.rows = rows;
-        self.ids = ids;
-        self.columns = columns;
+        self.table = Arc::new(table);
         self.history = History::new(version);
         self.undo_stack.clear();
         self.redo_stack.clear();
@@ -2879,6 +2910,8 @@ impl LeapApp {
         self.sort_view = None;
         self.filter_view = None;
         self.formula_columns.clear();
+        self.row_states = Arc::new(CompactRowStates::new(n_rows));
+        self.sync_flags_from_selection();
         self.refresh_sidebar();
         self.report_tree = Vec::new();
         self.report_sink = report::ReportActionSink::default();
@@ -2936,7 +2969,7 @@ impl LeapApp {
         &self,
         target_workspace_path: &Path,
     ) -> Result<session::WorkspaceFile, LeapError> {
-        if self.rows.is_empty() {
+        if self.table.row_count() == 0 {
             return Err(LeapError::InvalidInput(
                 "nothing to save — no dataset loaded".to_string(),
             ));
@@ -2954,7 +2987,7 @@ impl LeapApp {
                 "active table has no backing file on disk — export to CSV first before saving a relative-reference .leapw workspace".to_string(),
             ));
         };
-        dataset.expected_rows = Some(self.rows.len());
+        dataset.expected_rows = Some(self.table.row_count());
         // Record base column count (excluding derived formula columns re-evaluated on open).
         let formula_names: std::collections::HashSet<&str> = self
             .formula_columns
@@ -2962,7 +2995,8 @@ impl LeapApp {
             .map(|(name, _)| name.as_str())
             .collect();
         let base_col_count = self
-            .columns
+            .table
+            .columns()
             .iter()
             .filter(|c| !formula_names.contains(c.name.as_str()))
             .count();
@@ -2972,7 +3006,8 @@ impl LeapApp {
 
         // Column modeling-type & unit overrides.
         doc.columns = self
-            .columns
+            .table
+            .columns()
             .iter()
             .map(|c| session::ColumnOverride {
                 name: c.name.clone(),
@@ -3014,27 +3049,47 @@ impl LeapApp {
             value: *value,
         });
 
-        // Sparse row states keyed by stable row ID.
+        // Sparse row states keyed by stable row ID (O(N/64 + |set bits|)).
         let mut rs = session::RowStatesSpec::default();
-        for (idx, flags) in self.row_states.iter().enumerate() {
-            let row_id = self.ids.get(idx).copied().unwrap_or(idx as u64);
-            if flags.is_selected() && !flags.is_excluded() {
-                rs.selected.push(row_id);
+        let ids = self.table.ids();
+        let n_rs = self.row_states.len().min(ids.len());
+        let collect_word_ids = |words: &[u64], out: &mut Vec<u64>| {
+            for (w_idx, &word) in words.iter().enumerate() {
+                let mut w = word;
+                let base = w_idx << 6;
+                if base >= n_rs {
+                    break;
+                }
+                while w != 0 {
+                    let tz = w.trailing_zeros() as usize;
+                    let idx = base + tz;
+                    if idx < n_rs {
+                        out.push(ids[idx]);
+                    }
+                    w &= w - 1;
+                }
             }
-            if flags.is_excluded() {
-                rs.excluded.push(row_id);
+        };
+        if self.row_states.selected_count() > 0 {
+            collect_word_ids(self.row_states.selected_words(), &mut rs.selected);
+        }
+        if self.row_states.excluded_count() > 0 {
+            collect_word_ids(self.row_states.excluded_words(), &mut rs.excluded);
+        }
+        if self.row_states.hidden_count() > 0 {
+            collect_word_ids(self.row_states.hidden_words(), &mut rs.hidden);
+        }
+        if self.row_states.labeled_count() > 0 {
+            collect_word_ids(self.row_states.labeled_words(), &mut rs.labeled);
+        }
+        for (&idx, &color) in self.row_states.sparse_colors() {
+            if idx < n_rs {
+                rs.colors.push((ids[idx], color));
             }
-            if flags.is_hidden() {
-                rs.hidden.push(row_id);
-            }
-            if flags.is_labeled() {
-                rs.labeled.push(row_id);
-            }
-            if let Some(color) = flags.color() {
-                rs.colors.push((row_id, color));
-            }
-            if let Some(marker) = flags.marker() {
-                rs.markers.push((row_id, marker));
+        }
+        for (&idx, &marker) in self.row_states.sparse_markers() {
+            if idx < n_rs {
+                rs.markers.push((ids[idx], marker));
             }
         }
         doc.row_states = rs;
@@ -3195,22 +3250,25 @@ impl LeapApp {
         // 2. Check for non-blocking dataset drift against saved dimensions.
         let drift_notice = session::check_dataset_drift(
             &doc.dataset,
-            self.rows.len(),
-            self.columns.len(),
+            self.table.row_count(),
+            self.table.column_count(),
         );
 
         // 3. Apply column modeling-type & unit overrides.
-        for ov in &doc.columns {
-            if let Some(col) = self.columns.iter_mut().find(|c| c.name == ov.name) {
-                col.modeling_type = match ov.modeling_type.to_lowercase().as_str() {
-                    "nominal" => ModelingType::Nominal,
-                    "ordinal" => ModelingType::Ordinal,
-                    _ => ModelingType::Continuous,
-                };
-                col.units = match ov.units {
-                    Some(ref u) if !u.is_empty() => Units::new(u.clone()),
-                    _ => Units::none(),
-                };
+        {
+            let cols_mut = Arc::make_mut(&mut self.table).columns_mut();
+            for ov in &doc.columns {
+                if let Some(col) = cols_mut.iter_mut().find(|c| c.name == ov.name) {
+                    col.modeling_type = match ov.modeling_type.to_lowercase().as_str() {
+                        "nominal" => ModelingType::Nominal,
+                        "ordinal" => ModelingType::Ordinal,
+                        _ => ModelingType::Continuous,
+                    };
+                    col.units = match ov.units {
+                        Some(ref u) if !u.is_empty() => Units::new(u.clone()),
+                        _ => Units::none(),
+                    };
+                }
             }
         }
         self.sync_grid();
@@ -3255,22 +3313,34 @@ impl LeapApp {
         let lab_set: std::collections::HashSet<u64> = doc.row_states.labeled.iter().copied().collect();
         let color_map: HashMap<u64, [u8; 3]> = doc.row_states.colors.iter().copied().collect();
         let marker_map: HashMap<u64, u8> = doc.row_states.markers.iter().copied().collect();
-        for i in 0..self.row_states.len() {
-            let rid = self.ids.get(i).copied().unwrap_or(i as u64);
-            let excluded = excl_set.contains(&rid);
-            let hidden = hid_set.contains(&rid);
-            let labeled = lab_set.contains(&rid);
-            let color = color_map.get(&rid).copied();
-            let marker = marker_map.get(&rid).copied();
-            self.row_states[i] = leap_core::RowStateFlags::new(
-                false,
-                excluded,
-                hidden,
-                labeled,
-                color,
-                marker,
-            )
-            .unwrap_or_else(|_| leap_core::RowStateFlags::default());
+        {
+            let rs = Arc::make_mut(&mut self.row_states);
+            rs.clear_all();
+            let ids = self.table.ids();
+            if !excl_set.is_empty()
+                || !hid_set.is_empty()
+                || !lab_set.is_empty()
+                || !color_map.is_empty()
+                || !marker_map.is_empty()
+            {
+                for (i, &rid) in ids.iter().enumerate().take(rs.len()) {
+                    if excl_set.contains(&rid) {
+                        let _ = rs.set_excluded(i, true);
+                    }
+                    if hid_set.contains(&rid) {
+                        rs.set_hidden(i, true);
+                    }
+                    if lab_set.contains(&rid) {
+                        rs.set_labeled(i, true);
+                    }
+                    if let Some(&color) = color_map.get(&rid) {
+                        rs.set_color(i, Some(color));
+                    }
+                    if let Some(&marker) = marker_map.get(&rid) {
+                        rs.set_marker(i, Some(marker));
+                    }
+                }
+            }
         }
         self.commit_row_states();
 
@@ -3284,7 +3354,11 @@ impl LeapApp {
                 .collect(),
         );
         self.refresh_sidebar();
-        self.sidebar_synced_key = (self.version().0, self.rows.len(), self.columns.len());
+        self.sidebar_synced_key = (
+            self.version().0,
+            self.table.row_count(),
+            self.table.column_count(),
+        );
 
         // 8. Re-launch saved floating analysis reports & restore layout/flags.
         self.report_windows.clear();
@@ -3330,21 +3404,8 @@ impl LeapApp {
 
         // 8b. Now restore explicit row selection highlights (excluded rows stay unselected).
         if !sel_set.is_empty() {
-            for i in 0..self.row_states.len() {
-                let rid = self.ids.get(i).copied().unwrap_or(i as u64);
-                let f = self.row_states[i].clone();
-                if !f.is_excluded() && sel_set.contains(&rid) {
-                    self.row_states[i] = leap_core::RowStateFlags::new(
-                        true,
-                        false,
-                        f.is_hidden(),
-                        f.is_labeled(),
-                        f.color(),
-                        f.marker(),
-                    )
-                    .unwrap_or_else(|_| leap_core::RowStateFlags::default());
-                }
-            }
+            let selection = SelectionSet::from_ids(sel_set.into_iter().map(RowId));
+            Arc::make_mut(&mut self.row_states).apply_selection_set(&selection, self.table.ids());
             self.commit_row_states();
         }
 
@@ -3413,15 +3474,8 @@ impl LeapApp {
 
     fn numeric_column_values(&self, name: &str) -> Option<Vec<f64>> {
         let col_idx = self.column_index(name)?;
-        let vals: Vec<f64> = self
-            .rows
-            .iter()
-            .filter_map(|row| match row.get(col_idx) {
-                Some(CellValue::Float(v)) if v.is_finite() => Some(*v),
-                Some(CellValue::Int(v)) => Some(*v as f64),
-                _ => None,
-            })
-            .collect();
+        let all_idx: Vec<usize> = (0..self.table.row_count()).collect();
+        let vals = self.table.extract_f64_column(col_idx, &all_idx);
         if vals.is_empty() { None } else { Some(vals) }
     }
 
@@ -3475,15 +3529,15 @@ impl LeapApp {
             .column_index(y_col)
             .ok_or_else(|| LeapError::InvalidInput(format!("unknown column {y_col:?}")))?;
         let mut values: Vec<leap_plot::svg::HistogramValue> = Vec::new();
+        let ids = self.table.ids();
         for i in self.eligible_rows().indices {
-            let value = self.rows[i].get(y_idx).map(|c| c.clone()).and_then(|c| cell_as_f64(c));
-            if let Some(value) = value {
-                if value.is_finite() {
-                    values.push(leap_plot::svg::HistogramValue {
-                        row_id: RowId(self.ids[i]),
-                        value,
-                    });
-                }
+            if let Some(value) = self.table.cell_f64(i, y_idx)
+                && value.is_finite()
+            {
+                values.push(leap_plot::svg::HistogramValue {
+                    row_id: RowId(ids[i]),
+                    value,
+                });
             }
         }
         if values.is_empty() {
@@ -3630,115 +3684,211 @@ impl LeapApp {
         self.render_fullscreen_overlay(ctx);
 
         let ui_dark = ctx.style().visuals.dark_mode;
-        if let Some((target, path, format, options)) =
-            plot_export::render_export_dialog(ctx, &mut self.export_dialog, ui_dark)
-        {
-            match self.export_plot(&target, &path, format, options) {
-                Ok(out) => {
-                    self.export_dialog.open = false;
-                    self.export_dialog.error = None;
-                    self.status_message = Some(format!(
-                        "Exported {} ({}x{} px, {} bytes) -> {}",
-                        target.display_name(),
-                        out.width_px,
-                        out.height_px,
-                        out.bytes,
-                        path.display()
-                    ));
-                }
-                Err(e) => {
-                    self.export_dialog.error = Some(e.to_string());
+        if self.export_dialog.open {
+            let mut open = self.export_dialog.open;
+            let mut submit = None;
+            let mut close_now = false;
+            let title = format!("Export Plot — {}", self.export_dialog.target.display_name());
+            show_detachable_window(
+                ctx,
+                egui::ViewportId::from_hash_of("leap_export_plot_win"),
+                egui::Id::new("leap_export_plot_dialog"),
+                &title,
+                egui::vec2(500.0, 310.0),
+                None,
+                false,
+                egui::vec2(440.0, 260.0),
+                self.workspace.detached_windows,
+                &mut open,
+                |ui, _| {
+                    let (s, c) =
+                        plot_export::render_export_dialog_contents(ui, &mut self.export_dialog, ui_dark);
+                    submit = s;
+                    close_now = c;
+                },
+            );
+            self.export_dialog.open = open && !close_now;
+            if let Some((target, path, format, options)) = submit {
+                match self.export_plot(&target, &path, format, options) {
+                    Ok(out) => {
+                        self.export_dialog.open = false;
+                        self.export_dialog.error = None;
+                        self.status_message = Some(format!(
+                            "Exported {} ({}x{} px, {} bytes) -> {}",
+                            target.display_name(),
+                            out.width_px,
+                            out.height_px,
+                            out.bytes,
+                            path.display()
+                        ));
+                    }
+                    Err(e) => {
+                        self.export_dialog.error = Some(e.to_string());
+                    }
                 }
             }
         }
 
-        // ── G4 Alpha dialogs ────────────────────────────────────────────
+        // ── G4 Alpha tool dialogs (detachable native OS windows when enabled) ──
 
         if self.launch_open {
-            let cols: Vec<ColumnMeta> = self.columns.clone();
+            let cols: Vec<ColumnMeta> = self.table.columns().to_vec();
+            let mut open = self.launch_open;
             let mut close_launch = false;
-            egui::Window::new("Launch Analysis")
-                .collapsible(false)
-                .resizable(true)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, |ui| {
-                    match self.launch_dialog.render_modal(ui, &cols) {
-                        launch::LaunchDialogEvent::Run(req) => {
-                            let _ = self.run_launch(req);
-                            close_launch = true;
-                        }
-                        launch::LaunchDialogEvent::Cancel => close_launch = true,
-                        launch::LaunchDialogEvent::None => {}
+            let mut pending_req: Option<LaunchRequest> = None;
+            show_detachable_window(
+                ctx,
+                egui::ViewportId::from_hash_of("leap_launch_win"),
+                egui::Id::new("leap_launch_dialog"),
+                "Launch Analysis",
+                egui::vec2(540.0, 420.0),
+                None,
+                false,
+                egui::vec2(420.0, 300.0),
+                self.workspace.detached_windows,
+                &mut open,
+                |ui, _| match self.launch_dialog.render_modal(ui, &cols) {
+                    launch::LaunchDialogEvent::Run(req) => {
+                        pending_req = Some(req);
+                        close_launch = true;
                     }
-                });
-            if close_launch {
-                self.launch_open = false;
+                    launch::LaunchDialogEvent::Cancel => close_launch = true,
+                    launch::LaunchDialogEvent::None => {}
+                },
+            );
+            if let Some(req) = pending_req {
+                let _ = self.run_launch(req);
             }
+            self.launch_open = open && !close_launch;
         }
 
         if self.formula_open {
-            egui::Window::new("Formula Column")
-                .collapsible(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, |ui| {
+            let mut open = self.formula_open;
+            let mut create_req: Option<(String, String)> = None;
+            let mut close_now = false;
+            show_detachable_window(
+                ctx,
+                egui::ViewportId::from_hash_of("leap_formula_win"),
+                egui::Id::new("leap_formula_dialog"),
+                "Formula Column",
+                egui::vec2(420.0, 220.0),
+                None,
+                false,
+                egui::vec2(340.0, 180.0),
+                self.workspace.detached_windows,
+                &mut open,
+                |ui, _| {
                     ui.label("Column name");
                     ui.text_edit_singleline(&mut self.formula_name);
                     ui.label("Formula (e.g. x * 2)");
                     ui.text_edit_multiline(&mut self.formula_src);
                     ui.horizontal(|ui| {
                         if ui.button("Create").clicked() {
-                            let name = self.formula_name.clone();
-                            let src = self.formula_src.clone();
-                            if self.add_formula_column(&name, &src).is_ok() {
-                                self.formula_open = false;
-                            }
+                            create_req = Some((self.formula_name.clone(), self.formula_src.clone()));
                         }
                         if ui.button("Cancel").clicked() {
-                            self.formula_open = false;
+                            close_now = true;
                         }
                     });
-                });
+                },
+            );
+            if let Some((name, src)) = create_req {
+                if self.add_formula_column(&name, &src).is_ok() {
+                    close_now = true;
+                }
+            }
+            self.formula_open = open && !close_now;
         }
 
         if self.summary_open {
-            egui::Window::new("Summary Table")
-                .collapsible(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, |ui| {
+            let mut open = self.summary_open;
+            let mut close_now = false;
+            let table = Arc::clone(&self.table);
+            show_detachable_window(
+                ctx,
+                egui::ViewportId::from_hash_of("leap_summary_win"),
+                egui::Id::new("leap_summary_dialog"),
+                "Summary Table",
+                egui::vec2(540.0, 360.0),
+                None,
+                false,
+                egui::vec2(380.0, 220.0),
+                self.workspace.detached_windows,
+                &mut open,
+                |ui, _| {
                     ui.heading("Columns — summary statistics");
-                    let mut columns = Vec::new();
-                    for (i, col) in self.columns.iter().enumerate() {
-                        let vals: Vec<f64> = self.rows.iter().filter_map(|r| r.get(i)).filter_map(|c| {
-                            let c = c.clone();
-                            cell_as_f64(c)
-                        }).collect();
-                        let line = if vals.is_empty() {
-                            format!("{}  (non-numeric)", col.name)
-                        } else {
-                            let n = vals.len();
-                            let mean = vals.iter().sum::<f64>() / n as f64;
-                            let sd = (vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n as f64).sqrt();
-                            let min = vals.iter().copied().fold(f64::INFINITY, f64::min);
-                            let max = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                            format!(
-                                "{}  n={}  mean={:.4}  sd={:.4}  min={:.4}  max={:.4}",
-                                col.name, n, mean, sd, min, max
-                            )
-                        };
-                        columns.push(line);
-                    }
-                    for line in &columns {
-                        ui.label(line);
-                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("summary_table_scroll")
+                        .show(ui, |ui| {
+                            let n_rows = table.row_count();
+                            for (i, col) in table.columns().iter().enumerate() {
+                                let mut n = 0usize;
+                                let mut sum = 0.0_f64;
+                                let mut min = f64::INFINITY;
+                                let mut max = f64::NEG_INFINITY;
+                                if let Some(slice) = table.f64_slice_if_dense(i) {
+                                    for &v in slice {
+                                        if v.is_finite() {
+                                            n += 1;
+                                            sum += v;
+                                            if v < min { min = v; }
+                                            if v > max { max = v; }
+                                        }
+                                    }
+                                } else {
+                                    for r in 0..n_rows {
+                                        if let Some(v) = table.cell_f64(r, i)
+                                            && v.is_finite()
+                                        {
+                                            n += 1;
+                                            sum += v;
+                                            if v < min { min = v; }
+                                            if v > max { max = v; }
+                                        }
+                                    }
+                                }
+                                let line = if n == 0 {
+                                    format!("{}  (non-numeric)", col.name)
+                                } else {
+                                    let mean = sum / n as f64;
+                                    let mut var_sum = 0.0_f64;
+                                    if let Some(slice) = table.f64_slice_if_dense(i) {
+                                        for &v in slice {
+                                            if v.is_finite() {
+                                                let d = v - mean;
+                                                var_sum += d * d;
+                                            }
+                                        }
+                                    } else {
+                                        for r in 0..n_rows {
+                                            if let Some(v) = table.cell_f64(r, i)
+                                                && v.is_finite()
+                                            {
+                                                let d = v - mean;
+                                                var_sum += d * d;
+                                            }
+                                        }
+                                    }
+                                    let sd = (var_sum / n as f64).sqrt();
+                                    format!(
+                                        "{}  n={}  mean={:.4}  sd={:.4}  min={:.4}  max={:.4}",
+                                        col.name, n, mean, sd, min, max
+                                    )
+                                };
+                                ui.label(line);
+                            }
+                        });
                     if ui.button("Close").clicked() {
-                        self.summary_open = false;
+                        close_now = true;
                     }
-                });
+                },
+            );
+            self.summary_open = open && !close_now;
         }
     }
 
-    /// Mount the active G5/G7 engineering workbench tab as a resizable child
-    /// window with export and fullscreen focus controls.
+    /// Mount the active G5/G7 engineering workbench tab as a detachable native OS
+    /// or resizable child window with export and fullscreen focus controls.
     fn render_engineering_workbench(&mut self, ctx: &Context) {
         let Some(tab) = self.engineering_tab else { return };
         if matches!(
@@ -3749,18 +3899,25 @@ impl LeapApp {
         }
         let numeric_cols = self.active_numeric_columns();
         let mut make_table = false;
+        let mut open = true;
         let mut close_now = false;
         let mut export_req: Option<(plot_export::PlotExportTarget, leap_plot::export::ExportFormat, bool)> = None;
         let mut toggle_fs = false;
+        let mut toggle_detach = false;
+        let detached = self.workspace.detached_windows;
         let active_target = self.active_engineering_export_target(tab);
-        egui::Window::new(tab.label())
-            .id(egui::Id::new(("engineering_workbench", tab.label())))
-            .collapsible(true)
-            .resizable(true)
-            .min_size(egui::vec2(480.0, 380.0))
-            .default_width(640.0)
-            .default_height(640.0)
-            .show(ctx, |ui| {
+        show_detachable_window(
+            ctx,
+            egui::ViewportId::from_hash_of(("leap_engineering_win", tab.label())),
+            egui::Id::new(("engineering_workbench", tab.label())),
+            tab.label(),
+            egui::vec2(640.0, 640.0),
+            None,
+            false,
+            egui::vec2(480.0, 380.0),
+            detached,
+            &mut open,
+            |ui, _is_native| {
                 ui.horizontal_wrapped(|ui| {
                     ui.weak("Engineering Workbench");
                     if ui.button("Demo preset").clicked() {
@@ -3776,6 +3933,12 @@ impl LeapApp {
                         if ui.small_button("Export...").clicked() {
                             export_req = Some((target.clone(), leap_plot::export::ExportFormat::Svg, true));
                         }
+                    }
+                    if ui
+                        .small_button(if detached { "Dock" } else { "Pop Out" })
+                        .clicked()
+                    {
+                        toggle_detach = true;
                     }
                     if ui
                         .small_button("Fullscreen (F11)")
@@ -3796,8 +3959,12 @@ impl LeapApp {
                     .show(ui, |ui| {
                         make_table = self.render_engineering_body(ui, tab, &numeric_cols);
                     });
-            });
-        if close_now {
+            },
+        );
+        if toggle_detach {
+            self.workspace.set_detached_windows(!detached);
+        }
+        if !open || close_now {
             self.engineering_tab = None;
         }
         if toggle_fs {
@@ -3997,13 +4164,13 @@ impl LeapApp {
                             FullscreenTarget::ReportWindow { window_id } => {
                                 if let Some(idx) = self.report_windows.iter().position(|w| w.id == *window_id && w.open) {
                                     let mut sel = self.selection.clone();
-                                    let states = self.row_states.clone();
-                                    let ids_vec = self.ids.clone();
-                                    self.report_windows[idx].render_contents_with_mode(
+                                    let states = Arc::clone(&self.row_states);
+                                    let table = Arc::clone(&self.table);
+                                    self.report_windows[idx].render_contents_with_mode_compact(
                                         ui,
                                         &mut sel,
                                         &states,
-                                        &ids_vec,
+                                        table.ids(),
                                         true,
                                         None,
                                     );
@@ -4040,13 +4207,13 @@ impl LeapApp {
                             FullscreenTarget::ReportChart { window_id, chart_key } => {
                                 if let Some(idx) = self.report_windows.iter().position(|w| w.id == *window_id && w.open) {
                                     let mut sel = self.selection.clone();
-                                    let states = self.row_states.clone();
-                                    let ids_vec = self.ids.clone();
-                                    self.report_windows[idx].render_contents_with_mode(
+                                    let states = Arc::clone(&self.row_states);
+                                    let table = Arc::clone(&self.table);
+                                    self.report_windows[idx].render_contents_with_mode_compact(
                                         ui,
                                         &mut sel,
                                         &states,
-                                        &ids_vec,
+                                        table.ids(),
                                         true,
                                         Some(chart_key.as_str()),
                                     );
@@ -4056,23 +4223,26 @@ impl LeapApp {
                                 }
                             }
                             FullscreenTarget::GraphBuilder => {
-                                let columns = self.columns.clone();
-                                let rows = self.rows.clone();
-                                let row_ids = self.ids.clone();
+                                let table = Arc::clone(&self.table);
+                                let version = self.version().0;
                                 let mut selection = self.selection.clone();
-                                let states = self.row_states.clone();
                                 self.interactive_gb.is_fullscreen = true;
-                                self.interactive_gb.render_window_contents(
+                                self.interactive_gb.is_detached = self.workspace.detached_windows;
+                                let mutated = self.interactive_gb.render_window_contents_columnar_arc(
                                     ui,
                                     &mut self.graph_builder,
-                                    &columns,
-                                    &rows,
-                                    &row_ids,
-                                    &states,
+                                    &table,
+                                    version,
+                                    &mut self.row_states,
                                     &mut selection,
                                 );
                                 self.interactive_gb.is_fullscreen = false;
-                                self.sync_brushed_selection(ctx, selection);
+                                if mutated {
+                                    self.commit_row_states();
+                                    ctx.request_repaint();
+                                } else {
+                                    self.sync_brushed_selection(ctx, selection);
+                                }
                                 let actions = self.interactive_gb.take_actions();
                                 for action in actions {
                                     match action {
@@ -4086,6 +4256,10 @@ impl LeapApp {
                                             ));
                                         }
                                         plots::GraphBuilderAction::ToggleFullscreen => restore = true,
+                                        plots::GraphBuilderAction::ToggleDetached => {
+                                            let next = !self.workspace.detached_windows;
+                                            self.workspace.set_detached_windows(next);
+                                        }
                                         plots::GraphBuilderAction::SaveScriptToTable => self.add_script_from_graph_builder(),
                                         plots::GraphBuilderAction::Reset => {}
                                         plots::GraphBuilderAction::Close => {
@@ -4114,8 +4288,23 @@ impl LeapApp {
                                     self.analysis.current_version = self.version();
                                     analysis::show(ui, &mut self.analysis);
                                 } else {
-                                    let points = self.plot_points();
-                                    self.linked.render(ui, &points, 12);
+                                    let table = Arc::clone(&self.table);
+                                    let version = self.version().0;
+                                    let x_col = self.x_col.clone().unwrap_or_else(|| "x".to_string());
+                                    let y_col = self.y_col.clone().unwrap_or_else(|| "y".to_string());
+                                    let mutated = self.linked.render_columnar_arc(
+                                        ui,
+                                        &table,
+                                        version,
+                                        &x_col,
+                                        &y_col,
+                                        &mut self.row_states,
+                                        12,
+                                    );
+                                    if mutated {
+                                        self.commit_row_states();
+                                        ctx.request_repaint();
+                                    }
                                 }
                             }
                         }
@@ -4301,7 +4490,7 @@ impl LeapApp {
         for action in actions {
             match action {
                 sidebar::SidebarAction::ModelingTypeCycled { column, new, .. } => {
-                    if let Some(col) = self.columns.get_mut(column) {
+                    if let Some(col) = Arc::make_mut(&mut self.table).columns_mut().get_mut(column) {
                         col.modeling_type = new;
                         self.sync_grid();
                     }
@@ -4316,9 +4505,8 @@ impl LeapApp {
                 | sidebar::SidebarAction::UnhideAll
                 | sidebar::SidebarAction::LabelSelected
                 | sidebar::SidebarAction::ClearLabels => {
-                    // The sidebar already applied the flag change; mirror the
-                    // resulting per-row states into the whole app.
-                    self.row_states = self.sidebar.flags().to_vec();
+                    // The sidebar already applied the flag change in O(N/64); share its Arc zero-copy.
+                    self.row_states = Arc::clone(self.sidebar.compact_flags());
                     self.commit_row_states();
                 }
                 sidebar::SidebarAction::RunScript(id) => {
@@ -4389,21 +4577,21 @@ impl LeapApp {
     /// Hide the selected rows (sidebar-side guard).
     pub fn hide_selected(&mut self) {
         self.sidebar.hide_selected();
-        self.row_states = self.sidebar.flags().to_vec();
+        self.row_states = Arc::clone(self.sidebar.compact_flags());
         self.commit_row_states();
     }
 
     /// Unhide all rows.
     pub fn unhide_all(&mut self) {
         self.sidebar.unhide_all();
-        self.row_states = self.sidebar.flags().to_vec();
+        self.row_states = Arc::clone(self.sidebar.compact_flags());
         self.commit_row_states();
     }
 
     /// Label the selected rows.
     pub fn label_selected(&mut self) {
         self.sidebar.label_selected();
-        self.row_states = self.sidebar.flags().to_vec();
+        self.row_states = Arc::clone(self.sidebar.compact_flags());
         self.commit_row_states();
     }
 
@@ -4498,23 +4686,21 @@ impl LeapApp {
             n += 1;
         }
         let residual_map: HashMap<RowId, f64> = residuals.iter().copied().collect();
-        let undo = StateSnapshot::capture(self);
-        self.columns.push(ColumnMeta {
+        let undo = UndoEntry::AddColumn {
+            prev_history: self.history.clone(),
+        };
+        let ids = self.table.ids();
+        let vals: Vec<Option<f64>> = ids
+            .iter()
+            .map(|&rid| residual_map.get(&RowId(rid)).copied())
+            .collect();
+        let meta = ColumnMeta {
             name: final_name.clone(),
             modeling_type: ModelingType::Continuous,
             units: Units::none(),
             nullable: true,
-        });
-        for row in &mut self.rows {
-            // Row ids align with self.ids (same order).
-            row.push(CellValue::Null);
-        }
-        for (i, row) in self.rows.iter_mut().enumerate() {
-            let rid = RowId(self.ids[i]);
-            if let Some(&v) = residual_map.get(&rid) {
-                row[self.columns.len() - 1] = CellValue::Float(v);
-            }
-        }
+        };
+        Arc::make_mut(&mut self.table).add_numeric_column(meta, vals)?;
         self.undo_stack.push(undo);
         self.redo_stack.clear();
         if self.undo_stack.len() > MAX_UNDO_DEPTH {
@@ -4833,58 +5019,32 @@ impl LeapApp {
         obj
     }
 
-    /// Select every non-excluded row (strictly preserving `!(selected && excluded)`).
+    /// Select every non-excluded row in O(N/64) (strictly preserving `!(selected && excluded)`).
     pub fn select_all_rows(&mut self) {
         self.ensure_row_states();
-        for f in &mut self.row_states {
-            if !f.is_excluded() {
-                *f = leap_core::RowStateFlags::new(
-                    true,
-                    false,
-                    f.is_hidden(),
-                    f.is_labeled(),
-                    f.color(),
-                    f.marker(),
-                )
-                .unwrap_or_else(|_| leap_core::RowStateFlags::default());
-            }
+        let rs = Arc::make_mut(&mut self.row_states);
+        if !rs.is_empty() {
+            rs.select_range(0, rs.len() - 1);
         }
         self.commit_row_states();
     }
 
-    /// Hide AND exclude every currently selected row in one step (`Ctrl+Shift+E`).
+    /// Hide AND exclude every currently selected row in one step in O(N/64) (`Ctrl+Shift+E`).
     pub fn hide_and_exclude_selected(&mut self) {
         self.ensure_row_states();
-        for f in &mut self.row_states {
-            if f.is_selected() {
-                *f = leap_core::RowStateFlags::new(
-                    false,
-                    true,
-                    true,
-                    f.is_labeled(),
-                    f.color(),
-                    f.marker(),
-                )
-                .unwrap_or_else(|_| leap_core::RowStateFlags::default());
-            }
-        }
+        let rs = Arc::make_mut(&mut self.row_states);
+        rs.hide_selected();
+        rs.exclude_selected();
         self.commit_row_states();
     }
 
-    /// Clear exclusions, hidden flags, and labels across all rows (`Ctrl+Shift+U`).
+    /// Clear exclusions, hidden flags, and labels across all rows in O(N/64) (`Ctrl+Shift+U`).
     pub fn clear_all_row_states(&mut self) {
         self.ensure_row_states();
-        for f in &mut self.row_states {
-            *f = leap_core::RowStateFlags::new(
-                f.is_selected(),
-                false,
-                false,
-                false,
-                f.color(),
-                f.marker(),
-            )
-            .unwrap_or_else(|_| leap_core::RowStateFlags::default());
-        }
+        let rs = Arc::make_mut(&mut self.row_states);
+        rs.clear_excluded();
+        rs.clear_hidden();
+        rs.clear_labeled();
         self.commit_row_states();
     }
 
@@ -5234,10 +5394,12 @@ impl LeapApp {
     /// Replace the active dataset with `(name, columns, rows)` — used by the DOE design export.
     fn load_dataset_cells(&mut self, name: String, columns: Vec<ColumnMeta>, rows: Vec<Vec<CellValue>>) {
         let new_version = DatasetVersion(self.version().0 + 1);
-        self.rows = rows;
-        self.ids = (0..self.rows.len() as u64).collect();
-        self.columns = columns;
-        self.row_states = vec![leap_core::RowStateFlags::default(); self.rows.len()];
+        let n_rows = rows.len();
+        let ids: Vec<u64> = (0..n_rows as u64).collect();
+        let table = ColumnarTable::from_rows(columns.clone(), &rows, ids)
+            .unwrap_or_else(|_| ColumnarTable::empty());
+        self.table = Arc::new(table);
+        self.row_states = Arc::new(CompactRowStates::new(n_rows));
         self.selection = SelectionSet::new();
         self.linked = LinkedPlots::new();
         self.analysis = AnalysisState::new(new_version);
@@ -5259,13 +5421,20 @@ impl LeapApp {
         self.redo_stack.clear();
         self.x_col = None;
         self.y_col = None;
-        self.sidebar = sidebar::Sidebar::new(name, new_version.0, self.columns.clone(), self.rows.len())
-            .with_flags(self.row_states.clone());
+        self.sidebar = sidebar::Sidebar::new(name, new_version.0, columns, n_rows)
+            .with_compact_flags(Arc::clone(&self.row_states));
         self.sidebar.scripts = Vec::new();
         self.sync_grid();
         self.commit_row_states();
-        self.sidebar_synced_key = (self.version().0, self.rows.len(), self.columns.len());
-        self.status_message = Some(format!("DOE design materialized: {} rows", self.rows.len()));
+        self.sidebar_synced_key = (
+            self.version().0,
+            self.table.row_count(),
+            self.table.column_count(),
+        );
+        self.status_message = Some(format!(
+            "DOE design materialized: {} rows",
+            self.table.row_count()
+        ));
     }
 
     /// Classic Workbench profile: table-first layout. Left 3-pane sidebar +
@@ -5274,14 +5443,18 @@ impl LeapApp {
     fn render_classic(&mut self, ctx: &Context) {
         // Rebuild the sidebar only on dataset shape/version changes (avoids
         // discarding widget focus/scroll every frame).
-        let sync_key = (self.version().0, self.rows.len(), self.columns.len());
+        let sync_key = (
+            self.version().0,
+            self.table.row_count(),
+            self.table.column_count(),
+        );
         if self.sidebar_synced_key != sync_key {
             self.refresh_sidebar();
             self.sidebar_synced_key = sync_key;
         }
-        // Propagate gutter badges so the grid gutter shows current flags.
-        if self.grid.row_states != self.row_states {
-            self.grid.set_row_states(self.row_states.clone());
+        // Propagate gutter badges in O(1) via Arc pointer equality check.
+        if !Arc::ptr_eq(&self.grid.row_states, &self.row_states) {
+            self.grid.set_compact_row_states(Arc::clone(&self.row_states));
         }
         self.sidebar.render_panes(ctx);
         self.apply_sidebar_actions();
@@ -5349,13 +5522,13 @@ impl LeapApp {
             for action in header_actions {
                 match action {
                     grid::GridHeaderAction::SortAsc(col) => {
-                        if let Some(c) = self.columns.get(col) {
+                        if let Some(c) = self.table.columns().get(col) {
                             let name = c.name.clone();
                             self.set_sort_view(&name, SortOrder::Ascending);
                         }
                     }
                     grid::GridHeaderAction::SortDesc(col) => {
-                        if let Some(c) = self.columns.get(col) {
+                        if let Some(c) = self.table.columns().get(col) {
                             let name = c.name.clone();
                             self.set_sort_view(&name, SortOrder::Descending);
                         }
@@ -5364,7 +5537,7 @@ impl LeapApp {
                         self.clear_sort();
                     }
                     grid::GridHeaderAction::CycleModelingType(col) => {
-                        if let Some(c) = self.columns.get_mut(col) {
+                        if let Some(c) = Arc::make_mut(&mut self.table).columns_mut().get_mut(col) {
                             c.modeling_type = match c.modeling_type {
                                 ModelingType::Continuous => ModelingType::Nominal,
                                 ModelingType::Nominal => ModelingType::Ordinal,
@@ -5383,7 +5556,7 @@ impl LeapApp {
         }
     }
 
-    /// Floating Multi-Window Reports, cascaded by default or tiled in a row.
+    /// Floating Multi-Window Reports (detachable native OS windows or docked floating windows).
     fn render_report_windows(&mut self, ctx: &Context) {
         if self.report_windows.is_empty() { return; }
         let screen = ctx.screen_rect();
@@ -5399,7 +5572,9 @@ impl LeapApp {
         };
         let w_height = (screen.height() * 0.62).clamp(380.0, 560.0);
         let force_pos = self.report_layout_dirty;
+        let detached = self.workspace.detached_windows;
         let ids: Vec<u64> = self.report_windows.iter().filter(|w| w.open).map(|w| w.id).collect();
+        let mut toggle_detach = false;
         for (i, id) in ids.iter().enumerate() {
             if matches!(
                 &self.fullscreen_target,
@@ -5418,32 +5593,43 @@ impl LeapApp {
             let title_for_window = self.report_windows[idx].title.clone();
             let mut open = self.report_windows[idx].open;
             let mut sel = self.selection.clone();
-            let states = self.row_states.clone();
-            let ids_vec = self.ids.clone();
+            let states = Arc::clone(&self.row_states);
+            let table = Arc::clone(&self.table);
             let mut focus_after: Option<u64> = None;
-            let mut win = egui::Window::new(&title_for_window)
-                .id(egui::Id::new(("report_window", *id)))
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(true)
-                .min_size(egui::vec2(340.0, 260.0))
-                .default_pos(egui::pos2(x, y))
-                .default_width(w_width)
-                .default_height(w_height);
-            if force_pos {
-                win = win.current_pos(egui::pos2(x, y));
-            }
-            win.show(ctx, |ui| {
-                self.report_windows[idx].render_contents(
-                    ui,
-                    &mut sel,
-                    &states,
-                    &ids_vec,
-                );
-                if ui.response().clicked() {
-                    focus_after = Some(*id);
-                }
-            });
+            show_detachable_window(
+                ctx,
+                egui::ViewportId::from_hash_of(("leap_report_win", *id)),
+                egui::Id::new(("report_window", *id)),
+                &title_for_window,
+                egui::vec2(w_width, w_height),
+                Some(egui::pos2(x, y)),
+                force_pos,
+                egui::vec2(340.0, 260.0),
+                detached,
+                &mut open,
+                |ui, _is_native| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button(if detached { "Dock" } else { "Pop Out" })
+                                .on_hover_text("Toggle between movable native OS window and docked window")
+                                .clicked()
+                            {
+                                toggle_detach = true;
+                            }
+                        });
+                    });
+                    self.report_windows[idx].render_contents_compact(
+                        ui,
+                        &mut sel,
+                        &states,
+                        table.ids(),
+                    );
+                    if ui.response().clicked() {
+                        focus_after = Some(*id);
+                    }
+                },
+            );
             self.sync_brushed_selection(ctx, sel);
             if let Some(fid) = focus_after {
                 self.focused_report = Some(fid);
@@ -5481,50 +5667,60 @@ impl LeapApp {
                 });
             }
         }
+        if toggle_detach {
+            self.workspace.set_detached_windows(!detached);
+        }
         self.report_layout_dirty = false;
     }
 
-    /// Dedicated floating Interactive Graph Builder window.
+    /// Dedicated Interactive Graph Builder window (detachable native OS window or docked).
     fn render_graph_builder_window(&mut self, ctx: &Context) {
         if !self.show_graph_builder || matches!(self.fullscreen_target, Some(FullscreenTarget::GraphBuilder)) {
             return;
         }
         let screen = ctx.screen_rect();
-        let w_width = 940.0f32.min(screen.width() - 60.0);
-        let w_height = 540.0f32.min(screen.height() - 100.0);
+        let w_width = 940.0f32.min((screen.width() - 60.0).max(640.0));
+        let w_height = 540.0f32.min((screen.height() - 100.0).max(380.0));
         let x = ((screen.width() - w_width) * 0.5).max(20.0);
         let y = ((screen.height() - w_height) * 0.22).max(84.0);
-        let columns = self.columns.clone();
-        let rows = self.rows.clone();
-        let row_ids = self.ids.clone();
+        let table = Arc::clone(&self.table);
+        let version = self.version().0;
         let mut selection = self.selection.clone();
-        let states = self.row_states.clone();
-        let mut close = self.show_graph_builder;
-        let ctx_p = ctx;
+        let mut open = self.show_graph_builder;
+        let detached = self.workspace.detached_windows;
         self.interactive_gb.is_fullscreen = false;
-        egui::Window::new("Graph Builder")
-            .id(egui::Id::new("interactive_graph_builder"))
-            .open(&mut close)
-            .collapsible(false)
-            .resizable(true)
-            .min_size(egui::vec2(640.0, 380.0))
-            .default_pos(egui::pos2(x, y))
-            .default_width(w_width)
-            .default_height(w_height)
-            .show(ctx_p, |ui| {
-                // Mutually-exclusive brushing state: share the app selection.
-                self.interactive_gb.render_window_contents(
+        self.interactive_gb.is_detached = detached;
+        let mut mutated_row_states = false;
+
+        show_detachable_window(
+            ctx,
+            egui::ViewportId::from_hash_of("leap_graph_builder_win"),
+            egui::Id::new("interactive_graph_builder"),
+            "Graph Builder",
+            egui::vec2(w_width, w_height),
+            Some(egui::pos2(x, y)),
+            false,
+            egui::vec2(640.0, 380.0),
+            detached,
+            &mut open,
+            |ui, _is_native| {
+                mutated_row_states = self.interactive_gb.render_window_contents_columnar_arc(
                     ui,
                     &mut self.graph_builder,
-                    &columns,
-                    &rows,
-                    &row_ids,
-                    &states,
+                    &table,
+                    version,
+                    &mut self.row_states,
                     &mut selection,
                 );
-            });
-        self.show_graph_builder = close;
-        self.sync_brushed_selection(ctx, selection);
+            },
+        );
+        self.show_graph_builder = open;
+        if mutated_row_states {
+            self.commit_row_states();
+            ctx.request_repaint();
+        } else {
+            self.sync_brushed_selection(ctx, selection);
+        }
         let actions = self.interactive_gb.take_actions();
         for action in actions {
             match action {
@@ -5538,6 +5734,9 @@ impl LeapApp {
                 }
                 plots::GraphBuilderAction::ToggleFullscreen => {
                     self.set_fullscreen(Some(FullscreenTarget::GraphBuilder));
+                }
+                plots::GraphBuilderAction::ToggleDetached => {
+                    self.workspace.set_detached_windows(!detached);
                 }
                 plots::GraphBuilderAction::SaveScriptToTable => self.add_script_from_graph_builder(),
                 plots::GraphBuilderAction::Reset => {}
@@ -5553,9 +5752,9 @@ impl LeapApp {
                 ui.weak(if self.is_ready() {
                     format!(
                         "{} rows · v{} · {} cols",
-                        self.rows.len(),
+                        self.table.row_count(),
                         self.version().0,
-                        self.columns.len()
+                        self.table.column_count()
                     )
                 } else {
                     "no data".to_string()
@@ -5582,6 +5781,7 @@ impl LeapApp {
         let left_screen_w = ctx.screen_rect().width().max(640.0);
         let left_default = (left_screen_w * 0.28).clamp(200.0, 340.0);
         let left_max = (left_screen_w * 0.36).max(220.0);
+        let mut linked_mutated = false;
         egui::SidePanel::left("left_panel")
             .resizable(true)
             .default_width(left_default)
@@ -5614,11 +5814,25 @@ impl LeapApp {
                                 }
                             });
                         });
-                        let points = self.plot_points();
-                        let linked = &mut self.linked;
-                        linked.render(ui, &points, 12);
+                        let table = Arc::clone(&self.table);
+                        let version = self.version().0;
+                        let x_col = self.x_col.clone().unwrap_or_else(|| "x".to_string());
+                        let y_col = self.y_col.clone().unwrap_or_else(|| "y".to_string());
+                        linked_mutated = self.linked.render_columnar_arc(
+                            ui,
+                            &table,
+                            version,
+                            &x_col,
+                            &y_col,
+                            &mut self.row_states,
+                            12,
+                        );
                     });
             });
+        if linked_mutated {
+            self.commit_row_states();
+            ctx.request_repaint();
+        }
 
         let screen_w = ctx.screen_rect().width().max(640.0);
         let right_default = (screen_w * 0.30).clamp(210.0, 360.0);
@@ -5680,6 +5894,13 @@ impl eframe::App for LeapApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.render(ctx);
     }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl {
+            self.interactive_gb.destroy_gpu(gl);
+            self.linked.destroy_gpu(gl);
+        }
+    }
 }
 
 // ── file helpers ─────────────────────────────────────────────────────────
@@ -5700,179 +5921,6 @@ fn temp_file(tag: &str) -> PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     std::env::temp_dir().join(format!("leap-{tag}-{}-{nanos}.csv", std::process::id()))
-}
-
-struct CsvParseOutcome {
-    headers: Vec<String>,
-    rows: Vec<Vec<Option<String>>>,
-}
-
-/// Minimal, self-contained CSV parser over the engine's canonical CSV export.
-/// Handles quoted fields with embedded commas, quotes and newlines.
-fn parse_csv_text(text: &str) -> Result<CsvParseOutcome, LeapError> {
-    let mut rows: Vec<Vec<Option<String>>> = Vec::new();
-    let mut cur_row: Vec<Option<String>> = Vec::new();
-    let mut cur_field = String::new();
-    let mut in_quotes = false;
-    let mut field_has_content = false;
-    let mut chars = text.chars().peekable();
-
-    fn flush_field(
-        row: &mut Vec<Option<String>>,
-        field: &mut String,
-        has_content: bool,
-    ) {
-        if has_content {
-            row.push(Some(field.clone()));
-        } else {
-            row.push(None);
-        }
-        field.clear();
-    }
-    fn flush_row(rows: &mut Vec<Vec<Option<String>>>, row: &mut Vec<Option<String>>) {
-        if row.len() == 1 && row[0].is_none() {
-            // trailing newline artifact — never a real row
-            return;
-        }
-        if !row.is_empty() {
-            rows.push(row.clone());
-        }
-        row.clear();
-    }
-
-    while let Some(c) = chars.next() {
-        if in_quotes {
-            match c {
-                '"' => {
-                    if chars.peek() == Some(&'"') {
-                        chars.next();
-                        cur_field.push('"');
-                    } else {
-                        in_quotes = false;
-                    }
-                }
-                _ => cur_field.push(c),
-            }
-            field_has_content = true;
-            continue;
-        }
-        match c {
-            '"' => {
-                if cur_field.is_empty() && !field_has_content {
-                    in_quotes = true;
-                    field_has_content = true;
-                } else {
-                    cur_field.push('"');
-                    field_has_content = true;
-                }
-            }
-            ',' => {
-                flush_field(&mut cur_row, &mut cur_field, field_has_content);
-                field_has_content = false;
-            }
-            '\n' => {
-                flush_field(&mut cur_row, &mut cur_field, field_has_content);
-                field_has_content = false;
-                flush_row(&mut rows, &mut cur_row);
-            }
-            '\r' => {
-                // skip CR (RFC-4180 uses CRLF; ; treat \r\n as a single newline above)
-                continue;
-            }
-            _ => {
-                cur_field.push(c);
-                field_has_content = true;
-            }
-        }
-    }
-    // Final field/row flush (no trailing newline).
-    if field_has_content || !cur_row.is_empty() {
-        flush_field(&mut cur_row, &mut cur_field, field_has_content);
-        flush_row(&mut rows, &mut cur_row);
-    }
-
-    if rows.is_empty() {
-        return Err(LeapError::Parse("CSV text is empty".to_string()));
-    }
-    let headers: Vec<String> = rows
-        .remove(0)
-        .into_iter()
-        .map(|h| h.unwrap_or_default())
-        .collect();
-    if headers.is_empty() || headers.iter().all(|h| h.is_empty()) {
-        return Err(LeapError::Parse("CSV text has no headers".to_string()));
-    }
-    let n_cols = headers.len();
-    for (i, row) in rows.iter_mut().enumerate() {
-        // Pad/truncate ragged rows defensively (engine output is never ragged,
-        // but the writer is part of this crate's save path).
-        while row.len() < n_cols {
-            row.push(None);
-        }
-        if row.len() > n_cols {
-            return Err(LeapError::Parse(format!(
-                "CSV row {} has {} cells, expected {}",
-                i + 2,
-                row.len(),
-                n_cols
-            )));
-        }
-    }
-    Ok(CsvParseOutcome { headers, rows })
-}
-
-/// Write the current application state as a CSV file (stable `id` column LAST).
-fn write_current_csv(app: &LeapApp, path: &Path) -> Result<(), LeapError> {
-    let mut text = String::new();
-    let headers: Vec<String> = app
-        .columns
-        .iter()
-        .map(|c| c.name.clone())
-        .chain(std::iter::once(STABLE_ID_COLUMN.to_string()))
-        .map(|h| quote_csv_field(&h))
-        .collect();
-    text.push_str(&headers.join(","));
-    text.push('\n');
-    for (i, row) in app.rows.iter().enumerate() {
-        let mut cells: Vec<String> = Vec::with_capacity(row.len() + 1);
-        for cell in row {
-            cells.push(quote_csv_field(&cell_to_text(cell)));
-        }
-        let id_text = app.ids.get(i).copied().unwrap_or(i as u64).to_string();
-        cells.push(quote_csv_field(&id_text));
-        text.push_str(&cells.join(","));
-        text.push('\n');
-    }
-    std::fs::write(path, text)
-        .map_err(|e| LeapError::Storage(format!("cannot write {}: {e}", path.display())))?;
-    Ok(())
-}
-
-/// Render one cell as the string form the CSV export writes.
-fn cell_to_text(cell: &CellValue) -> String {
-    match cell {
-        CellValue::Null => String::new(),
-        CellValue::Float(v) => format!("{v}"),
-        CellValue::Int(v) => format!("{v}"),
-        CellValue::Text(s) => s.clone(),
-    }
-}
-
-fn quote_csv_field(field: &str) -> String {
-    if field.contains('"') || field.contains(',') || field.contains('\n') || field.contains('\r') {
-        format!("\"{}\"", field.replace('"', "\"\""))
-    } else {
-        field.to_string()
-    }
-}
-
-fn parse_id_cell(cell: &Option<String>) -> Result<u64, LeapError> {
-    match cell {
-        Some(s) => s.trim().parse::<u64>().map_err(|e| {
-            LeapError::Parse(format!("invalid stable id cell {s:?}: {e}"))
-        }),
-        None => Err(LeapError::Parse("missing stable id cell".to_string())),
-    }
 }
 
 fn parse_cell_text(raw: &str) -> CellValue {
@@ -5896,63 +5944,6 @@ fn parse_cell_text(raw: &str) -> CellValue {
         }
     }
     CellValue::Text(trimmed.to_string())
-}
-
-fn cell_as_f64(cell: CellValue) -> Option<f64> {
-    match cell {
-        CellValue::Float(v) => v.is_finite().then_some(v),
-        CellValue::Int(v) => Some(v as f64),
-        CellValue::Text(s) => {
-            let t = s.trim();
-            if t.is_empty() {
-                return None;
-            }
-            let v: f64 = t.parse().ok()?;
-            v.is_finite().then_some(v)
-        }
-        CellValue::Null => None,
-    }
-}
-
-fn compare_cells(a: Option<&CellValue>, b: Option<&CellValue>) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    let a = a.cloned();
-    let b = b.cloned();
-    match (a, b) {
-        (Some(CellValue::Null), Some(CellValue::Null)) | (None, None) => Ordering::Equal,
-        (Some(CellValue::Null), _) => Ordering::Less,
-        (_, Some(CellValue::Null)) => Ordering::Greater,
-        (Some(CellValue::Float(a)), Some(CellValue::Float(b))) => {
-            a.partial_cmp(&b).unwrap_or(Ordering::Equal)
-        }
-        (Some(CellValue::Int(a)), Some(CellValue::Int(b))) => a.cmp(&b),
-        (Some(CellValue::Float(a)), Some(CellValue::Int(b))) => {
-            a.partial_cmp(&(b as f64)).unwrap_or(Ordering::Equal)
-        }
-        (Some(CellValue::Int(a)), Some(CellValue::Float(b))) => {
-            (a as f64).partial_cmp(&b).unwrap_or(Ordering::Equal)
-        }
-        (Some(CellValue::Text(a)), Some(CellValue::Text(b))) => a.cmp(&b),
-        (Some(CellValue::Float(a)), Some(CellValue::Text(b))) => {
-            a.partial_cmp(&cell_as_f64(CellValue::Text(b.clone())).unwrap_or(f64::NAN))
-                .unwrap_or(Ordering::Equal)
-        }
-        (Some(CellValue::Text(a)), Some(CellValue::Float(b))) => {
-            b.partial_cmp(&cell_as_f64(CellValue::Text(a.clone())).unwrap_or(f64::NAN))
-                .unwrap_or(Ordering::Equal)
-        }
-        (Some(CellValue::Int(a)), Some(CellValue::Text(b))) => {
-            (a as f64)
-                .partial_cmp(&cell_as_f64(CellValue::Text(b.clone())).unwrap_or(f64::NAN))
-                .unwrap_or(Ordering::Equal)
-        }
-        (Some(CellValue::Text(a)), Some(CellValue::Int(b))) => {
-            (b as f64)
-                .partial_cmp(&cell_as_f64(CellValue::Text(a.clone())).unwrap_or(f64::NAN))
-                .unwrap_or(Ordering::Equal)
-        }
-        _ => Ordering::Equal,
-    }
 }
 
 fn diagnostics_from_residual(d: &leap_stats::diagnostics::ResidualDiagnostics) -> leap_core::DiagnosticsResult {
@@ -6086,14 +6077,109 @@ mod tests {
     }
 
     #[test]
-    fn csv_parser_handles_quotes_and_empty_cells() {
-        let text = "a,b\n\"1,5\",y\n,\n";
-        let out = parse_csv_text(text).unwrap();
-        assert_eq!(out.headers, vec!["a", "b"]);
-        assert_eq!(out.rows[0][0].as_deref(), Some("1,5"));
-        assert_eq!(out.rows[0][1].as_deref(), Some("y"));
-        assert_eq!(out.rows[1][0], None);
-        assert_eq!(out.rows[1][1], None);
+    fn csv_import_handles_quotes_and_empty_cells_zero_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quoted.csv");
+        std::fs::write(&path, "a,b\n\"1,5\",y\n,\n").unwrap();
+        let mut app = LeapApp::new();
+        app.import_file(&path).unwrap();
+        assert_eq!(app.row_count(), 2);
+        assert_eq!(app.columns().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
+        assert_eq!(app.table().cell(0, 0), CellValue::Text("1,5".to_string()));
+        assert_eq!(app.table().cell(0, 1), CellValue::Text("y".to_string()));
+        assert_eq!(app.table().cell(1, 0), CellValue::Null);
+        assert_eq!(app.table().cell(1, 1), CellValue::Null);
+        assert!(Arc::ptr_eq(app.table(), app.grid().data.table()));
+    }
+
+    #[test]
+    fn columnar_delta_undo_detached_fallback_and_gpu_staging_10k() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("points_10k.csv");
+        let n = 10_000usize;
+        let mut csv = String::with_capacity(n * 24);
+        csv.push_str("x,y\n");
+        for i in 0..n {
+            let x = i as f64 * 0.01;
+            let y = (x * 0.3).sin() * 10.0 + x * 0.5;
+            csv.push_str(&format!("{x:.4},{y:.4}\n"));
+        }
+        std::fs::write(&path, csv).unwrap();
+
+        let mut app = LeapApp::new();
+        app.import_file(&path).unwrap();
+        assert_eq!(app.row_count(), n);
+        assert!(app.workspace().detached_windows, "detached_windows must default to true");
+        assert!(
+            Arc::ptr_eq(app.table(), app.grid().data.table()),
+            "grid must share ColumnarTable zero-copy"
+        );
+        assert!(
+            Arc::ptr_eq(app.compact_row_states(), app.grid().compact_row_states()),
+            "grid must share CompactRowStates zero-copy"
+        );
+
+        // O(1) delta cell edit + undo + redo without rebuilding Arrow buffers.
+        let orig = app.table().cell(42, 0);
+        assert!(app.edit_cell(42, "x", "999.25").unwrap());
+        assert_eq!(app.table().cell(42, 0), CellValue::Float(999.25));
+        assert!(app.undo());
+        assert_eq!(app.table().cell(42, 0), orig);
+        assert!(app.redo());
+        assert_eq!(app.table().cell(42, 0), CellValue::Float(999.25));
+        assert!(app.undo());
+
+        // Open Graph Builder with detached_windows=true and render headless:
+        // must seamlessly fall back via ViewportClass::Embedded and stage 10k vertices onto GPU canvas.
+        app.set_show_graph_builder(true);
+        app.graph_builder_mut().set_x(Some("x".to_string()));
+        app.graph_builder_mut().set_y(Some("y".to_string()));
+        app.set_graph_builder_smoother(true);
+
+        let ctx = Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::Vec2::new(1280.0, 800.0),
+        ));
+        let out1 = ctx.run(raw.clone(), |ctx| app.render(ctx));
+        assert!(!out1.shapes.is_empty(), "headless detached fallback must render");
+        assert_eq!(
+            app.gpu_telemetry().vertex_count,
+            n,
+            "10k scatter points must stage onto GpuScatterCanvas"
+        );
+
+        // Pan/zoom viewport bounds and re-render: cached key must NOT trigger re-upload.
+        let before_bounds = app.interactive_graph_builder().gpu_canvas().view_bounds();
+        let zoomed = before_bounds.pan(1.0, -0.5).zoom_about(50.0, 25.0, 0.5);
+        app.interactive_graph_builder_mut()
+            .gpu_canvas_mut()
+            .set_view_bounds(zoomed);
+        let key = gpu_plot::GpuPlotKey {
+            dataset_version: app.version().0,
+            x_col: "x".to_string(),
+            y_col: "y".to_string(),
+            color_col: None,
+            wrap_level: None,
+            state_gen: app.compact_row_states().generation(),
+        };
+        assert!(
+            !app.interactive_graph_builder().gpu_canvas().needs_upload(&key),
+            "pan/zoom must not invalidate staged GPU payload"
+        );
+        let out2 = ctx.run(raw.clone(), |ctx| app.render(ctx));
+        assert!(!out2.shapes.is_empty());
+        assert_eq!(
+            app.interactive_graph_builder().gpu_canvas().view_bounds(),
+            zoomed,
+            "view bounds must persist across frames without resetting"
+        );
+
+        // Toggle to docked mode and verify rendering stays clean.
+        app.workspace_mut().set_detached_windows(false);
+        let out3 = ctx.run(raw, |ctx| app.render(ctx));
+        assert!(!out3.shapes.is_empty());
     }
 
     #[test]

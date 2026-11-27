@@ -49,6 +49,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod bench;
 mod mcp;
 
 use clap::{Parser, Subcommand};
@@ -716,9 +717,9 @@ enum Command {
         /// Bin count for histogram mode.
         #[arg(long, default_value = "16")]
         bins: u32,
-        /// Output format: svg or png.
-        #[arg(long, value_parser = ["svg", "png"], default_value = "png")]
-        format: String,
+        /// Output format: svg or png (inferred from --out extension if omitted, defaulting to png).
+        #[arg(long, value_parser = ["svg", "png"])]
+        format: Option<String>,
         /// Logical width in pixels.
         #[arg(long, default_value = "900")]
         width: u32,
@@ -736,6 +737,11 @@ enum Command {
         /// Comma-separated row ids to mark as selected.
         #[arg(long)]
         selected: Option<String>,
+    },
+    /// Scale benchmark fixture generator and runner (`generate` | `run`).
+    Bench {
+        #[command(subcommand)]
+        cmd: bench::BenchCommand,
     },
     /// Run a local stdio MCP server forwarding commands to a live `leap-desktop` instance.
     Mcp {
@@ -5634,7 +5640,7 @@ fn run() -> Result<String, leap_core::LeapError> {
             y.as_deref(),
             column.as_deref(),
             bins,
-            &format,
+            format.as_deref(),
             width,
             height,
             scale,
@@ -5642,6 +5648,7 @@ fn run() -> Result<String, leap_core::LeapError> {
             &out,
             selected.as_deref(),
         ),
+        Command::Bench { cmd } => bench::run_bench_command(cmd),
         Command::Mcp { socket } => {
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
@@ -5649,6 +5656,24 @@ fn run() -> Result<String, leap_core::LeapError> {
                 .map_err(leap_core::LeapError::Storage)?;
             Ok(String::new())
         }
+    }
+}
+
+fn resolve_graph_image_format(
+    explicit: Option<&str>,
+    out: &Path,
+) -> Result<leap_plot::export::ExportFormat, leap_core::LeapError> {
+    use leap_plot::export::ExportFormat;
+
+    if let Some(raw) = explicit {
+        return ExportFormat::parse(raw).ok_or_else(|| {
+            leap_core::LeapError::InvalidInput(format!("unsupported format {raw:?}"))
+        });
+    }
+    match out.extension().and_then(|e| e.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("svg") => Ok(ExportFormat::Svg),
+        Some(ext) if ext.eq_ignore_ascii_case("png") => Ok(ExportFormat::Png),
+        _ => Ok(ExportFormat::Png),
     }
 }
 
@@ -5660,7 +5685,7 @@ fn cmd_graph_image(
     y_col: Option<&str>,
     hist_col: Option<&str>,
     bins: u32,
-    format: &str,
+    format: Option<&str>,
     width: u32,
     height: u32,
     scale: u32,
@@ -5668,23 +5693,37 @@ fn cmd_graph_image(
     out: &Path,
     selected: Option<&str>,
 ) -> Result<String, leap_core::LeapError> {
+    use leap_core::CompactRowStates;
+    use leap_data::table::ColumnarTable;
     use leap_plot::export::{
-        padded_bounds, write_scene_file, ChartFrame, ExportFormat, FrameConfig, PlotScene,
-        PlotTheme,
+        padded_bounds, write_scene_file, ChartFrame, FrameConfig, PlotScene, PlotTheme,
     };
+    use leap_plot::lod::DENSE_SCATTER_THRESHOLD;
 
     let outcome = import_file(file)?;
-    let data = read_csv(&outcome)?;
-    let row_ids = row_ids_u64(&data)?;
+    let fmt = resolve_graph_image_format(format, out)?;
     let sel = select_ids(selected)?.unwrap_or_default();
-    let fmt = ExportFormat::parse(format).ok_or_else(|| {
-        leap_core::LeapError::InvalidInput(format!("unsupported format {format:?}"))
-    })?;
     let plot_theme = PlotTheme::parse(theme).unwrap_or(PlotTheme::Light);
     let mut scene = PlotScene::new(width.clamp(320, 3840), height.clamp(240, 2160), plot_theme);
     let pal = scene.palette;
     let scene_w = f64::from(scene.width);
     let scene_h = f64::from(scene.height);
+
+    let table = ColumnarTable::from_import_outcome(outcome)?;
+
+    let resolve_col = |name: &str| -> Result<usize, leap_core::LeapError> {
+        table.column_index(name).ok_or_else(|| {
+            leap_core::LeapError::InvalidInput(format!(
+                "unknown column {name:?} (available: {})",
+                table
+                    .columns()
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        })
+    };
 
     match kind {
         "histogram" => {
@@ -5693,9 +5732,20 @@ fn cmd_graph_image(
                     "histogram requires --column (or --y/--x)".into(),
                 )
             })?;
-            required_columns(&outcome, &[col])?;
-            let vals = required_numeric(&data, &outcome, col)?;
-            let raw: Vec<f64> = vals.iter().flatten().copied().filter(|v| v.is_finite()).collect();
+            let col_idx = resolve_col(col)?;
+            let raw: Vec<f64> = if let Some(slice) = table.f64_slice_if_dense(col_idx) {
+                slice.iter().copied().filter(|v| v.is_finite()).collect()
+            } else {
+                (0..table.row_count())
+                    .filter_map(|i| table.cell_f64(i, col_idx))
+                    .filter(|v| v.is_finite())
+                    .collect()
+            };
+            if raw.is_empty() {
+                return Err(leap_core::LeapError::InvalidInput(format!(
+                    "column {col:?} is not numeric (or is empty)"
+                )));
+            }
             let hist_bins = compute_histogram(&raw, bins.max(1))
                 .map_err(|e| leap_core::LeapError::Numerical(format!("histogram failed: {e}")))?;
             let x_lo = hist_bins.first().map(|b| b.x_start).unwrap_or(0.0);
@@ -5724,7 +5774,15 @@ fn cmd_graph_image(
                     continue;
                 }
                 let gap = (b.x_end - b.x_start) * 0.06;
-                frame.draw_bar(&mut scene, b.x_start + gap, b.x_end - gap, 0.0, b.count as f64, pal.primary, Some((pal.bg, 0.8)));
+                frame.draw_bar(
+                    &mut scene,
+                    b.x_start + gap,
+                    b.x_end - gap,
+                    0.0,
+                    b.count as f64,
+                    pal.primary,
+                    Some((pal.bg, 0.8)),
+                );
             }
             frame.pop_clip(&mut scene);
         }
@@ -5734,25 +5792,35 @@ fn cmd_graph_image(
                     "scatter/line requires both --x and --y".into(),
                 ));
             };
-            required_columns(&outcome, &[xc, yc])?;
-            let xs = required_numeric(&data, &outcome, xc)?;
-            let ys = required_numeric(&data, &outcome, yc)?;
-            let pts: Vec<(RowId, f64, f64)> = xs
-                .iter()
-                .zip(ys.iter())
-                .enumerate()
-                .filter_map(|(i, (x, y))| match (x, y) {
-                    (Some(xv), Some(yv)) if xv.is_finite() && yv.is_finite() => {
-                        Some((RowId(row_ids[i]), *xv, *yv))
-                    }
-                    _ => None,
-                })
-                .collect();
-            if pts.is_empty() {
+            let x_idx = resolve_col(xc)?;
+            let y_idx = resolve_col(yc)?;
+
+            let mut x_min = f64::INFINITY;
+            let mut x_max = f64::NEG_INFINITY;
+            let mut y_min = f64::INFINITY;
+            let mut y_max = f64::NEG_INFINITY;
+            let mut finite_count = 0usize;
+            table.for_each_finite_xy(x_idx, y_idx, None, |_, x, y| {
+                if x < x_min {
+                    x_min = x;
+                }
+                if x > x_max {
+                    x_max = x;
+                }
+                if y < y_min {
+                    y_min = y;
+                }
+                if y > y_max {
+                    y_max = y;
+                }
+                finite_count += 1;
+            });
+            if finite_count == 0 {
                 return Err(leap_core::LeapError::InsufficientData(
                     "no finite (x, y) points to render".into(),
                 ));
             }
+
             let frame = ChartFrame::begin(
                 &mut scene,
                 &FrameConfig {
@@ -5763,24 +5831,79 @@ fn cmd_graph_image(
                     title: format!("{yc} vs {xc}"),
                     x_label: xc.to_string(),
                     y_label: yc.to_string(),
-                    x_range: padded_bounds(pts.iter().map(|p| p.1), 0.06),
-                    y_range: padded_bounds(pts.iter().map(|p| p.2), 0.08),
+                    x_range: padded_bounds([x_min, x_max], 0.06),
+                    y_range: padded_bounds([y_min, y_max], 0.08),
                     x_categories: None,
                     y_categories: None,
                     compact: false,
                 },
             );
             frame.push_clip(&mut scene);
-            if kind == "line" {
-                let poly: Vec<(f64, f64)> = pts.iter().map(|p| (p.1, p.2)).collect();
-                frame.draw_polyline(&mut scene, &poly, pal.primary, 2.0, false);
+
+            let row_states = if sel.is_empty() {
+                None
+            } else {
+                let mut rs = CompactRowStates::new(table.row_count());
+                rs.apply_selection_set(&sel, table.ids());
+                Some(rs)
+            };
+
+            if kind == "scatter" && finite_count > DENSE_SCATTER_THRESHOLD {
+                if let (Some(xs), Some(ys)) = (
+                    table.f64_slice_if_dense(x_idx),
+                    table.f64_slice_if_dense(y_idx),
+                ) {
+                    frame.draw_dense_scatter_iter(
+                        &mut scene,
+                        xs.iter().copied().zip(ys.iter().copied()).enumerate().map(
+                            |(i, (x, y))| {
+                                let is_sel = row_states.as_ref().is_some_and(|rs| rs.is_selected(i));
+                                (x, y, is_sel)
+                            },
+                        ),
+                        pal.primary,
+                        pal.accent,
+                    );
+                } else {
+                    let n = table.row_count();
+                    frame.draw_dense_scatter_iter(
+                        &mut scene,
+                        (0..n).filter_map(|i| {
+                            let x = table.cell_f64(i, x_idx)?;
+                            let y = table.cell_f64(i, y_idx)?;
+                            let is_sel = row_states.as_ref().is_some_and(|rs| rs.is_selected(i));
+                            Some((x, y, is_sel))
+                        }),
+                        pal.primary,
+                        pal.accent,
+                    );
+                }
+            } else {
+                let mut unsel: Vec<(f64, f64)> = Vec::with_capacity(finite_count);
+                let mut selected_pts: Vec<(f64, f64)> = Vec::new();
+                let mut poly: Vec<(f64, f64)> = if kind == "line" {
+                    Vec::with_capacity(finite_count)
+                } else {
+                    Vec::new()
+                };
+                table.for_each_finite_xy(x_idx, y_idx, None, |i, x, y| {
+                    if kind == "line" {
+                        poly.push((x, y));
+                    }
+                    if row_states.as_ref().is_some_and(|rs| rs.is_selected(i)) {
+                        selected_pts.push((x, y));
+                    } else if kind == "scatter" {
+                        unsel.push((x, y));
+                    }
+                });
+                if kind == "line" {
+                    frame.draw_polyline(&mut scene, &poly, pal.primary, 2.0, false);
+                }
+                if kind == "scatter" {
+                    frame.draw_points(&mut scene, &unsel, 3.0, pal.primary, None);
+                }
+                frame.draw_points(&mut scene, &selected_pts, 4.5, pal.accent, Some((pal.bg, 1.0)));
             }
-            let unsel: Vec<(f64, f64)> = pts.iter().filter(|p| !sel.contains(p.0)).map(|p| (p.1, p.2)).collect();
-            let selected_pts: Vec<(f64, f64)> = pts.iter().filter(|p| sel.contains(p.0)).map(|p| (p.1, p.2)).collect();
-            if kind == "scatter" {
-                frame.draw_points(&mut scene, &unsel, 3.0, pal.primary, None);
-            }
-            frame.draw_points(&mut scene, &selected_pts, 4.5, pal.accent, Some((pal.bg, 1.0)));
             frame.pop_clip(&mut scene);
         }
         other => {
@@ -5941,5 +6064,87 @@ mod tests {
         );
 
         assert!(summarize_row_states(Some(&serde_json::json!("bad"))).is_err());
+    }
+
+    #[test]
+    fn graph_image_infers_format_from_extension_and_respects_explicit_override() {
+        use leap_plot::export::ExportFormat;
+
+        assert_eq!(
+            resolve_graph_image_format(None, Path::new("plot.svg")).unwrap(),
+            ExportFormat::Svg
+        );
+        assert_eq!(
+            resolve_graph_image_format(None, Path::new("PLOT.SVG")).unwrap(),
+            ExportFormat::Svg
+        );
+        assert_eq!(
+            resolve_graph_image_format(None, Path::new("plot.png")).unwrap(),
+            ExportFormat::Png
+        );
+        assert_eq!(
+            resolve_graph_image_format(None, Path::new("plot.out")).unwrap(),
+            ExportFormat::Png
+        );
+        assert_eq!(
+            resolve_graph_image_format(Some("png"), Path::new("plot.svg")).unwrap(),
+            ExportFormat::Png
+        );
+        assert_eq!(
+            resolve_graph_image_format(Some("svg"), Path::new("plot.png")).unwrap(),
+            ExportFormat::Svg
+        );
+        assert!(resolve_graph_image_format(Some("bmp"), Path::new("plot.svg")).is_err());
+    }
+
+    #[test]
+    fn graph_image_exports_inferred_svg_and_png_via_columnar_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("xy.csv");
+        std::fs::write(&csv, "x,y\n1.0,2.0\n2.0,4.5\n3.0,5.5\n4.0,8.0\n").unwrap();
+
+        let svg_out = dir.path().join("scatter.svg");
+        let svg_json = cmd_graph_image(
+            &csv,
+            "scatter",
+            Some("x"),
+            Some("y"),
+            None,
+            16,
+            None,
+            640,
+            400,
+            1,
+            "light",
+            &svg_out,
+            Some("1,2"),
+        )
+        .unwrap();
+        let svg_meta: serde_json::Value = serde_json::from_str(&svg_json).unwrap();
+        assert_eq!(svg_meta["format"], "svg");
+        let svg_text = std::fs::read_to_string(&svg_out).unwrap();
+        assert!(svg_text.starts_with("<svg"));
+
+        let png_out = dir.path().join("scatter.png");
+        let png_json = cmd_graph_image(
+            &csv,
+            "scatter",
+            Some("x"),
+            Some("y"),
+            None,
+            16,
+            None,
+            640,
+            400,
+            1,
+            "dark",
+            &png_out,
+            None,
+        )
+        .unwrap();
+        let png_meta: serde_json::Value = serde_json::from_str(&png_json).unwrap();
+        assert_eq!(png_meta["format"], "png");
+        let png_bytes = std::fs::read(&png_out).unwrap();
+        assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
     }
 }

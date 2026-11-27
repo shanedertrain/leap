@@ -9,7 +9,10 @@
 //! an empty selection means "no rows selected", never "everything else
 //! excluded".
 
-use leap_core::{CellValue, ColumnMeta, ModelingType, RowId, RowStateFlags, SelectionSet};
+use std::sync::Arc;
+
+use leap_core::{CellValue, ColumnMeta, CompactRowStates, ModelingType, RowId, RowStateFlags, SelectionSet};
+use leap_data::table::ColumnarTable;
 
 /// Visible row height in pixels.
 pub const ROW_HEIGHT: f32 = 22.0;
@@ -26,50 +29,59 @@ pub struct EditState {
     pub text: String,
 }
 
-/// Data-only description of the grid: column metadata and cell payloads.
+/// Data-only description of the grid: column metadata and zero-copy Arrow table.
 #[derive(Clone, Debug, Default)]
 pub struct GridData {
     pub columns: Vec<ColumnMeta>,
-    pub rows: Vec<Vec<CellValue>>,
+    table: Arc<ColumnarTable>,
 }
 
 impl GridData {
     pub fn new(columns: Vec<ColumnMeta>, rows: Vec<Vec<CellValue>>) -> Self {
-        Self { columns, rows }
+        let ids: Vec<u64> = (0..rows.len() as u64).collect();
+        let table = ColumnarTable::from_rows(columns.clone(), &rows, ids)
+            .unwrap_or_else(|_| ColumnarTable::empty());
+        Self {
+            columns,
+            table: Arc::new(table),
+        }
+    }
+
+    /// Construct a zero-copy grid view directly over a shared [`ColumnarTable`].
+    pub fn from_table(table: Arc<ColumnarTable>) -> Self {
+        let columns = table.columns().to_vec();
+        Self { columns, table }
+    }
+
+    /// Shared handle to the backing columnar table.
+    pub fn table(&self) -> &Arc<ColumnarTable> {
+        &self.table
     }
 
     pub fn row_count(&self) -> usize {
-        self.rows.len()
+        self.table.row_count()
     }
 
     pub fn column_count(&self) -> usize {
         self.columns.len()
     }
 
-    pub fn cell(&self, row: usize, col: usize) -> Option<&CellValue> {
-        self.rows.get(row)?.get(col)
+    pub fn cell(&self, row: usize, col: usize) -> Option<CellValue> {
+        if row < self.table.row_count() && col < self.table.column_count() {
+            Some(self.table.cell(row, col))
+        } else {
+            None
+        }
     }
 
     /// Display string for a cell value.
     pub fn cell_display(&self, row: usize, col: usize) -> String {
-        match self.cell(row, col) {
-            Some(CellValue::Float(v)) => format!("{v:.4}"),
-            Some(CellValue::Int(v)) => format!("{v}"),
-            Some(CellValue::Text(v)) => v.clone(),
-            Some(CellValue::Null) => "<null>".to_string(),
-            None => "<out of range>".to_string(),
-        }
+        self.table.cell_display(row, col)
     }
 
     /// Raw stored form used to seed the editor (unformatted floats).
     pub fn cell_raw(&self, row: usize, col: usize) -> String {
-        match self.cell(row, col) {
-            Some(CellValue::Float(v)) => format!("{v}"),
-            Some(CellValue::Int(v)) => format!("{v}"),
-            Some(CellValue::Text(v)) => v.clone(),
-            Some(CellValue::Null) => String::new(),
-            None => String::new(),
-        }
+        self.table.cell_raw(row, col)
     }
 
     /// Validate and parse a raw string into the column's type, then set the cell.
@@ -78,7 +90,7 @@ impl GridData {
             .columns
             .get(col)
             .ok_or_else(|| format!("column out of range: {col}"))?;
-        if row >= self.rows.len() {
+        if row >= self.table.row_count() {
             return Err(format!("row out of range: {row}"));
         }
         let new_value = match meta.modeling_type {
@@ -105,8 +117,10 @@ impl GridData {
                 CellValue::Text(trimmed.to_string())
             }
         };
-        self.rows[row][col] = new_value;
-        Ok(())
+        Arc::make_mut(&mut self.table)
+            .set_cell(row, col, new_value)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -146,7 +160,7 @@ pub struct Grid {
     pub error: Option<String>,
     pub frame_stats: GridFrameStats,
     /// Per-row state badges (excluded/hidden/labeled) used by the gutter.
-    pub row_states: Vec<RowStateFlags>,
+    pub row_states: Arc<CompactRowStates>,
     /// Pending header-menu actions, drained via [`Grid::take_header_actions`].
     pub pending_header_actions: Vec<GridHeaderAction>,
 }
@@ -161,13 +175,21 @@ impl Grid {
             editing: None,
             error: None,
             frame_stats: GridFrameStats::default(),
-            row_states: Vec::new(),
+            row_states: Arc::new(CompactRowStates::new(0)),
             pending_header_actions: Vec::new(),
         }
     }
 
     pub fn set_row_states(&mut self, states: Vec<RowStateFlags>) {
+        self.row_states = Arc::new(CompactRowStates::from_vec(&states));
+    }
+
+    pub fn set_compact_row_states(&mut self, states: Arc<CompactRowStates>) {
         self.row_states = states;
+    }
+
+    pub fn compact_row_states(&self) -> &Arc<CompactRowStates> {
+        &self.row_states
     }
 
     pub fn take_header_actions(&mut self) -> Vec<GridHeaderAction> {
@@ -204,11 +226,13 @@ impl Grid {
         let last = self.data.row_count() - 1;
         let a = a.min(last);
         let b = b.min(last);
-        let mut merged: Vec<RowId> = self.selection.iter().collect();
-        for r in a..=b {
-            merged.push(RowId(r as u64));
-        }
-        self.selection = SelectionSet::from_ids(merged);
+        let ids = self.data.table.ids();
+        let merged = SelectionSet::from_ids(
+            self.selection.iter().chain((a..=b).map(|r| {
+                RowId(ids.get(r).copied().unwrap_or(r as u64))
+            })),
+        );
+        self.selection = merged;
         self.anchor = Some(b);
     }
 
@@ -528,7 +552,7 @@ impl Grid {
         ui.separator();
 
         let mut capture = self.editing.clone();
-        let selection = self.selection.clone();
+        let selection = &self.selection;
         let cursor = self.cursor;
         let data = &self.data;
         let row_states = &self.row_states;
@@ -576,12 +600,20 @@ impl Grid {
         egui::ScrollArea::vertical()
             .id_salt("grid_area")
             .show_rows(ui, ROW_HEIGHT, data.row_count(), |ui, row_range| {
+                let ids = data.table.ids();
+                let states_aligned = row_states.len() == data.row_count();
                 for row in row_range {
                     rendered_rows += 1;
-                    let is_selected = selection.contains(RowId(row as u64));
+                    let row_id = ids.get(row).copied().unwrap_or(row as u64);
+                    let is_selected = if states_aligned {
+                        row_states.is_selected(row) || selection.contains(RowId(row_id))
+                    } else {
+                        selection.contains(RowId(row_id))
+                    };
                     let is_cursor = cursor.row == row;
-                    let row_state = row_states.get(row);
-                    let is_excluded = row_state.map(|f| f.is_excluded()).unwrap_or(false);
+                    let is_excluded = row_states.is_excluded(row);
+                    let is_hidden = row_states.is_hidden(row);
+                    let is_labeled = row_states.is_labeled(row);
 
                     let mut bg = if is_selected && !is_excluded {
                         selected_bg
@@ -629,36 +661,34 @@ impl Grid {
                         index_color,
                     );
                     let mut badge_x = resp.rect.left() + 46.0;
-                    if let Some(f) = row_state {
-                        if f.is_excluded() {
-                            painter.text(
-                                egui::pos2(badge_x, resp.rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                "X",
-                                egui::FontId::monospace(9.0),
-                                muted_red,
-                            );
-                            badge_x += 10.0;
-                        }
-                        if f.is_hidden() {
-                            painter.text(
-                                egui::pos2(badge_x, resp.rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                "H",
-                                egui::FontId::monospace(9.0),
-                                muted_slate,
-                            );
-                            badge_x += 10.0;
-                        }
-                        if f.is_labeled() {
-                            painter.text(
-                                egui::pos2(badge_x, resp.rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                "L",
-                                egui::FontId::monospace(9.0),
-                                teal,
-                            );
-                        }
+                    if is_excluded {
+                        painter.text(
+                            egui::pos2(badge_x, resp.rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            "X",
+                            egui::FontId::monospace(9.0),
+                            muted_red,
+                        );
+                        badge_x += 10.0;
+                    }
+                    if is_hidden {
+                        painter.text(
+                            egui::pos2(badge_x, resp.rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            "H",
+                            egui::FontId::monospace(9.0),
+                            muted_slate,
+                        );
+                        badge_x += 10.0;
+                    }
+                    if is_labeled {
+                        painter.text(
+                            egui::pos2(badge_x, resp.rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            "L",
+                            egui::FontId::monospace(9.0),
+                            teal,
+                        );
                     }
                     // Excluded rows: muted left accent, light horizontal
                     // strikethrough and dimmed text so they read instantly in
@@ -780,7 +810,7 @@ impl Grid {
             }
         }
 
-        if !self.data.rows.is_empty() {
+        if self.data.row_count() > 0 {
             self.cursor.row = self.cursor.row.min(self.data.row_count() - 1);
         }
         if !self.data.columns.is_empty() {
@@ -921,7 +951,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut grid = Grid::new(synthetic_grid(1_000));
         headless_frame(&ctx, &mut grid, screen(), 0.0);
-        let before = grid.data.cell(0, 0).cloned().unwrap();
+        let before = grid.data.cell(0, 0).unwrap();
 
         // Enter opens edit on the cursor cell.
         let events = vec![key_event(egui::Key::Enter, true)];
@@ -935,8 +965,8 @@ mod tests {
         let events = vec![key_event(egui::Key::Enter, true)];
         headless_frame_with_events(&ctx, &mut grid, screen(), 0.2, events);
         assert!(grid.editing.is_none(), "Enter should close the editor");
-        assert!(matches!(grid.data.cell(0, 0), Some(CellValue::Float(v)) if (*v - 42.0).abs() < 1e-12));
-        assert_ne!(grid.data.cell(0, 0).cloned().unwrap(), before);
+        assert!(matches!(grid.data.cell(0, 0), Some(CellValue::Float(v)) if (v - 42.0).abs() < 1e-12));
+        assert_ne!(grid.data.cell(0, 0).unwrap(), before);
     }
 
     #[test]
@@ -1044,8 +1074,8 @@ mod tests {
             RowStateFlags::new(false, true, false, true, None, None).unwrap(),
         ]);
         assert_eq!(grid.row_states.len(), 1);
-        assert!(grid.row_states[0].is_excluded());
-        assert!(grid.row_states[0].is_labeled());
+        assert!(grid.row_states.is_excluded(0));
+        assert!(grid.row_states.is_labeled(0));
     }
 
     fn frame_with_visuals(

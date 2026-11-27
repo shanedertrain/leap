@@ -13,7 +13,9 @@
 //! `excluded`. `Exclude Selected` therefore un-selects and excludes rows in
 //! one step; `Invert Selection` never selects an excluded row.
 
-use leap_core::{ColumnMeta, ModelingType, RowStateFlags};
+use std::sync::Arc;
+
+use leap_core::{ColumnMeta, CompactRowStates, ModelingType, RowStateFlags};
 
 /// Typed events emitted by the sidebar. Dispatched by the caller; the sidebar
 /// itself only records them so tests can assert them.
@@ -134,12 +136,6 @@ pub fn paint_modeling_badge(ui: &mut egui::Ui, ty: ModelingType) {
     }
 }
 
-/// A row may only keep its selection while it is not excluded; this folds the
-/// strict `selected`/`excluded` invariant into one expression.
-fn selectable(f: &RowStateFlags) -> bool {
-    f.is_selected() && !f.is_excluded()
-}
-
 /// Cycle order used by the click-to-cycle interaction.
 pub fn next_type(t: ModelingType) -> ModelingType {
     match t {
@@ -165,7 +161,7 @@ pub struct Sidebar {
     pub version: u64,
     pub columns: Vec<ColumnMeta>,
     pub note: String,
-    flags: Vec<RowStateFlags>,
+    flags: Arc<CompactRowStates>,
     pending_actions: Vec<SidebarAction>,
     pub scripts: Vec<TableScript>,
     /// Screen rects of the script `Run` buttons from the most recent frame.
@@ -180,7 +176,7 @@ impl Sidebar {
             version,
             columns,
             note: String::new(),
-            flags: vec![RowStateFlags::default(); row_count],
+            flags: Arc::new(CompactRowStates::new(row_count)),
             pending_actions: Vec::new(),
             scripts: Vec::new(),
             last_script_run_rects: Vec::new(),
@@ -188,11 +184,22 @@ impl Sidebar {
     }
 
     pub fn with_flags(mut self, flags: Vec<RowStateFlags>) -> Self {
+        self.flags = Arc::new(CompactRowStates::from_vec(&flags));
+        self
+    }
+
+    pub fn with_compact_flags(mut self, flags: Arc<CompactRowStates>) -> Self {
         self.flags = flags;
         self
     }
 
-    pub fn flags(&self) -> &[RowStateFlags] {
+    /// Materialize per-row flags (intended for small tables and tests).
+    pub fn flags(&self) -> Vec<RowStateFlags> {
+        self.flags.to_vec()
+    }
+
+    /// Zero-copy access to the bitset-backed row states.
+    pub fn compact_flags(&self) -> &Arc<CompactRowStates> {
         &self.flags
     }
 
@@ -213,52 +220,34 @@ impl Sidebar {
     }
 
     pub fn set_flags(&mut self, flags: Vec<RowStateFlags>) {
+        self.flags = Arc::new(CompactRowStates::from_vec(&flags));
+    }
+
+    pub fn set_compact_flags(&mut self, flags: Arc<CompactRowStates>) {
         self.flags = flags;
     }
 
-    /// Hide rows currently selected (invariant preserved).
-    ///
-    /// The selection flag is forwarded as `selected && !excluded` so a row can
-    /// never end up both selected and excluded, whatever the incoming state.
+    /// Hide rows currently selected (invariant preserved, O(N/64)).
     pub fn hide_selected(&mut self) {
-        for i in 0..self.flags.len() {
-            let f = self.flags[i].clone();
-            if f.is_selected() {
-                self.flags[i] = self.make_flags(&f, selectable(&f), f.is_excluded(), true, f.is_labeled());
-            }
-        }
+        Arc::make_mut(&mut self.flags).hide_selected();
         self.emit(SidebarAction::HideSelected);
     }
 
-    /// Clear the hidden flag on every row, normalizing the selection flag so
-    /// an excluded row never remains selected.
+    /// Clear the hidden flag on every row (O(N/64)).
     pub fn unhide_all(&mut self) {
-        for i in 0..self.flags.len() {
-            let f = self.flags[i].clone();
-            self.flags[i] = self.make_flags(&f, selectable(&f), f.is_excluded(), false, f.is_labeled());
-        }
+        Arc::make_mut(&mut self.flags).clear_hidden();
         self.emit(SidebarAction::UnhideAll);
     }
 
-    /// Label rows currently selected (invariant preserved, see
-    /// [`Sidebar::hide_selected`]).
+    /// Label rows currently selected (invariant preserved, O(N/64)).
     pub fn label_selected(&mut self) {
-        for i in 0..self.flags.len() {
-            let f = self.flags[i].clone();
-            if f.is_selected() {
-                self.flags[i] = self.make_flags(&f, selectable(&f), f.is_excluded(), f.is_hidden(), true);
-            }
-        }
+        Arc::make_mut(&mut self.flags).label_selected();
         self.emit(SidebarAction::LabelSelected);
     }
 
-    /// Clear the labeled flag on every row, normalizing the selection flag so
-    /// an excluded row never remains selected.
+    /// Clear the labeled flag on every row (O(N/64)).
     pub fn clear_labels(&mut self) {
-        for i in 0..self.flags.len() {
-            let f = self.flags[i].clone();
-            self.flags[i] = self.make_flags(&f, selectable(&f), f.is_excluded(), f.is_hidden(), false);
-        }
+        Arc::make_mut(&mut self.flags).clear_labeled();
         self.emit(SidebarAction::ClearLabels);
     }
 
@@ -269,22 +258,13 @@ impl Sidebar {
     // ── panes ─────────────────────────────────────────────────────────────
 
     pub fn counts(&self) -> RowCounts {
-        let mut c = RowCounts { total: self.flags.len(), ..Default::default() };
-        for f in &self.flags {
-            if f.is_selected() {
-                c.selected += 1;
-            }
-            if f.is_excluded() {
-                c.excluded += 1;
-            }
-            if f.is_hidden() {
-                c.hidden += 1;
-            }
-            if f.is_labeled() {
-                c.labeled += 1;
-            }
+        RowCounts {
+            total: self.flags.len(),
+            selected: self.flags.selected_count(),
+            excluded: self.flags.excluded_count(),
+            hidden: self.flags.hidden_count(),
+            labeled: self.flags.labeled_count(),
         }
-        c
     }
 
     /// Cycle a column's modeling type one step. Returns the typed action.
@@ -307,74 +287,27 @@ impl Sidebar {
     }
 
     pub fn clear_selection(&mut self) {
-        for i in 0..self.flags.len() {
-            let f = self.flags[i].clone();
-            self.flags[i] = self.make_flags(&f, false, f.is_excluded(), f.is_hidden(), f.is_labeled());
-        }
+        Arc::make_mut(&mut self.flags).clear_selected();
         self.emit(SidebarAction::ClearSelection);
     }
 
     /// Invert the selection flag. Excluded rows are left alone (they must
-    /// never be selected — strict invariant).
+    /// never be selected — strict invariant, O(N/64)).
     pub fn invert_selection(&mut self) {
-        for i in 0..self.flags.len() {
-            if self.flags[i].is_excluded() {
-                continue;
-            }
-            let old = self.flags[i].is_selected();
-            self.flags[i] = self.make_flags(
-                &self.flags[i],
-                !old,
-                false,
-                self.flags[i].is_hidden(),
-                self.flags[i].is_labeled(),
-            );
-        }
+        Arc::make_mut(&mut self.flags).invert_selected();
         self.emit(SidebarAction::InvertSelection);
     }
 
     /// Exclude every selected row; those rows are un-selected in the same
-    /// step (selected rows can never be excluded).
+    /// step (selected rows can never be excluded, O(N/64)).
     pub fn exclude_selected(&mut self) {
-        for i in 0..self.flags.len() {
-            let f = self.flags[i].clone();
-            if f.is_selected() {
-                let (color, marker) = self.flags_meta(&f);
-                self.flags[i] = RowStateFlags::new(false, true, f.is_hidden(), f.is_labeled(), color, marker)
-                    .unwrap_or_else(|_| RowStateFlags::default());
-            }
-        }
+        Arc::make_mut(&mut self.flags).exclude_selected();
         self.emit(SidebarAction::ExcludeSelected);
     }
 
     pub fn clear_exclusions(&mut self) {
-        for i in 0..self.flags.len() {
-            let f = self.flags[i].clone();
-            if f.is_excluded() {
-                let (color, marker) = self.flags_meta(&f);
-                self.flags[i] = RowStateFlags::new(f.is_selected(), false, f.is_hidden(), f.is_labeled(), color, marker)
-                    .unwrap_or_else(|_| RowStateFlags::default());
-            }
-        }
+        Arc::make_mut(&mut self.flags).clear_excluded();
         self.emit(SidebarAction::ClearExclusions);
-    }
-
-    /// Build flags preserving color/marker while flipping selected/excluded.
-    fn make_flags(
-        &self,
-        old: &RowStateFlags,
-        selected: bool,
-        excluded: bool,
-        hidden: bool,
-        labeled: bool,
-    ) -> RowStateFlags {
-        let (color, marker) = self.flags_meta(old);
-        RowStateFlags::new(selected, excluded, hidden, labeled, color, marker)
-            .unwrap_or_else(|_| RowStateFlags::default())
-    }
-
-    fn flags_meta(&self, f: &RowStateFlags) -> (Option<[u8; 3]>, Option<u8>) {
-        (f.color(), f.marker())
     }
 
     // ── rendering ─────────────────────────────────────────────────────────
@@ -595,12 +528,16 @@ mod tests {
         headless_frame(&ctx, sidebar);
     }
 
+    fn set_flag(sidebar: &mut Sidebar, idx: usize, f: RowStateFlags) {
+        Arc::make_mut(&mut sidebar.flags).set_flags(idx, f).unwrap();
+    }
+
     #[test]
     fn exclude_selected_unselects_and_excludes() {
         let mut sidebar = sample_sidebar(3);
         // Select rows 0 and 2.
         for i in [0, 2] {
-            sidebar.flags[i] = RowStateFlags::new(true, false, false, false, None, None).unwrap();
+            set_flag(&mut sidebar, i, RowStateFlags::new(true, false, false, false, None, None).unwrap());
         }
         sidebar.exclude_selected();
         let counts = sidebar.counts();
@@ -619,27 +556,27 @@ mod tests {
     #[test]
     fn invert_selection_never_selects_excluded_rows() {
         let mut sidebar = sample_sidebar(3);
-        sidebar.flags[0] = RowStateFlags::new(true, false, false, true, None, None).unwrap();
-        sidebar.flags[1] = RowStateFlags::new(false, true, false, false, None, None).unwrap();
+        set_flag(&mut sidebar, 0, RowStateFlags::new(true, false, false, true, None, None).unwrap());
+        set_flag(&mut sidebar, 1, RowStateFlags::new(false, true, false, false, None, None).unwrap());
         sidebar.invert_selection();
         // row 0: selected -> deselected
-        assert!(!sidebar.flags[0].is_selected());
+        assert!(!sidebar.flags.is_selected(0));
         // row 1: excluded, never selected
-        assert!(sidebar.flags[1].is_excluded());
-        assert!(!sidebar.flags[1].is_selected());
+        assert!(sidebar.flags.is_excluded(1));
+        assert!(!sidebar.flags.is_selected(1));
         // row 2: not selected -> selected
-        assert!(sidebar.flags[2].is_selected());
-        assert!(!sidebar.flags[2].is_excluded());
+        assert!(sidebar.flags.is_selected(2));
+        assert!(!sidebar.flags.is_excluded(2));
     }
 
     #[test]
     fn clear_exclusions_clears_exclusions_only() {
         let mut sidebar = sample_sidebar(2);
-        sidebar.flags[0] = RowStateFlags::new(false, true, false, false, None, None).unwrap();
-        sidebar.flags[1] = RowStateFlags::new(true, false, false, false, None, None).unwrap();
+        set_flag(&mut sidebar, 0, RowStateFlags::new(false, true, false, false, None, None).unwrap());
+        set_flag(&mut sidebar, 1, RowStateFlags::new(true, false, false, false, None, None).unwrap());
         sidebar.clear_exclusions();
-        assert!(!sidebar.flags[0].is_excluded());
-        assert!(sidebar.flags[1].is_selected());
+        assert!(!sidebar.flags.is_excluded(0));
+        assert!(sidebar.flags.is_selected(1));
         assert_eq!(sidebar.counts().excluded, 0);
         assert_eq!(sidebar.take_actions(), vec![SidebarAction::ClearExclusions]);
     }
@@ -647,7 +584,7 @@ mod tests {
     #[test]
     fn clear_selection_clears_selected_and_emits_action() {
         let mut sidebar = sample_sidebar(2);
-        sidebar.flags[0] = RowStateFlags::new(true, false, false, false, None, None).unwrap();
+        set_flag(&mut sidebar, 0, RowStateFlags::new(true, false, false, false, None, None).unwrap());
         sidebar.clear_selection();
         assert_eq!(sidebar.counts().selected, 0);
         assert_eq!(sidebar.take_actions(), vec![SidebarAction::ClearSelection]);
@@ -656,8 +593,8 @@ mod tests {
     #[test]
     fn counts_reflect_flags() {
         let mut sidebar = sample_sidebar(4);
-        sidebar.flags[0] = RowStateFlags::new(true, false, false, true, None, None).unwrap();
-        sidebar.flags[1] = RowStateFlags::new(false, true, true, false, None, None).unwrap();
+        set_flag(&mut sidebar, 0, RowStateFlags::new(true, false, false, true, None, None).unwrap());
+        set_flag(&mut sidebar, 1, RowStateFlags::new(false, true, true, false, None, None).unwrap());
         let counts = sidebar.counts();
         assert_eq!(counts.total, 4);
         assert_eq!(counts.selected, 1);
@@ -794,13 +731,13 @@ mod tests {
     #[test]
     fn hide_selected_hides_only_selected_rows() {
         let mut sidebar = sample_sidebar(3);
-        sidebar.flags[0] = RowStateFlags::new(true, false, false, false, None, None).unwrap();
-        sidebar.flags[1] = RowStateFlags::new(false, false, false, false, None, None).unwrap();
-        sidebar.flags[2] = RowStateFlags::new(true, false, false, true, None, None).unwrap();
+        set_flag(&mut sidebar, 0, RowStateFlags::new(true, false, false, false, None, None).unwrap());
+        set_flag(&mut sidebar, 1, RowStateFlags::new(false, false, false, false, None, None).unwrap());
+        set_flag(&mut sidebar, 2, RowStateFlags::new(true, false, false, true, None, None).unwrap());
         sidebar.hide_selected();
-        assert!(sidebar.flags[0].is_hidden() && sidebar.flags[0].is_selected());
-        assert!(!sidebar.flags[1].is_hidden());
-        assert!(sidebar.flags[2].is_hidden() && sidebar.flags[2].is_labeled());
+        assert!(sidebar.flags.is_hidden(0) && sidebar.flags.is_selected(0));
+        assert!(!sidebar.flags.is_hidden(1));
+        assert!(sidebar.flags.is_hidden(2) && sidebar.flags.is_labeled(2));
         assert_eq!(sidebar.take_actions(), vec![SidebarAction::HideSelected]);
         for f in sidebar.flags() {
             assert!(!(f.is_selected() && f.is_excluded()));
@@ -810,24 +747,24 @@ mod tests {
     #[test]
     fn unhide_all_clears_hidden_flag() {
         let mut sidebar = sample_sidebar(3);
-        sidebar.flags[0] = RowStateFlags::new(false, false, true, false, None, None).unwrap();
-        sidebar.flags[1] = RowStateFlags::new(true, false, true, false, None, None).unwrap();
+        set_flag(&mut sidebar, 0, RowStateFlags::new(false, false, true, false, None, None).unwrap());
+        set_flag(&mut sidebar, 1, RowStateFlags::new(true, false, true, false, None, None).unwrap());
         sidebar.unhide_all();
         for f in sidebar.flags() {
             assert!(!f.is_hidden());
         }
-        assert!(sidebar.flags[1].is_selected());
+        assert!(sidebar.flags.is_selected(1));
         assert_eq!(sidebar.take_actions(), vec![SidebarAction::UnhideAll]);
     }
 
     #[test]
     fn label_selected_labels_only_selected_rows() {
         let mut sidebar = sample_sidebar(3);
-        sidebar.flags[0] = RowStateFlags::new(true, false, false, false, None, None).unwrap();
-        sidebar.flags[2] = RowStateFlags::new(false, false, false, false, None, None).unwrap();
+        set_flag(&mut sidebar, 0, RowStateFlags::new(true, false, false, false, None, None).unwrap());
+        set_flag(&mut sidebar, 2, RowStateFlags::new(false, false, false, false, None, None).unwrap());
         sidebar.label_selected();
-        assert!(sidebar.flags[0].is_labeled());
-        assert!(!sidebar.flags[2].is_labeled());
+        assert!(sidebar.flags.is_labeled(0));
+        assert!(!sidebar.flags.is_labeled(2));
         assert_eq!(sidebar.counts().labeled, 1);
         assert_eq!(sidebar.take_actions(), vec![SidebarAction::LabelSelected]);
     }
@@ -835,13 +772,13 @@ mod tests {
     #[test]
     fn clear_labels_clears_labeled_flag() {
         let mut sidebar = sample_sidebar(2);
-        sidebar.flags[0] = RowStateFlags::new(false, false, false, true, None, None).unwrap();
-        sidebar.flags[1] = RowStateFlags::new(true, false, false, true, None, None).unwrap();
+        set_flag(&mut sidebar, 0, RowStateFlags::new(false, false, false, true, None, None).unwrap());
+        set_flag(&mut sidebar, 1, RowStateFlags::new(true, false, false, true, None, None).unwrap());
         sidebar.clear_labels();
         for f in sidebar.flags() {
             assert!(!f.is_labeled());
         }
-        assert!(sidebar.flags[1].is_selected());
+        assert!(sidebar.flags.is_selected(1));
         assert_eq!(sidebar.take_actions(), vec![SidebarAction::ClearLabels]);
     }
 
@@ -904,22 +841,22 @@ mod tests {
             RowStateFlags::new(false, false, true, true, None, None).unwrap(),
         ]);
         sidebar.unhide_all();
-        assert!(!sidebar.flags[1].is_hidden());
-        assert!(sidebar.flags[0].is_selected());
+        assert!(!sidebar.flags.is_hidden(1));
+        assert!(sidebar.flags.is_selected(0));
         sidebar.clear_labels();
         for f in sidebar.flags() {
             assert!(!f.is_labeled());
             assert!(!(f.is_selected() && f.is_excluded()));
         }
-        assert!(sidebar.flags[0].is_selected());
+        assert!(sidebar.flags.is_selected(0));
     }
 
     #[test]
     fn hide_selected_preserves_invariant_with_excluded_rows() {
         let mut sidebar = sample_sidebar(4);
-        sidebar.flags[0] = RowStateFlags::new(true, false, false, false, None, None).unwrap();
-        sidebar.flags[1] = RowStateFlags::new(false, true, false, false, None, None).unwrap();
-        sidebar.flags[2] = RowStateFlags::new(false, true, false, true, None, None).unwrap();
+        set_flag(&mut sidebar, 0, RowStateFlags::new(true, false, false, false, None, None).unwrap());
+        set_flag(&mut sidebar, 1, RowStateFlags::new(false, true, false, false, None, None).unwrap());
+        set_flag(&mut sidebar, 2, RowStateFlags::new(false, true, false, true, None, None).unwrap());
         sidebar.hide_selected();
         sidebar.label_selected();
         for f in sidebar.flags() {
@@ -930,14 +867,14 @@ mod tests {
         }
         // Excluded rows stay excluded and unselected while picking up the
         // hide/label request only where it applies.
-        assert!(sidebar.flags[1].is_excluded() && !sidebar.flags[1].is_selected());
-        assert!(!sidebar.flags[1].is_hidden(), "hide targets selected rows only");
-        assert!(!sidebar.flags[1].is_labeled());
-        assert!(sidebar.flags[2].is_labeled());
+        assert!(sidebar.flags.is_excluded(1) && !sidebar.flags.is_selected(1));
+        assert!(!sidebar.flags.is_hidden(1), "hide targets selected rows only");
+        assert!(!sidebar.flags.is_labeled(1));
+        assert!(sidebar.flags.is_labeled(2));
         // The originally selected row keeps its selection, hidden and labeled.
-        assert!(sidebar.flags[0].is_selected());
-        assert!(sidebar.flags[0].is_hidden());
-        assert!(sidebar.flags[0].is_labeled());
+        assert!(sidebar.flags.is_selected(0));
+        assert!(sidebar.flags.is_hidden(0));
+        assert!(sidebar.flags.is_labeled(0));
     }
 
     #[test]
@@ -989,24 +926,24 @@ mod tests {
     fn rows_pane_label_button_emits_action_via_widget_path() {
         let ctx = egui::Context::default();
         let mut sidebar = sample_sidebar(3);
-        sidebar.flags[1] = RowStateFlags::new(true, false, false, false, None, None).unwrap();
+        set_flag(&mut sidebar, 1, RowStateFlags::new(true, false, false, false, None, None).unwrap());
         click_painted_label(&ctx, &mut sidebar, "Label Selected", 0.0);
         assert!(
             sidebar.actions().contains(&SidebarAction::LabelSelected),
             "clicking Label Selected must emit the typed action, got {:?}",
             sidebar.actions()
         );
-        assert!(sidebar.flags[1].is_labeled());
+        assert!(sidebar.flags.is_labeled(1));
     }
 
     #[test]
     fn rows_pane_hide_and_clear_labels_buttons_emit_actions_via_widget_path() {
         let ctx = egui::Context::default();
         let mut sidebar = sample_sidebar(3);
-        sidebar.flags[0] = RowStateFlags::new(true, false, false, true, None, None).unwrap();
+        set_flag(&mut sidebar, 0, RowStateFlags::new(true, false, false, true, None, None).unwrap());
         click_painted_label(&ctx, &mut sidebar, "Hide Selected", 0.0);
         assert!(sidebar.actions().contains(&SidebarAction::HideSelected));
-        assert!(sidebar.flags[0].is_hidden());
+        assert!(sidebar.flags.is_hidden(0));
 
         click_painted_label(&ctx, &mut sidebar, "Clear Labels", 1.0);
         assert!(sidebar.actions().contains(&SidebarAction::ClearLabels));
@@ -1019,8 +956,8 @@ mod tests {
     fn rows_pane_unhide_all_button_emits_action_via_widget_path() {
         let ctx = egui::Context::default();
         let mut sidebar = sample_sidebar(3);
-        sidebar.flags[0] = RowStateFlags::new(false, false, true, false, None, None).unwrap();
-        sidebar.flags[1] = RowStateFlags::new(true, false, true, false, None, None).unwrap();
+        set_flag(&mut sidebar, 0, RowStateFlags::new(false, false, true, false, None, None).unwrap());
+        set_flag(&mut sidebar, 1, RowStateFlags::new(true, false, true, false, None, None).unwrap());
         click_painted_label(&ctx, &mut sidebar, "Unhide All", 0.0);
         assert!(
             sidebar.actions().contains(&SidebarAction::UnhideAll),
@@ -1030,7 +967,7 @@ mod tests {
         for f in sidebar.flags() {
             assert!(!f.is_hidden());
         }
-        assert!(sidebar.flags[1].is_selected(), "unhide must not alter selection");
+        assert!(sidebar.flags.is_selected(1), "unhide must not alter selection");
     }
 
     #[test]
