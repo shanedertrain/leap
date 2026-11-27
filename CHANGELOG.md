@@ -5,6 +5,60 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] — 10M-Row Columnar Engine, GPU Plotting & Detachable Native Windows (2026-11-27)
+
+Performance and multi-monitor release enabling 10-million-row interactive
+analysis with low RAM overhead, persistent OpenGL GPU scatter plotting,
+detachable native OS child windows, and a reusable scale benchmark suite — with
+zero new external crates and full offline/locked compliance.
+
+### Zero-Copy Columnar Storage & Compact Row States
+
+- **Streaming 2-Pass CSV & Direct Parquet Import (`leap-data`):** replaced full-file
+  string materialization with a streaming `ByteRecord` 2-pass typed importer and
+  eliminated the Parquet-to-temp-CSV bridge in `leap-app` (`import_file` and
+  `.leap` project save now read/write Arrow batches directly).
+- **Zero-Copy `ColumnarTable` & O(1) Delta Undo (`leap-data`, `leap-app`):**
+  replaced duplicated row-major `Vec<Vec<CellValue>>` copies across `LeapApp`,
+  `Grid`, `Plots`, `Sidebar`, and `StateSnapshot` with an `Arc`-shared
+  Arrow-backed `ColumnarTable`, sparse O(1) cell-edit overlay, and delta
+  undo/redo (`~820 MB` resident table at 10M × 10 columns; `4.87 µs` cell edit).
+- **Bitset Row States (`leap-core`):** added `CompactRowStates` storing
+  `selected`/`excluded`/`hidden`/`labeled` in `u64` bitsets (`0.5 B/row` =
+  `4.77 MB` at 10M rows) with `POPCNT` aggregates and O(N/64) bulk operations.
+- **Typed Sort & Filter (`leap-data`):** eliminated `Vec<Key>` per-row enum
+  allocations in `query.rs` (`14.1 ms` filter at 10M rows).
+
+### GPU-Driven Plotting, LOD & Fast Dense Export
+
+- **Persistent-VBO OpenGL Scatter Renderer (`leap-app/src/gpu_plot.rs`):**
+  native `eframe::egui_glow` / `glow` OpenGL 3.3 Core & GLES 3.0 point-sprite
+  scatter canvas with `f64`-origin-relative `f32` vertex packing (`12 B/point`,
+  `114.4 MB` VRAM for 10M points), one-time VBO upload (`65.1 ms` at 10M rows),
+  immediate CPU staging buffer release, zero re-uploads during interactive
+  pan/zoom (`231.1 FPS`, `4.37 ms` p50 at 10M rows), brush selection, and
+  automatic headless CPU fallback.
+- **M4 Line Decimation & 2D Density Rasterization (`leap-plot/src/lod.rs`):**
+  pixel-envelope-preserving M4 decimation for dense line/smooth plots and O(N)
+  2D pixel density aggregation for `>50k`-point PNG and compact embedded-raster
+  SVG exports (`162.9 ms` PNG / `136.9 ms` SVG at 10M points).
+
+### Detachable Native OS Child Windows
+
+- **Multi-Viewport Child Windows (`leap-app`):** Report windows, Graph Builder,
+  Engineering workbenches, and Launch/Summary/Formula/Export dialogs now render
+  as native detachable OS windows (`ctx.show_viewport_immediate`) that can move
+  freely across monitors, with a `Detach Child Windows (Native OS)` toggle,
+  per-window `Dock` / `Pop Out` actions, and automatic embedded fallback in
+  headless test environments.
+
+### Reusable Scale Benchmark Suite
+
+- **CLI & Desktop Benchmarking:** added `leap bench generate` / `leap bench run`,
+  `leap-desktop --no-vsync`, `HarnessStep::BenchPlotFrames`, and
+  `scripts/bench_scale.py` for repeatable 100k / 1M / 10M RAM, latency, and
+  live GPU frame-rate measurements.
+
 ## [1.1.0] — Live MCP Control, Fullscreen Focus & Universal SVG/PNG Export (2026-11-26)
 
 Feature release adding direct AI-agent control over a running `leap-desktop`
