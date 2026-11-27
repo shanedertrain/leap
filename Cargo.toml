@@ -7,6 +7,7 @@ members = [
   "crates/leap-plot",
   "crates/leap-cli",
   "crates/leap-app",
+  "crates/leap-updater",
   "prototypes/bench-fixtures",
   "prototypes/r02-numerics",
   "prototypes/r04-desktop-ui",
@@ -15,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
@@ -24,6 +25,7 @@ leap-core = { path = "crates/leap-core" }
 leap-data = { path = "crates/leap-data" }
 leap-stats = { path = "crates/leap-stats" }
 leap-plot = { path = "crates/leap-plot" }
+leap-updater = { path = "crates/leap-updater" }
 arrow = { version = "55", default-features = false, features = ["prettyprint", "ipc", "csv"] }
 parquet = { version = "55", default-features = false, features = ["arrow", "snap", "zstd"] }
 rusqlite = { version = "0.35", features = ["bundled"] }
@@ -42,3 +44,9 @@ rand = "0.9"
 sha2 = "0.10"
 png = "0.18.1"
 tempfile = "3"
+semver = "1"
+flate2 = "1"
+tar = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+ed25519-dalek = { version = "2", default-features = false }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }

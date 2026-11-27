@@ -13,6 +13,7 @@ leap-core.workspace = true
 leap-data.workspace = true
 leap-stats.workspace = true
 leap-plot.workspace = true
+leap-updater.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -8,7 +8,7 @@ Allowed: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, BSL-1.0, CC0-1.
 Unlicense, Unicode-3.0, Unicode-DFS-2016, MPL-2.0, LGPL-2.1+, LGPL-3.0+,
 GPL-3.0-or-later, CDLA-Permissive-2.0, OpenSSL/OR-dual licenses with a compatible branch.
 
-Total crates: 493
+Total crates: 521
 
 ## Crates
 
@@ -86,6 +86,11 @@ Total crates: 493
 - License: Apache-2.0 WITH LLVM-exception
 - Repository: https://github.com/rust-lang/ar_archive_writer
 - Authors: (none)
+
+### arbitrary 1.5.0  [OK]
+- License: MIT OR Apache-2.0
+- Repository: https://github.com/rust-fuzz/arbitrary/
+- Authors: The Rust-Fuzz Project Developers, Nick Fitzgerald <fitzgen@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>, Simonas Kazlauskas <arbitrary@kazlauskas.me>, Brian L. Troutwine <brian@troutwine.us>, Corey Farwell <coreyf@rwell.org>
 
 ### arboard 3.7.0  [OK]
 - License: MIT OR Apache-2.0
@@ -192,7 +197,12 @@ Total crates: 493
 - Repository: https://github.com/marshallpierce/rust-base64
 - Authors: Marshall Pierce <marshall@mpierce.org>
 
-### bench-fixtures 1.2.0  [OK]
+### base64 0.23.1  [OK]
+- License: MIT OR Apache-2.0
+- Repository: https://github.com/marshallpierce/rust-base64
+- Authors: Marshall Pierce <marshall@mpierce.org>
+
+### bench-fixtures 1.3.0  [OK]
 - License: (missing)
 - Repository: (none)
 - Authors: (none)
@@ -438,6 +448,21 @@ Total crates: 493
 - Repository: https://github.com/rust-windowing/cursor-icon
 - Authors: Kirill Chibisov <contact@kchibisov.com>
 
+### curve25519-dalek 4.1.3  [OK]
+- License: BSD-3-Clause
+- Repository: https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek
+- Authors: Isis Lovecruft <isis@patternsinthevoid.net>, Henry de Valence <hdevalence@hdevalence.ca>
+
+### curve25519-dalek-derive 0.1.1  [OK]
+- License: MIT/Apache-2.0
+- Repository: https://github.com/dalek-cryptography/curve25519-dalek
+- Authors: (none)
+
+### derive_arbitrary 1.5.0  [OK]
+- License: MIT OR Apache-2.0
+- Repository: https://github.com/rust-fuzz/arbitrary
+- Authors: The Rust-Fuzz Project Developers, Nick Fitzgerald <fitzgen@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>, Andre Bogus <bogusandre@gmail.com>, Corey Farwell <coreyf@rwell.org>
+
 ### digest 0.10.7  [OK]
 - License: MIT OR Apache-2.0
 - Repository: https://github.com/RustCrypto/traits
@@ -492,6 +517,16 @@ Total crates: 493
 - License: MIT OR Apache-2.0
 - Repository: https://github.com/emilk/egui
 - Authors: Emil Ernerfeldt <emil.ernerfeldt@gmail.com>, Andreas Reich <reichandreas@gmx.de>
+
+### ed25519 2.2.3  [OK]
+- License: Apache-2.0 OR MIT
+- Repository: https://github.com/RustCrypto/signatures/tree/master/ed25519
+- Authors: RustCrypto Developers
+
+### ed25519-dalek 2.2.0  [OK]
+- License: BSD-3-Clause
+- Repository: https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek
+- Authors: isis lovecruft <isis@patternsinthevoid.net>, Tony Arcieri <bascule@gmail.com>, Michael Rosenberg <michael@mrosenberg.pub>
 
 ### eframe 0.31.1  [OK]
 - License: MIT OR Apache-2.0
@@ -623,6 +658,16 @@ Total crates: 493
 - License: MIT OR Apache-2.0
 - Repository: https://github.com/image-rs/fdeflate
 - Authors: The image-rs Developers
+
+### fiat-crypto 0.2.9  [OK]
+- License: MIT OR Apache-2.0 OR BSD-1-Clause
+- Repository: https://github.com/mit-plv/fiat-crypto
+- Authors: Fiat Crypto library authors <jgross@mit.edu>
+
+### filetime 0.2.30  [OK]
+- License: MIT/Apache-2.0
+- Repository: https://github.com/alexcrichton/filetime
+- Authors: Alex Crichton <alex@alexcrichton.com>
 
 ### find-msvc-tools 0.1.15  [OK]
 - License: MIT OR Apache-2.0
@@ -834,6 +879,16 @@ Total crates: 493
 - Repository: https://github.com/lifthrasiir/hexf
 - Authors: Kang Seonghoon <public+rust@mearie.org>
 
+### http 1.5.0  [OK]
+- License: MIT OR Apache-2.0
+- Repository: https://github.com/hyperium/http
+- Authors: Alex Crichton <alex@alexcrichton.com>, Carl Lerche <me@carllerche.com>, Sean McArthur <sean@seanmonstar.com>
+
+### httparse 1.10.1  [OK]
+- License: MIT OR Apache-2.0
+- Repository: https://github.com/seanmonstar/httparse
+- Authors: Sean McArthur <sean@seanmonstar.com>
+
 ### iana-time-zone 0.1.65  [OK]
 - License: MIT OR Apache-2.0
 - Repository: https://github.com/strawlab/iana-time-zone
@@ -959,32 +1014,37 @@ Total crates: 493
 - Repository: https://github.com/brendanzab/gl-rs/
 - Authors: Brendan Zabarauskas <bjzaba@yahoo.com.au>, Corey Richardson, Arseny Kapoulkine, Pierre Krieger <pierre.krieger1708@gmail.com>
 
-### leap-app 1.2.0  [OK]
+### leap-app 1.3.0  [OK]
 - License: GPL-3.0-or-later
 - Repository: (none)
 - Authors: (none)
 
-### leap-cli 1.2.0  [OK]
+### leap-cli 1.3.0  [OK]
 - License: GPL-3.0-or-later
 - Repository: (none)
 - Authors: (none)
 
-### leap-core 1.2.0  [OK]
+### leap-core 1.3.0  [OK]
 - License: GPL-3.0-or-later
 - Repository: (none)
 - Authors: (none)
 
-### leap-data 1.2.0  [OK]
+### leap-data 1.3.0  [OK]
 - License: GPL-3.0-or-later
 - Repository: (none)
 - Authors: (none)
 
-### leap-plot 1.2.0  [OK]
+### leap-plot 1.3.0  [OK]
 - License: GPL-3.0-or-later
 - Repository: (none)
 - Authors: (none)
 
-### leap-stats 1.2.0  [OK]
+### leap-stats 1.3.0  [OK]
+- License: GPL-3.0-or-later
+- Repository: (none)
+- Authors: (none)
+
+### leap-updater 1.3.0  [OK]
 - License: GPL-3.0-or-later
 - Repository: (none)
 - Authors: (none)
@@ -1564,25 +1624,25 @@ Total crates: 493
 - Repository: https://github.com/r-efi/r-efi
 - Authors: (none)
 
-### r02-numerics 1.2.0  [OK]
+### r02-numerics 1.3.0  [OK]
 - License: (missing)
 - Repository: (none)
 - Authors: (none)
 - Allowlist: internal workspace prototype; GPL-3.0-or-later (manifest omits license field)
 
-### r04-desktop-ui 1.2.0  [OK]
+### r04-desktop-ui 1.3.0  [OK]
 - License: (missing)
 - Repository: (none)
 - Authors: (none)
 - Allowlist: internal workspace prototype; GPL-3.0-or-later (manifest omits license field)
 
-### r05-data-model 1.2.0  [OK]
+### r05-data-model 1.3.0  [OK]
 - License: (missing)
 - Repository: (none)
 - Authors: (none)
 - Allowlist: internal workspace prototype; GPL-3.0-or-later (manifest omits license field)
 
-### r06-plot-engine 1.2.0  [OK]
+### r06-plot-engine 1.3.0  [OK]
 - License: (missing)
 - Repository: (none)
 - Authors: (none)
@@ -1688,6 +1748,11 @@ Total crates: 493
 - Repository: https://github.com/ebkalderon/renderdoc-rs
 - Authors: Eyal Kalderon <ebkalderon@gmail.com>
 
+### ring 0.17.14  [OK]
+- License: Apache-2.0 AND ISC
+- Repository: https://github.com/briansmith/ring
+- Authors: (none)
+
 ### rusqlite 0.35.0  [OK]
 - License: MIT
 - Repository: https://github.com/rusqlite/rusqlite
@@ -1717,6 +1782,21 @@ Total crates: 493
 - License: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 - Repository: https://github.com/bytecodealliance/rustix
 - Authors: Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com>
+
+### rustls 0.23.46  [OK]
+- License: Apache-2.0 OR ISC OR MIT
+- Repository: https://github.com/rustls/rustls
+- Authors: (none)
+
+### rustls-pki-types 1.16.0  [OK]
+- License: MIT OR Apache-2.0
+- Repository: https://github.com/rustls/pki-types
+- Authors: (none)
+
+### rustls-webpki 0.103.17  [OK]
+- License: ISC
+- Repository: https://github.com/rustls/webpki
+- Authors: (none)
 
 ### rustversion 1.0.23  [OK]
 - License: MIT OR Apache-2.0
@@ -1787,6 +1867,11 @@ Total crates: 493
 - License: MIT OR Apache-2.0
 - Repository: https://github.com/comex/rust-shlex
 - Authors: comex <comexk@gmail.com>, Fenhl <fenhl@fenhl.net>, Adrian Taylor <adetaylor@chromium.org>, Alex Touchet <alextouchet@outlook.com>, Daniel Parks <dp+git@oxidized.org>, Garrett Berg <googberg@gmail.com>
+
+### signature 2.2.0  [OK]
+- License: Apache-2.0 OR MIT
+- Repository: https://github.com/RustCrypto/traits/tree/master/signature
+- Authors: RustCrypto Developers
 
 ### simba 0.9.1  [OK]
 - License: Apache-2.0
@@ -1888,6 +1973,11 @@ Total crates: 493
 - Repository: https://github.com/Peternator7/strum
 - Authors: Peter Glotfelty <peter.glotfelty@microsoft.com>
 
+### subtle 2.6.1  [OK]
+- License: BSD-3-Clause
+- Repository: https://github.com/dalek-cryptography/subtle
+- Authors: Isis Lovecruft <isis@patternsinthevoid.net>, Henry de Valence <hdevalence@hdevalence.ca>
+
 ### syn 2.0.119  [OK]
 - License: MIT OR Apache-2.0
 - Repository: https://github.com/dtolnay/syn
@@ -1907,6 +1997,11 @@ Total crates: 493
 - License: MIT
 - Repository: https://github.com/johalun/sysctl-rs
 - Authors: Johannes Lundberg <johalun0@gmail.com>, Ivan Temchenko <ivan.temchenko@yandex.ua>, Fabian Freyer <fabian.freyer@physik.tu-berlin.de>
+
+### tar 0.4.46  [OK]
+- License: MIT OR Apache-2.0
+- Repository: https://github.com/composefs/tar-rs
+- Authors: Alex Crichton <alex@alexcrichton.com>
 
 ### tempfile 3.27.0  [OK]
 - License: MIT OR Apache-2.0
@@ -2038,10 +2133,30 @@ Total crates: 493
 - Repository: https://github.com/unicode-rs/unicode-xid
 - Authors: erick.tryzelaar <erick.tryzelaar@gmail.com>, kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
 
+### untrusted 0.9.0  [OK]
+- License: ISC
+- Repository: https://github.com/briansmith/untrusted
+- Authors: Brian Smith <brian@briansmith.org>
+
+### ureq 3.5.2  [OK]
+- License: MIT OR Apache-2.0
+- Repository: https://github.com/algesten/ureq
+- Authors: Martin Algesten <martin@algesten.se>, Jacob Hoffman-Andrews <ureq@hoffman-andrews.com>
+
+### ureq-proto 0.7.1  [OK]
+- License: MIT OR Apache-2.0
+- Repository: https://github.com/algesten/ureq-proto
+- Authors: Martin Algesten <martin@algesten.se>
+
 ### url 2.5.9  [OK]
 - License: MIT OR Apache-2.0
 - Repository: https://github.com/servo/rust-url
 - Authors: The rust-url developers
+
+### utf8-zero 0.8.1  [OK]
+- License: MIT OR Apache-2.0
+- Repository: https://github.com/algesten/utf8-zero
+- Authors: Simon Sapin <simon.sapin@exyr.org>, Martin Algesten <martin@algesten.se>
 
 ### utf8_iter 1.1.0  [OK]
 - License: Apache-2.0 OR MIT
@@ -2177,6 +2292,11 @@ Total crates: 493
 - License: MIT OR Apache-2.0
 - Repository: https://github.com/amodm/webbrowser-rs
 - Authors: Amod Malviya @amodm
+
+### webpki-roots 1.0.12  [OK]
+- License: CDLA-Permissive-2.0
+- Repository: https://github.com/rustls/webpki-roots
+- Authors: (none)
 
 ### weezl 0.1.12  [OK]
 - License: MIT OR Apache-2.0
@@ -2383,6 +2503,11 @@ Total crates: 493
 - Repository: https://github.com/psychon/x11rb
 - Authors: Uli Schlachter <psychon@znc.in>, Eduardo Sánchez Muñoz <eduardosm-dev@e64.io>, notgull <jtnunley01@gmail.com>
 
+### xattr 1.7.0  [OK]
+- License: MIT OR Apache-2.0
+- Repository: https://github.com/Stebalien/xattr
+- Authors: Steven Allen <steven@stebalien.com>
+
 ### xcursor 0.3.11  [OK]
 - License: MIT
 - Repository: https://github.com/esposm03/xcursor-rs
@@ -2433,6 +2558,11 @@ Total crates: 493
 - Repository: https://github.com/unicode-org/icu4x
 - Authors: Manish Goregaokar <manishsmail@gmail.com>
 
+### zeroize 1.9.2  [OK]
+- License: Apache-2.0 OR MIT
+- Repository: https://github.com/RustCrypto/utils
+- Authors: The RustCrypto Project Developers
+
 ### zerotrie 0.2.5  [OK]
 - License: Unicode-3.0
 - Repository: https://github.com/unicode-org/icu4x
@@ -2448,6 +2578,11 @@ Total crates: 493
 - Repository: https://github.com/unicode-org/icu4x
 - Authors: Manish Goregaokar <manishsmail@gmail.com>
 
+### zip 2.6.1  [OK]
+- License: MIT
+- Repository: https://github.com/zip-rs/zip2.git
+- Authors: Mathijs van de Nes <git@mathijs.vd-nes.nl>, Marli Frost <marli@frost.red>, Ryan Levick <ryan.levick@gmail.com>, Chris Hennick <hennickc@amazon.com>
+
 ### zlib-rs 0.6.9  [OK]
 - License: Zlib
 - Repository: https://github.com/trifectatechfoundation/zlib-rs
@@ -2457,6 +2592,11 @@ Total crates: 493
 - License: MIT
 - Repository: https://github.com/dtolnay/zmij
 - Authors: David Tolnay <dtolnay@gmail.com>
+
+### zopfli 0.8.4  [OK]
+- License: Apache-2.0
+- Repository: https://github.com/zopfli-rs/zopfli
+- Authors: (none)
 
 ### zstd 0.13.6  [OK]
 - License: BSD-3-Clause

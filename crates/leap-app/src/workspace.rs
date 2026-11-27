@@ -90,6 +90,9 @@ pub enum MenuAction {
     QuickSearch,
     KeyboardShortcuts,
     OpenDocumentation,
+    CheckForUpdates,
+    WhatsNew,
+    ToggleAutoUpdateCheck,
     Undo,
     Redo,
     // ── G5 Engineering Beta ────────────────────────────────────────────
@@ -153,6 +156,9 @@ impl MenuAction {
             MenuAction::QuickSearch => "Ctrl+,",
             MenuAction::KeyboardShortcuts => "F1",
             MenuAction::OpenDocumentation => "",
+            MenuAction::CheckForUpdates => "",
+            MenuAction::WhatsNew => "",
+            MenuAction::ToggleAutoUpdateCheck => "",
             MenuAction::Undo => "Ctrl+Z",
             MenuAction::Redo => "Ctrl+Shift+Z",
             MenuAction::DoeClassicalFactorial => "",
@@ -216,7 +222,10 @@ impl MenuAction {
             // stay distinct and respect text-editor focus.
             | MenuAction::Undo
             | MenuAction::Redo
-            | MenuAction::OpenDocumentation => None,
+            | MenuAction::OpenDocumentation
+            | MenuAction::CheckForUpdates
+            | MenuAction::WhatsNew
+            | MenuAction::ToggleAutoUpdateCheck => None,
             MenuAction::DoeClassicalFactorial => Some((Key::F, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)),
             MenuAction::DoeResponseSurface => Some((Key::R, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)),
             MenuAction::DoeOptimalDesign => Some((Key::O, Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)),
@@ -276,6 +285,9 @@ impl MenuAction {
             MenuAction::QuickSearch => "Quick Search...",
             MenuAction::KeyboardShortcuts => "Keyboard Shortcuts...",
             MenuAction::OpenDocumentation => "Documentation...",
+            MenuAction::CheckForUpdates => "Check for Updates...",
+            MenuAction::WhatsNew => "What's New (Changelog)...",
+            MenuAction::ToggleAutoUpdateCheck => "Check for Updates Automatically",
             MenuAction::Undo => "Undo",
             MenuAction::Redo => "Redo",
             MenuAction::DoeClassicalFactorial => "Classical Factorial",
@@ -317,6 +329,8 @@ pub struct WorkspaceConfig {
     pub show_toolbar: bool,
     #[serde(default = "default_true_detached")]
     pub detached_windows: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl WorkspaceConfig {
@@ -329,6 +343,7 @@ impl WorkspaceConfig {
             show_sidebar: true,
             show_toolbar: true,
             detached_windows: true,
+            auto_check_updates: true,
         }
     }
 
@@ -378,6 +393,10 @@ impl WorkspaceConfig {
 
     pub fn set_detached_windows(&mut self, detached: bool) {
         self.detached_windows = detached;
+    }
+
+    pub fn set_auto_check_updates(&mut self, enabled: bool) {
+        self.auto_check_updates = enabled;
     }
 
     /// Apply visuals for this config to an egui context (headless-safe).
@@ -541,6 +560,8 @@ const HELP_MENU: &[MenuEntry] = &[
     MenuEntry::new(MenuAction::QuickSearch),
     MenuEntry::new(MenuAction::KeyboardShortcuts),
     MenuEntry::new(MenuAction::OpenDocumentation),
+    MenuEntry::new(MenuAction::WhatsNew),
+    MenuEntry::new(MenuAction::CheckForUpdates),
 ];
 
 /// Clean-room keyboard shortcut reference for `ClassicWorkbench` (table-first
@@ -700,6 +721,8 @@ pub const QUICK_SEARCH_ACTIONS: &[MenuAction] = &[
     MenuAction::CycleTheme,
     MenuAction::KeyboardShortcuts,
     MenuAction::OpenDocumentation,
+    MenuAction::WhatsNew,
+    MenuAction::CheckForUpdates,
 ];
 
 impl MenuAction {
@@ -790,6 +813,16 @@ fn file_menu() -> &'static str {
 /// responsible for applying the returned [`MenuAction`]s. Keyboard shortcuts
 /// pressed during this frame are also collected.
 pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> Vec<MenuAction> {
+    render_top_menu_bar_with_badge(ui, config, None)
+}
+
+/// Same as [`render_top_menu_bar`], with an optional clickable update-available
+/// pill rendered on the right edge of the menu bar.
+pub fn render_top_menu_bar_with_badge(
+    ui: &mut egui::Ui,
+    config: &mut WorkspaceConfig,
+    update_badge: Option<&str>,
+) -> Vec<MenuAction> {
     let mut events: Vec<MenuAction> = Vec::new();
 
     ui.horizontal(|ui| {
@@ -875,6 +908,17 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
         ui.menu_button("Help", |ui| {
             render_menu_entries(ui, HELP_MENU, config, &mut events);
             ui.separator();
+            let mut auto_check = config.auto_check_updates;
+            if ui
+                .checkbox(&mut auto_check, "Check for Updates Automatically")
+                .on_hover_text("Check GitHub Releases once per day on startup (silent when offline)")
+                .changed()
+            {
+                config.set_auto_check_updates(auto_check);
+                events.push(MenuAction::ToggleAutoUpdateCheck);
+                ui.close_menu();
+            }
+            ui.separator();
             let active_name = match config.profile {
                 WorkspaceProfile::ClassicWorkbench => "Classic Workbench",
                 WorkspaceProfile::ModernDocked => "Modern Docked",
@@ -906,6 +950,33 @@ pub fn render_top_menu_bar(ui: &mut egui::Ui, config: &mut WorkspaceConfig) -> V
         }
         if ui.small_button("Hotkeys (F1)").clicked() {
             events.push(MenuAction::KeyboardShortcuts);
+        }
+        if let Some(badge) = update_badge {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let dark = ui.style().visuals.dark_mode;
+                let fill = if dark {
+                    egui::Color32::from_rgb(28, 92, 54)
+                } else {
+                    egui::Color32::from_rgb(212, 242, 222)
+                };
+                let text_col = if dark {
+                    egui::Color32::from_rgb(230, 255, 238)
+                } else {
+                    egui::Color32::from_rgb(16, 86, 42)
+                };
+                let btn = egui::Button::new(
+                    egui::RichText::new(badge).color(text_col).strong().small(),
+                )
+                .fill(fill)
+                .corner_radius(egui::CornerRadius::same(10));
+                if ui
+                    .add(btn)
+                    .on_hover_text("Click to view changelog and install update")
+                    .clicked()
+                {
+                    events.push(MenuAction::CheckForUpdates);
+                }
+            });
         }
     });
 
@@ -1408,6 +1479,8 @@ mod tests {
                     ("Quick Search...", MenuAction::QuickSearch),
                     ("Keyboard Shortcuts...", MenuAction::KeyboardShortcuts),
                     ("Documentation...", MenuAction::OpenDocumentation),
+                    ("What's New (Changelog)...", MenuAction::WhatsNew),
+                    ("Check for Updates...", MenuAction::CheckForUpdates),
                 ],
             ),
         ];

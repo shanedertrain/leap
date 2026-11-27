@@ -1,6 +1,9 @@
-//! G6 Release Audit — non-waivable Stable 1.0 invariants.
+//! G6 Release Audit — non-waivable Stable 1.0+ invariants.
 //!
-//! (1) Zero prohibited network/HTTP/telemetry crates in the Cargo.lock graph.
+//! (1) Zero prohibited telemetry/analytics/RPC crates in Cargo.lock, and the sole
+//!     permitted HTTP client (`ureq`, used exclusively for opt-out GitHub Releases
+//!     update checks) is strictly isolated to `leap-updater` (never depended on by
+//!     core/data/stats/plot/app/cli directly).
 //! (2) Root LICENSE exists and is GNU GPL v3.
 //! (3) Every workspace (product) crate declares license.workspace = true or GPL-3.0-or-later.
 //! (4) Headless render of LeapApp across all ThemeModes x WorkspaceProfiles x
@@ -16,7 +19,6 @@ use leap_app::{EngineeringTab, LeapApp};
 const PROHIBITED: &[&str] = &[
     "reqwest",
     "hyper",
-    "ureq",
     "curl",
     "surf",
     "isahc",
@@ -62,6 +64,22 @@ fn g6_no_prohibited_network_or_telemetry_crates() {
             !names.iter().any(|n| n.eq_ignore_ascii_case(banned)),
             "prohibited crate {banned:?} found in Cargo.lock graph"
         );
+    }
+
+    // Verify `ureq` is strictly isolated to `leap-updater` (no core/data/stats/plot/app/cli crate
+    // may depend on `ureq` directly).
+    for block in lock.split("[[package]]").skip(1) {
+        let pkg_name = block
+            .lines()
+            .find(|l| l.trim_start().starts_with("name = "))
+            .and_then(|l| l.split('"').nth(1))
+            .unwrap_or("");
+        if pkg_name.starts_with("leap-") && pkg_name != "leap-updater" {
+            assert!(
+                !block.contains("\"ureq\""),
+                "crate {pkg_name:?} must not depend on `ureq` directly; network access is isolated to `leap-updater`"
+            );
+        }
     }
 }
 

@@ -26,6 +26,8 @@ struct CliArgs {
     enable_control_ipc: bool,
     control_socket: Option<PathBuf>,
     no_vsync: bool,
+    no_update_check: bool,
+    just_updated_from: Option<String>,
 }
 
 fn print_help() {
@@ -42,6 +44,8 @@ fn print_help() {
            --enable-control-ipc      Enable opt-in local control IPC socket (mode 0600, zero TCP)\n  \
            --control-socket <PATH>   Enable local control IPC at an explicit socket path\n  \
            --no-vsync                Disable vertical sync (for uncapped GPU frame benchmarks)\n  \
+           --no-update-check         Disable automatic startup update check for this session\n  \
+           --just-updated-from <VER> Show the What's New dialog after an in-app update from VER\n  \
            -h, --help                Print this help message"
     );
 }
@@ -58,6 +62,8 @@ fn parse_args() -> Result<CliArgs, String> {
         enable_control_ipc: false,
         control_socket: None,
         no_vsync: false,
+        no_update_check: false,
+        just_updated_from: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -68,6 +74,13 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--demo" => args.demo = true,
             "--no-vsync" => args.no_vsync = true,
+            "--no-update-check" => args.no_update_check = true,
+            "--just-updated-from" => {
+                let v = it
+                    .next()
+                    .ok_or("--just-updated-from requires a version string")?;
+                args.just_updated_from = Some(v);
+            }
             "--enable-control-ipc" => args.enable_control_ipc = true,
             "--control-socket" => {
                 let v = it.next().ok_or("--control-socket requires a socket path")?;
@@ -176,6 +189,9 @@ fn main() -> eframe::Result<()> {
     }
 
     let use_harness = scenario.is_some() || args.record_frames_dir.is_some();
+    if !use_harness && !args.no_update_check {
+        app.init_interactive_updater(args.just_updated_from.clone());
+    }
     let exit_code = Arc::new(AtomicI32::new(0));
     let exit_code_run = Arc::clone(&exit_code);
     let harness_opts = HarnessOptions {

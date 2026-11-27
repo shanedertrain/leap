@@ -52,11 +52,11 @@ VERIFIED_ALLOWLIST = {
     # by repository convention (LICENSE + workspace.package license), but the
     # prototype manifests omit the `license` field. Verified against the
     # workspace LICENSE and Cargo.toml workspace inheritance.
-    "bench-fixtures@1.2.0": "internal workspace prototype; GPL-3.0-or-later (manifest omits license field)",
-    "r02-numerics@1.2.0": "internal workspace prototype; GPL-3.0-or-later (manifest omits license field)",
-    "r04-desktop-ui@1.2.0": "internal workspace prototype; GPL-3.0-or-later (manifest omits license field)",
-    "r05-data-model@1.2.0": "internal workspace prototype; GPL-3.0-or-later (manifest omits license field)",
-    "r06-plot-engine@1.2.0": "internal workspace prototype; GPL-3.0-or-later (manifest omits license field)",
+    "bench-fixtures@1.3.0": "internal workspace prototype; GPL-3.0-or-later (manifest omits license field)",
+    "r02-numerics@1.3.0": "internal workspace prototype; GPL-3.0-or-later (manifest omits license field)",
+    "r04-desktop-ui@1.3.0": "internal workspace prototype; GPL-3.0-or-later (manifest omits license field)",
+    "r05-data-model@1.3.0": "internal workspace prototype; GPL-3.0-or-later (manifest omits license field)",
+    "r06-plot-engine@1.3.0": "internal workspace prototype; GPL-3.0-or-later (manifest omits license field)",
     # Font-only crate: ships font files under OFL-1.1 and Ubuntu-font-1.0
     # (fonts/OFL.txt, fonts/UFL.txt, emoji-icon-font-mit-license.txt); the
     # egui/epaint code itself is MIT/Apache-2.0. Verified against the vendored

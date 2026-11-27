@@ -5,6 +5,43 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] — In-App Self-Updater & Changelog Viewer (2026-11-27)
+
+Feature release adding a cryptographically verified in-app updater, multi-version
+changelog viewer, and `leap update` CLI subcommand so users stay up to date with
+zero manual archive wrangling.
+
+### In-App Updater & Cryptographic Verification (`leap-updater`)
+
+- **Shared Updater Engine (`crates/leap-updater`):** queries GitHub Releases over
+  pure-Rust `ureq` (`rustls` + `webpki-roots`, no host `libssl` dependency),
+  compares SemVer, and aggregates changelogs newest-first across all intermediate
+  versions when jumping multiple releases.
+- **RFC 4880 Ed25519 + SHA-256 Verification:** verifies `SHA256SUMS.txt.asc`
+  directly against LEAP's embedded release signing public key
+  (`2E42CC548906C94F307308D08B08FF00398163AE`) and stream-verifies archive
+  SHA-256 digests before extracting or touching any installed binary.
+- **Safe Cross-Platform Atomic Swap:** Zip-Slip-safe `.tar.gz`/`.zip` extraction,
+  writable-directory probing with automatic browser fallback for read-only system
+  installs, atomic binary swap with `.bak`/`.old` rollback (Linux, macOS, macOS
+  `LEAP.app`, and Windows), stale backup cleanup on startup, and relaunch with
+  `--just-updated-from`.
+- **Persistent Preferences:** stores `auto_check`, 24-hour cooldown,
+  `Remind Me Later` snooze, `Skip This Version`, and `last_seen_version` in the
+  user's platform config directory (`updater.json`).
+
+### Desktop UI & CLI (`leap-app`, `leap-cli`)
+
+- **Desktop Prompts & What's New:** automatic non-blocking startup check (24h
+  cooldown, silent when offline, opt-out under **Help → Check for Updates
+  Automatically**, disabled in headless/harness runs), clickable top-bar
+  `Update vX.Y.Z` badge, detachable **Update Available** and **What's New**
+  windows with Markdown changelog rendering, download/verify progress bar, and
+  unsaved-edits restart confirmation.
+- **CLI Subcommand (`leap update`):** added `leap update --check [--json]` and
+  `leap update [--yes] [--prerelease]` for terminal update checks, changelog
+  inspection, and verified self-updates.
+
 ## [1.2.0] — 10M-Row Columnar Engine, GPU Plotting & Detachable Native Windows (2026-11-27)
 
 Performance and multi-monitor release enabling 10-million-row interactive

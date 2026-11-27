@@ -60,6 +60,7 @@ pub mod report;
 pub mod session;
 pub mod sidebar;
 pub mod timeseries_panel;
+pub mod updater_ui;
 pub mod workspace;
 
 pub use analysis::AnalysisState;
@@ -488,6 +489,8 @@ pub struct LeapApp {
     export_dialog: plot_export::ExportPlotDialogState,
     // ── Opt-in Local IPC Control Server ──────────────────────────────────
     ipc_server: Option<ipc::IpcServer>,
+    // ── In-App Updater & Changelog Viewer ────────────────────────────────
+    updater: updater_ui::UpdaterUiState,
 }
 
 /// Target currently expanded in Fullscreen Focus mode (`F11` / `Ctrl+Shift+F`, `Esc` to restore).
@@ -654,7 +657,27 @@ impl LeapApp {
             fullscreen_target: None,
             export_dialog: plot_export::ExportPlotDialogState::default(),
             ipc_server: None,
+            updater: updater_ui::UpdaterUiState::new_inert(),
         }
+    }
+
+    /// Read-only access to the in-app updater UI state.
+    pub fn updater(&self) -> &updater_ui::UpdaterUiState {
+        &self.updater
+    }
+
+    /// Mutable access to the in-app updater UI state (for tests and interactive launch).
+    pub fn updater_mut(&mut self) -> &mut updater_ui::UpdaterUiState {
+        &mut self.updater
+    }
+
+    /// Enable startup update checking, stale backup cleanup, and post-update
+    /// "What's New" display. Only called by interactive `leap-desktop` launches
+    /// (never in headless tests or `--script` harness runs).
+    pub fn init_interactive_updater(&mut self, just_updated_from: Option<String>) {
+        self.updater.init_interactive(just_updated_from);
+        self.workspace
+            .set_auto_check_updates(self.updater.prefs.auto_check);
     }
 
     // ── accessors ─────────────────────────────────────────────────────────
@@ -2746,6 +2769,24 @@ impl LeapApp {
                 }
             }
             MenuAction::OpenDocumentation => self.open_documentation(),
+            MenuAction::CheckForUpdates => {
+                if self.updater.available_update.is_some()
+                    || matches!(
+                        self.updater.status,
+                        updater_ui::UpdaterStatus::Installing(_)
+                            | updater_ui::UpdaterStatus::ReadyToRestart { .. }
+                    )
+                {
+                    self.updater.dialog_open = true;
+                } else {
+                    self.updater.start_check(None, true);
+                }
+            }
+            MenuAction::WhatsNew => self.updater.open_whats_new(),
+            MenuAction::ToggleAutoUpdateCheck => {
+                self.updater
+                    .set_auto_check(self.workspace.auto_check_updates);
+            }
             MenuAction::Undo => { let _ = self.undo(); }
             MenuAction::Redo => { let _ = self.redo(); }
             MenuAction::FormulaColumn => {
@@ -3594,12 +3635,24 @@ impl LeapApp {
     /// Render the full UI into the current egui context (headless-safe).
     pub fn render(&mut self, ctx: &Context) {
         self.drain_ipc(ctx);
+        self.updater.poll(ctx);
+        if matches!(
+            self.updater.status,
+            updater_ui::UpdaterStatus::Checking | updater_ui::UpdaterStatus::Installing(_)
+        ) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
         self.workspace.apply_to_ctx(ctx);
 
-        // Top menu bar (File / Tables / Analyze / Graph / View).
+        // Top menu bar (File / Tables / Analyze / Graph / View / Window / Help + Update badge).
+        let badge = self.updater.top_bar_badge();
         let mut events = Vec::new();
         egui::TopBottomPanel::top("leap_top_menu_bar").show(ctx, |ui| {
-            events.append(&mut workspace::render_top_menu_bar(ui, &mut self.workspace));
+            events.append(&mut workspace::render_top_menu_bar_with_badge(
+                ui,
+                &mut self.workspace,
+                badge.as_deref(),
+            ));
         });
         for action in events {
             self.dispatch_menu_action(action);
@@ -3635,6 +3688,7 @@ impl LeapApp {
             });
             self.render_import_dialog(ctx);
             self.render_missing_dataset_dialog(ctx);
+            self.render_updater_dialogs(ctx);
             return;
         }
 
@@ -3648,6 +3702,7 @@ impl LeapApp {
         self.render_missing_dataset_dialog(ctx);
         self.render_quick_search_modal(ctx);
         self.render_shortcuts_modal(ctx);
+        self.render_updater_dialogs(ctx);
 
         // Escape dismisses open dialogs first, then restores fullscreen focus.
         let esc_pressed = ctx.input(|i| {
@@ -3657,7 +3712,13 @@ impl LeapApp {
             ))
         });
         if esc_pressed && self.grid.editing.is_none() {
-            if self.export_dialog.open {
+            if self.updater.dialog_open
+                && !matches!(self.updater.status, updater_ui::UpdaterStatus::Installing(_))
+            {
+                self.updater.dialog_open = false;
+            } else if self.updater.whats_new_open {
+                self.updater.whats_new_open = false;
+            } else if self.export_dialog.open {
                 self.export_dialog.open = false;
             } else if self.quick_search_open {
                 self.quick_search_open = false;
@@ -5556,6 +5617,68 @@ impl LeapApp {
         }
     }
 
+    /// Render detachable Update Available and What's New dialogs.
+    fn render_updater_dialogs(&mut self, ctx: &Context) {
+        let detached = self.workspace.detached_windows;
+        let has_unsaved = !self.undo_stack.is_empty();
+
+        if self.updater.dialog_open {
+            let mut open = self.updater.dialog_open;
+            let title = match &self.updater.status {
+                updater_ui::UpdaterStatus::Available(info) => {
+                    format!("LEAP Update Available — v{}", info.latest_version)
+                }
+                updater_ui::UpdaterStatus::ReadyToRestart { new_version, .. } => {
+                    format!("LEAP v{new_version} Ready to Restart")
+                }
+                _ => "LEAP Software Update".to_string(),
+            };
+            let dialog_ctx = ctx.clone();
+            show_detachable_window(
+                ctx,
+                egui::ViewportId::from_hash_of("leap_updater_dialog_win"),
+                egui::Id::new("leap_updater_dialog"),
+                &title,
+                egui::vec2(640.0, 520.0),
+                None,
+                false,
+                egui::vec2(480.0, 320.0),
+                detached,
+                &mut open,
+                |ui, _| {
+                    self.updater
+                        .render_update_dialog_contents(ui, &dialog_ctx, has_unsaved);
+                },
+            );
+            if !open && !matches!(self.updater.status, updater_ui::UpdaterStatus::Installing(_)) {
+                self.updater.dialog_open = false;
+            }
+        }
+
+        if self.updater.whats_new_open {
+            let mut open = self.updater.whats_new_open;
+            let title = format!("What's New in LEAP v{}", leap_updater::CURRENT_VERSION);
+            show_detachable_window(
+                ctx,
+                egui::ViewportId::from_hash_of("leap_whats_new_win"),
+                egui::Id::new("leap_whats_new_dialog"),
+                &title,
+                egui::vec2(620.0, 480.0),
+                None,
+                false,
+                egui::vec2(460.0, 300.0),
+                detached,
+                &mut open,
+                |ui, _| {
+                    self.updater.render_whats_new_contents(ui);
+                },
+            );
+            if !open {
+                self.updater.whats_new_open = false;
+            }
+        }
+    }
+
     /// Floating Multi-Window Reports (detachable native OS windows or docked floating windows).
     fn render_report_windows(&mut self, ctx: &Context) {
         if self.report_windows.is_empty() { return; }
@@ -6207,5 +6330,66 @@ mod tests {
             let err = app.run_launch(request).unwrap_err();
             assert!(matches!(err, LeapError::InvalidInput(_)));
         }
+    }
+
+    #[test]
+    fn updater_ui_starts_inert_and_renders_changelog_dialogs_headless() {
+        let mut app = LeapApp::new();
+        assert_eq!(app.updater().status, updater_ui::UpdaterStatus::Idle);
+        assert_eq!(app.updater().top_bar_badge(), None);
+        assert!(!app.updater().dialog_open);
+        assert!(!app.updater().whats_new_open);
+
+        // Toggle auto-check preference through MenuAction.
+        app.workspace_mut().set_auto_check_updates(false);
+        app.dispatch_menu_action(MenuAction::ToggleAutoUpdateCheck);
+        assert!(!app.updater().prefs.auto_check);
+
+        // Open What's New via Help menu action.
+        app.dispatch_menu_action(MenuAction::WhatsNew);
+        assert!(app.updater().whats_new_open);
+        assert!(app
+            .updater()
+            .whats_new_markdown
+            .contains(leap_updater::CURRENT_VERSION));
+
+        // Inject a mock available update (zero network) and render headless.
+        let mock_info = leap_updater::UpdateInfo {
+            current_version: "1.2.0".into(),
+            latest_version: "1.3.0".into(),
+            latest_tag: "v1.3.0".into(),
+            title: "LEAP v1.3.0".into(),
+            published_at: "2026-12-01T12:00:00Z".into(),
+            release_url: "https://github.com/shanedertrain/leap/releases/tag/v1.3.0".into(),
+            releases: vec![],
+            aggregated_changelog: "## Highlights\n- **In-app updater** with `SHA-256` & Ed25519 verification".into(),
+            target_asset: None,
+            sha256sums_url: None,
+            sha256sums_sig_url: None,
+            install_capability: leap_updater::InstallCapability::ManualOnly {
+                reason: "Unit test fixture".into(),
+            },
+        };
+        app.updater_mut()
+            .inject_available_update_for_test(mock_info, true);
+        assert_eq!(
+            app.updater().top_bar_badge().as_deref(),
+            Some("Update v1.3.0")
+        );
+
+        let ctx = Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        ));
+        // Welcome screen path (no dataset loaded) renders both dialogs cleanly.
+        let out_welcome = ctx.run(raw.clone(), |ctx| app.render(ctx));
+        assert!(!out_welcome.shapes.is_empty());
+
+        // Loaded dataset path also renders both dialogs cleanly.
+        app.load_demo_dataset().unwrap();
+        let out_ready = ctx.run(raw, |ctx| app.render(ctx));
+        assert!(!out_ready.shapes.is_empty());
     }
 }

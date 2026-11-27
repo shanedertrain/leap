@@ -13,6 +13,7 @@ leap-core.workspace = true
 leap-data.workspace = true
 leap-stats.workspace = true
 leap-plot.workspace = true
+leap-updater.workspace = true
 egui.workspace = true
 egui_plot.workspace = true
 eframe.workspace = true

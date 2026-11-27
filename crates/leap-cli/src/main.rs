@@ -51,6 +51,7 @@ use std::process::ExitCode;
 
 mod bench;
 mod mcp;
+mod update;
 
 use clap::{Parser, Subcommand};
 
@@ -749,6 +750,8 @@ enum Command {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Check for LEAP updates, view changelogs, and verify/install releases.
+    Update(update::UpdateArgs),
 }
 
 #[derive(Subcommand)]
@@ -5656,6 +5659,7 @@ fn run() -> Result<String, leap_core::LeapError> {
                 .map_err(leap_core::LeapError::Storage)?;
             Ok(String::new())
         }
+        Command::Update(args) => update::run_update_command(args),
     }
 }
 

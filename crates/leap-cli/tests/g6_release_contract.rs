@@ -81,10 +81,10 @@ fn help_satisfies_release_banner_contract() {
 #[test]
 fn version_reports_contract_identity() {
     // The shipped CLI release contract version is the workspace package
-    // version 1.2.0 (Cargo.toml `[workspace.package] version`). State it
+    // version 1.3.0 (Cargo.toml `[workspace.package] version`). State it
     // explicitly so a version regression is caught instead of merely
     // mirroring whatever the package currently declares.
-    const CONTRACT_VERSION: &str = "1.2.0";
+    const CONTRACT_VERSION: &str = "1.3.0";
     assert_eq!(
         env!("CARGO_PKG_VERSION"),
         CONTRACT_VERSION,
