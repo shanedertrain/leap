@@ -1,3 +1,7 @@
+> **Updated 2026-12-19:** Repository relicensed to **MIT + NO CLAUDE License (`MITNC-1.0`)**
+> (`Copyright (c) 2026 Albatross Automata`; see [`LICENSE`](LICENSE)).
+> Previous GPL-3.0-or-later planning notes below are retained for historical reference.
+
 # Licensing and attribution policy
 
 **Proposed application license: GPL-3.0-or-later**, pending exact compatibility audit and owner approval. Free official releases; open-source licenses permit commercial use and redistribution, so this is not a noncommercial restriction. GPL obligations generally concern distribution/conveyance, not mere private use. AGPL adds obligations for applicable modified network-interactive versions. This planning document is not a legal determination; obtain qualified review for ambiguous combinations or release obligations.
